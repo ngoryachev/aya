@@ -225,7 +225,7 @@ export class Gateway {
       draftText: read.text, finalText: read.text, status: 'received', edited: false, violations: [], externalId: null, rejectReason: null, action: null, createdAt: now(), sentAt: null,
     };
     team.db.insert('messages', result);
-    team.emit({ type: 'gateway.read_done', projectId: m.projectId, actor: { kind: 'agent', id: agent.id }, taskId: m.taskId, summary: `${agent.alias} прочитал в Slack: ${read.calls.filter((c) => !c.isError).map((c) => c.tool).join(', ')}`, payload: { messageId: m.id, resultId: result.id, calls: read.calls.map((c) => ({ tool: c.tool, input: c.input, isError: c.isError })) } });
+    team.emit({ type: 'gateway.read_done', projectId: m.projectId, actor: { kind: 'agent', id: agent.id }, taskId: m.taskId, summary: `Прочитано в Slack для ${agent.alias}: ${read.calls.filter((c) => !c.isError).map((c) => c.tool).join(', ')}`, payload: { messageId: m.id, resultId: result.id, calls: read.calls.map((c) => ({ tool: c.tool, input: c.input, isError: c.isError })) } });
     if (wake) team.wake(agent.id, 'read_result', { messageId: result.id, requestId: m.id });
     return result;
   }
