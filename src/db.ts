@@ -89,6 +89,12 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE projects ADD COLUMN base_branch TEXT;
   `,
+  // assignments by the clock
+  `
+  CREATE TABLE schedules (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, agent_id TEXT NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL,
+    at TEXT, days TEXT, every_minutes INTEGER, enabled INTEGER NOT NULL DEFAULT 1, last_run_at TEXT, next_run_at TEXT NOT NULL, created_at TEXT NOT NULL);
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */
@@ -97,12 +103,12 @@ const JSON_COLS: Record<string, string[]> = {
   roles: ['tools', 'can_decide'], projects: ['policy'], tasks: ['intake'],
   decisions: ['options', 'proposed_decider', 'decider', 'reinforcement'],
   messages: ['violations', 'action'], checkpoints: ['payload', 'allowed', 'response'],
-  packages: ['task_ids'], wakeups: ['payload'], tracker_issues: ['comments'], events: ['payload'],
+  packages: ['task_ids'], wakeups: ['payload'], tracker_issues: ['comments'], events: ['payload'], schedules: ['days'],
 };
 const BOOL_COLS: Record<string, string[]> = {
   personas: ['substitute_on', 'is_owner'], tasks: ['taken_over', 'stale_base', 'merged'],
   decisions: ['reversible', 'proposed_pivotal', 'pivotal', 'by_substitute', 'needs_review', 'reviewed'],
-  messages: ['edited'], style_lessons: ['active'], approval_rules: ['require_approval'],
+  messages: ['edited'], style_lessons: ['active'], approval_rules: ['require_approval'], schedules: ['enabled'],
 };
 
 const snake = (s: string) => s.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);

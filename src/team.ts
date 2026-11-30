@@ -3,6 +3,7 @@ import type { Agent, Persona, Project, Role, Task, TaskStatus, TeamEvent, Wakeup
 import { Decisions } from './decisions.js';
 import { Gateway } from './gateway.js';
 import { ExecutorSync, type Executor } from './executor.js';
+import { Schedules } from './schedules.js';
 
 export class TeamError extends Error { constructor(message: string, public status = 400) { super(message); } }
 
@@ -29,6 +30,7 @@ export class Team {
   readonly decisions: Decisions;
   readonly gateway: Gateway;
   readonly exec: ExecutorSync;
+  readonly schedules: Schedules;
   readonly auditRate: number;
   readonly random: () => number;
   private listeners = new Set<(e: TeamEvent) => void>();
@@ -41,6 +43,7 @@ export class Team {
     this.decisions = new Decisions(this);
     this.gateway = new Gateway(this);
     this.exec = new ExecutorSync(this, opts.executors ?? {});
+    this.schedules = new Schedules(this);
   }
 
   // ------------------------------------------------------------------ events

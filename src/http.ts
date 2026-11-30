@@ -94,6 +94,7 @@ export function createHttpApp(team: Team, runtime: Runtime) {
       ...base, agents, tasks, decisions, metrics,
       messages: team.gateway.messages(projectId), contacts: team.gateway.contacts().filter((x) => agents.some((a) => a.id === x.agentId)),
       checkpoints: team.exec.checkpoints(projectId), packages: db.all<Package>('packages', 'project_id = ? ORDER BY created_at DESC', projectId),
+      schedules: team.schedules.list(projectId).map((s) => ({ ...s, when: team.schedules.describe(s) })),
       autonomy: team.decisions.stats(projectId), autonomyLevels: db.query('SELECT role_id roleId, klass, level FROM autonomy'), messageStats: team.gateway.stats(projectId),
     });
   });
@@ -186,6 +187,13 @@ export function createHttpApp(team: Team, runtime: Runtime) {
   app.post('/api/approval-rules', async (c) => { const b = z.object({ kind: z.enum(['decision_package', 'question', 'status', 'qa_handoff', 'tracker', 'read']), personaId: z.string().default('*'), requireApproval: z.boolean() }).parse(await c.req.json()); team.gateway.setApprovalRule(b.kind, b.personaId, b.requireApproval); return c.json({ ok: true }); });
 
   // ------------------------------------------------------------------ executor
+  // ------------------------------------------------------------------ assignments by the clock
+  const scheduleBody = z.object({ agentId: z.string(), title: z.string().min(1), text: z.string().min(1), at: z.string().nullable().optional(), days: z.array(z.number().int()).nullable().optional(), everyMinutes: z.number().int().nullable().optional() });
+  app.get('/api/schedules', (c) => c.json({ schedules: team.schedules.list(c.req.query('project') || undefined) }));
+  app.post('/api/schedules', async (c) => c.json(team.schedules.create(scheduleBody.parse(await c.req.json())), 201));
+  app.patch('/api/schedules/:id', async (c) => c.json(team.schedules.update(c.req.param('id'), scheduleBody.omit({ agentId: true }).partial().extend({ enabled: z.boolean().optional() }).parse(await c.req.json()))));
+  app.delete('/api/schedules/:id', (c) => { team.schedules.remove(c.req.param('id')); return c.json({ ok: true }); });
+
   app.post('/api/sync', async (c) => { await team.exec.sync(); return c.json({ ok: true }); });
 
   // ------------------------------------------------------------------ the simulated outside world (mock channel and tracker)

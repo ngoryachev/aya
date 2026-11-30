@@ -19,11 +19,12 @@ function fakeJira(routes: Record<string, (body: any) => { status?: number; json?
 describe('the Jira tracker', () => {
   it('reads an issue as plain text and tells a missing one from an error', async () => {
     const { tracker, calls } = fakeJira({
-      'GET /rest/api/3/issue/APP-1': () => ({ json: { key: 'APP-1', fields: { summary: 'Попап поверх Guide', description: doc('Шаги:', 'открыть по пушу'), status: { name: 'Ready for Testing' }, project: { key: 'APP' }, created: '2026-11-26', updated: '2026-11-27', comment: { comments: [{ created: '2026-11-27', author: { displayName: 'Анна' }, body: doc('Не воспроизводится') }] } } } }),
+      'GET /rest/api/3/issue/APP-1': () => ({ json: { key: 'APP-1', fields: { summary: 'Попап поверх Guide', description: doc('Шаги:', 'открыть по пушу'), status: { name: 'Ready for Testing' }, project: { key: 'APP' }, created: '2026-11-26', updated: '2026-11-27', comment: { comments: [{ created: '2026-11-27', author: { displayName: 'Анна' }, body: doc('Не воспроизводится') }] } }, changelog: { histories: [{ created: '2026-11-27T10:00', author: { displayName: 'Анна' }, items: [{ field: 'status', fromString: 'В работе', toString: 'Ready for Testing' }, { field: 'assignee', fromString: 'A', toString: 'B' }] }, { created: '2026-11-26T09:00', author: { displayName: 'Владелец' }, items: [{ field: 'status', fromString: 'К выполнению', toString: 'В работе' }] }] } } }),
     });
     const i = (await tracker.get('APP-1'))!;
     expect(i).toMatchObject({ key: 'APP-1', project: 'APP', title: 'Попап поверх Guide', status: 'Ready for Testing', description: 'Шаги:\nоткрыть по пушу' });
     expect(i.comments).toEqual([{ at: '2026-11-27', author: 'Анна', text: 'Не воспроизводится' }]);
+    expect(i.statusHistory).toEqual([{ at: '2026-11-26T09:00', author: 'Владелец', from: 'К выполнению', to: 'В работе' }, { at: '2026-11-27T10:00', author: 'Анна', from: 'В работе', to: 'Ready for Testing' }]);
     expect(calls[0]!.auth).toBe(`Basic ${Buffer.from('me@example.test:secret').toString('base64')}`);
     expect(await tracker.get('APP-404')).toBeNull();
     await expect(tracker.get('../../admin')).rejects.toThrow('не похоже на ключ');
