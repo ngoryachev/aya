@@ -191,9 +191,9 @@ export const TOOLS: ToolDef[] = [
     },
   },
   {
-    name: 'memory_append', description: 'Записать в память то, что пригодится в следующих ходах: договорённость, вывод, факт о проекте. scope=agent: твоя личная память; scope=project: общая память команды.',
-    schema: { scope: z.enum(['agent', 'project']), text: z.string() },
-    handler: (ctx, a) => { ctx.team.appendMemory(a.scope, a.scope === 'agent' ? ctx.agent.id : ctx.agent.projectId, a.text, actorOf(ctx)); return 'Записано.'; },
+    name: 'memory_append', description: 'Записать в память то, что пригодится в следующих ходах: договорённость, вывод, факт о проекте. scope=agent: твоя личная память; scope=project: общая память команды. Если запись обновляет картину, которая уже есть в памяти (статус, сводка, текущий план), задай topic: прежняя запись с той же темой будет заменена, а не останется рядом устаревшей.',
+    schema: { scope: z.enum(['agent', 'project']), text: z.string(), topic: z.string().max(60).optional().describe('Короткая тема, например «статус фиксов». Запись с такой же темой заменяется') },
+    handler: (ctx, a) => { ctx.team.appendMemory(a.scope, a.scope === 'agent' ? ctx.agent.id : ctx.agent.projectId, a.text, actorOf(ctx), a.topic ?? null); return a.topic ? 'Записано, прежняя запись на эту тему заменена.' : 'Записано.'; },
   },
   {
     name: 'tracker_list', description: 'Открытые задачи в трекере компании. Без аргументов показывает задачи этого проекта: так и вызывай. Свою область задавай, только когда нужна именно другая.',
