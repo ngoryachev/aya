@@ -43,7 +43,7 @@ export class OwnerNotifier {
       case 'decision.classified': { if (!e.decisionId) return null; const d = this.team.decisions.get(e.decisionId); return d.status === 'awaiting' && d.decider?.kind === 'owner' ? { text: `Решение ждёт твоего выбора: «${d.title}»`, page: 'decisions' } : null; }
       case 'decision.resolved': { if (!e.decisionId) return null; const d = this.team.decisions.get(e.decisionId); return d.needsReview && !d.reviewed ? { text: `Принято без тебя, посмотри: ${e.summary}`, page: 'decisions' } : null; }
       case 'decision.escalated': case 'decision.reply_unparsed': return { text: e.summary, page: 'decisions' };
-      case 'gateway.approval_needed': { const m = this.team.gateway.message(p.messageId); const who = m.agentId ? this.team.agent(m.agentId).alias : ''; const to = m.personaId ? this.team.persona(m.personaId).name : m.action ? `трекер ${m.action.key}` : ''; return { text: `Сообщение ждёт одобрения: ${who} → ${to}`, page: 'messages' }; }
+      case 'gateway.approval_needed': { const m = this.team.gateway.message(p.messageId); const who = m.agentId ? this.team.agent(m.agentId).alias : ''; if (m.kind === 'read') return { text: `Запрос на чтение Slack ждёт одобрения: ${who}`, page: 'messages' }; const to = m.personaId ? this.team.persona(m.personaId).name : m.action ? `трекер ${m.action.key}` : ''; return { text: `Сообщение ждёт одобрения: ${who} → ${to}`, page: 'messages' }; }
       case 'gateway.contact_requested': return { text: e.summary, page: 'messages' };
       case 'task.status': return p.to === 'blocked' ? { text: `Задача заблокирована: ${e.summary}`, page: 'tasks' } : null;
       case 'runtime.budget_exhausted': case 'runtime.rate_limited': case 'agent.run_failed': return { text: e.summary, page: 'team' };

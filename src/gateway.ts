@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { newId, now } from './db.js';
 import type { Agent, Contact, Decision, Message, MessageKind, Persona, Project, StyleLesson, TrackerIssue } from './types.js';
 import { OWNER, SYSTEM, TeamError, type Team } from './team.js';
+import type { Reader } from './connector.js';
 
 /** A way to reach people. Real adapters (Slack, mail) implement this; the mock one only records. */
 export interface Channel {
@@ -61,13 +62,16 @@ export interface SubmitInput {
 /**
  * The only door between the agents and the outside world. Outgoing: contact approval → content policy → the owner's
  * approval (with edits that become style lessons) → the channel, under the agent's alias. Incoming: matched to the
- * thread and handed over as data, never as instructions.
+ * thread and handed over as data, never as instructions. Reading the outside world goes through the same door: a
+ * request, the approval rule of the `read` kind (lifted unless the owner switches it on), the reader, the log.
  */
 export class Gateway {
   channels = new Map<string, Channel>();
   tracker: Tracker;
   /** Produces the AI stand-in's reply for a persona whose stand-in is switched on. Set by the runtime. */
   substitute: ((persona: Persona, text: string, decision: Decision) => Promise<string>) | null = null;
+  /** Reads the outside world on the agents' behalf. Set where the service is assembled; without it reading is refused. */
+  reader: Reader | null = null;
 
   constructor(private team: Team) {
     this.channels.set('mock', new MockChannel());
@@ -115,7 +119,7 @@ export class Gateway {
   requiresApproval(kind: MessageKind, personaId: string | null): boolean {
     const rows = this.team.db.all<{ kind: string; personaId: string; requireApproval: boolean }>('approval_rules', 'kind = ?', kind);
     const hit = rows.find((r) => r.personaId === personaId) ?? rows.find((r) => r.personaId === '*');
-    return hit ? hit.requireApproval : true;
+    return hit ? hit.requireApproval : kind !== 'read';   // reading is let through unless the owner asks to see the requests
   }
   setApprovalRule(kind: MessageKind, personaId: string, requireApproval: boolean) {
     this.team.db.run('INSERT INTO approval_rules (kind, persona_id, require_approval) VALUES (?,?,?) ON CONFLICT(kind, persona_id) DO UPDATE SET require_approval = excluded.require_approval', kind, personaId, requireApproval ? 1 : 0);
@@ -182,6 +186,48 @@ export class Gateway {
     return this.message(m.id);
   }
 
+  /**
+   * An agent asks to read something outside. Let through at once the result is returned; when the owner wants to see
+   * such requests first, the agent is woken with the result after the approval.
+   */
+  async submitRead(input: { agentId: string; request: string; reason: string; taskId?: string | null }): Promise<{ request: Message; result: Message | null }> {
+    const { team } = this; const agent = team.agent(input.agentId);
+    if (!this.reader) throw new TeamError('чтение внешнего мира не подключено');
+    const m: Message = {
+      id: newId('m'), projectId: agent.projectId, direction: 'out', channel: 'slack', agentId: agent.id, personaId: null, kind: 'read', threadId: null, decisionId: null, taskId: input.taskId ?? null,
+      draftText: input.request.trim(), finalText: null, status: 'pending_approval', edited: false, violations: [], externalId: null, rejectReason: null, action: null, createdAt: now(), sentAt: null,
+    };
+    team.db.insert('messages', m);
+    team.emit({ type: 'gateway.read_requested', projectId: m.projectId, actor: { kind: 'agent', id: agent.id }, taskId: m.taskId, summary: `${agent.alias} просит прочитать в Slack: ${m.draftText.slice(0, 140)}`, payload: { messageId: m.id, reason: input.reason } });
+    if (this.requiresApproval('read', null)) {
+      team.emit({ type: 'gateway.approval_needed', projectId: m.projectId, actor: SYSTEM, taskId: m.taskId, summary: 'Запрос на чтение ждёт одобрения владельца', payload: { messageId: m.id } });
+      return { request: m, result: null };
+    }
+    return { request: this.message(m.id), result: await this.performRead(m.id, m.draftText, false) };
+  }
+
+  /** The read itself. What came back is kept as an incoming message of the same thread: raw, as data. */
+  private async performRead(id: string, request: string, wake: boolean): Promise<Message> {
+    const { team } = this; const m = this.message(id); const agent = team.agent(m.agentId!);
+    let read;
+    try { read = await this.reader!.read(request); } catch (e) {
+      const reason = `Прочитать не удалось: ${e instanceof Error ? e.message : String(e)}`;
+      team.db.update('messages', m.id, { status: 'rejected', rejectReason: reason });
+      team.emit({ type: 'gateway.read_failed', projectId: m.projectId, actor: SYSTEM, taskId: m.taskId, summary: `Чтение для ${agent.alias} не удалось: ${reason.slice(0, 200)}`, payload: { messageId: m.id } });
+      if (wake) { team.wake(agent.id, 'message_rejected', { messageId: m.id }); return this.message(m.id); }
+      throw new TeamError(reason);
+    }
+    team.db.update('messages', m.id, { status: 'sent', finalText: request, threadId: m.id, sentAt: now() });
+    const result: Message = {
+      id: newId('m'), projectId: m.projectId, direction: 'in', channel: 'slack', agentId: agent.id, personaId: null, kind: 'read', threadId: m.id, decisionId: null, taskId: m.taskId,
+      draftText: read.text, finalText: read.text, status: 'received', edited: false, violations: [], externalId: null, rejectReason: null, action: null, createdAt: now(), sentAt: null,
+    };
+    team.db.insert('messages', result);
+    team.emit({ type: 'gateway.read_done', projectId: m.projectId, actor: { kind: 'agent', id: agent.id }, taskId: m.taskId, summary: `${agent.alias} прочитал в Slack: ${read.calls.filter((c) => !c.isError).map((c) => c.tool).join(', ')}`, payload: { messageId: m.id, resultId: result.id, calls: read.calls.map((c) => ({ tool: c.tool, input: c.input, isError: c.isError })) } });
+    if (wake) team.wake(agent.id, 'read_result', { messageId: result.id, requestId: m.id });
+    return result;
+  }
+
   private threadFor(decisionId: string | null, personaId: string): string | null {
     if (!decisionId) return null;
     return this.team.db.one<Message>('messages', 'decision_id = ? AND persona_id = ? AND thread_id IS NOT NULL', decisionId, personaId)?.threadId ?? null;
@@ -229,6 +275,7 @@ export class Gateway {
 
   private async deliver(id: string, text: string): Promise<Message> {
     const { team } = this; const m = this.message(id);
+    if (m.kind === 'read') { await this.performRead(m.id, text, true); return this.message(m.id); }
     const agent = m.agentId ? team.agent(m.agentId) : null;
     const signed = agent ? `[${agent.alias} · ${team.role(agent.roleId).title}] ${text}` : text;
     let externalId: string | null = null; let threadId = m.threadId;

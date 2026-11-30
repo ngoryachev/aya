@@ -185,6 +185,51 @@ describe('gateway', () => {
     expect(code.status).toBe('blocked');
   });
 
+  it('reads the outside through the same door: let through by default, raw result, in the log', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!;
+    const { toolsFor, callTool } = await import('../src/tools.js');
+    const read = toolsFor('pm', []).find((x) => x.name === 'outside_read')!;
+    // without a reader the request is refused, not silently dropped
+    expect((await callTool(read, { team: c.team, agent: pm }, { request: 'тред по ссылке', reason: 'нужен контекст' })).isError).toBe(true);
+
+    const asked: string[] = [];
+    c.team.gateway.reader = { read: async (request) => { asked.push(request); return { calls: [{ tool: 'slack_read_thread', input: { channel_id: 'C1' }, output: 'Олег: формат id — UUID', isError: false }], text: 'Олег: формат id — UUID' }; } };
+    const r = await callTool(read, { team: c.team, agent: pm }, { request: 'тред про формат id в #api', reason: 'нужно решение Олега' });
+    expect(r.isError).toBe(false);
+    expect(r.text).toContain('Олег: формат id — UUID');
+    expect(r.text).toContain('<внешние_данные источник="Slack">');
+    expect(asked).toEqual(['тред про формат id в #api']);
+    const msgs = c.team.gateway.messages(project.id).filter((m) => m.kind === 'read' && m.status !== 'rejected');
+    expect(msgs.map((m) => `${m.direction}:${m.status}`).sort()).toEqual(['in:received', 'out:sent']);
+    const done = c.team.events({ projectId: project.id }).find((e) => e.type === 'gateway.read_done')!;
+    expect((done.payload as any).calls[0].tool).toBe('slack_read_thread');
+  });
+
+  it('holds a read for the owner when the rule is switched on, and wakes the agent with the result', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!;
+    const woken: string[] = [];
+    c.runner.scripts.pm = async (w) => { woken.push(w.reason); };
+    c.team.gateway.reader = { read: async () => ({ calls: [{ tool: 'slack_search_public', input: {}, output: 'найдено', isError: false }], text: 'найдено' }) };
+    c.team.gateway.setApprovalRule('read', '*', true);
+    const r = await c.team.gateway.submitRead({ agentId: pm.id, request: 'поиск по слову «релиз»', reason: 'сроки' });
+    expect(r.result).toBeNull();
+    expect(pending('pending_approval').map((m) => m.kind)).toContain('read');
+    await c.team.gateway.approve(r.request.id);
+    await c.runtime.settle();
+    expect(c.team.gateway.message(r.request.id).status).toBe('sent');
+    expect(woken).toContain('read_result');
+
+    // a failed read after approval comes back to the agent as a refusal with the reason
+    c.team.gateway.reader = { read: async () => { throw new Error('коннектор недоступен'); } };
+    const f = await c.team.gateway.submitRead({ agentId: pm.id, request: 'канал #general', reason: 'контекст' });
+    await c.team.gateway.approve(f.request.id);
+    await c.runtime.settle();
+    expect(c.team.gateway.message(f.request.id).rejectReason).toContain('коннектор недоступен');
+    expect(woken).toContain('message_rejected');
+  });
+
   it('writes to the tracker only through approval, signed with the alias', async () => {
     start(); await c.runtime.settle();
     (c.team.gateway.tracker as any).create({ key: 'DEMO-1', project: 'DEMO', title: 'Внешняя задача' });

@@ -94,7 +94,8 @@ export interface Decision {
   createdAt: string; classifiedAt: string | null; resolvedAt: string | null;
 }
 
-export type MessageKind = 'decision_package' | 'question' | 'status' | 'qa_handoff' | 'tracker';
+/** `read` is a request to read the outside world (the owner's Slack): the same door as writing, its own approval rule. */
+export type MessageKind = 'decision_package' | 'question' | 'status' | 'qa_handoff' | 'tracker' | 'read';
 export type MessageStatus = 'pending_contact' | 'pending_approval' | 'sent' | 'blocked' | 'rejected' | 'received';
 export interface Message {
   id: string; projectId: string; direction: 'out' | 'in'; channel: string;
