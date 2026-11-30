@@ -76,4 +76,14 @@ describe('http', () => {
     await runtime.settle();
     expect(turns).toBe(1);
   });
+
+  it('renames a project and keeps everything in it', async () => {
+    const { call, team } = setup();
+    const p = (await call('POST', '/projects', { name: 'Демо', goal: 'цель', executor: 'fake', start: false })).json;
+    const agents = team.agents(p.id).map((a) => a.id);
+    const r = await call('PATCH', `/projects/${p.id}`, { name: '  Новое имя ', goal: 'новая цель' });
+    expect(r.json.name).toBe('Новое имя');
+    expect(r.json.goal).toBe('новая цель');
+    expect(team.agents(p.id).map((a) => a.id)).toEqual(agents);
+  });
 });
