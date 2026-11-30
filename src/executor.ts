@@ -12,8 +12,11 @@ export interface CheckpointResponse { decision: string; comment?: string; answer
 
 /** Whatever actually does the coding work. sdlc today; the team layer only knows this interface. */
 export interface Executor {
-  /** `baseBranch`: start the work from this branch instead of the repository's main one (stacked work). */
-  start(input: { repoPath: string; title: string; prompt: string; pipeline?: string | null; baseBranch?: string | null }): Promise<{ ref: string }>;
+  /**
+   * `baseBranch`: start the work from this branch instead of the repository's main one. `baseRemote` tells where it
+   * lives: null for another task's local branch (stacked work), a remote name for the project's own long-running branch.
+   */
+  start(input: { repoPath: string; title: string; prompt: string; pipeline?: string | null; baseBranch?: string | null; baseRemote?: string | null }): Promise<{ ref: string }>;
   state(ref: string): Promise<ExecutorState>;
   answer(checkpointRef: string, response: CheckpointResponse): Promise<void>;
   /** Send finished work back to be changed, keeping what is already done. */
@@ -46,9 +49,9 @@ export class SdlcExecutor implements Executor {
     return j as T;
   }
 
-  async start(input: { repoPath: string; title: string; prompt: string; pipeline?: string | null; baseBranch?: string | null }) {
-    // a base branch is another task's local branch: no remote in front of it
-    const base = input.baseBranch ? { baseBranch: input.baseBranch, baseRemote: null } : {};
+  async start(input: { repoPath: string; title: string; prompt: string; pipeline?: string | null; baseBranch?: string | null; baseRemote?: string | null }) {
+    // another task's branch is local: no remote in front of it; the project's own branch is on the remote
+    const base = input.baseBranch ? { baseBranch: input.baseBranch, baseRemote: input.baseRemote ?? null } : {};
     const t = await this.call<SdlcTask>('POST', '/tasks', { repoPath: input.repoPath, prompt: input.prompt, title: input.title, pipeline: input.pipeline ?? undefined, ...base, modelOverrides: this.model ? { '*': { model: this.model } } : undefined });
     return { ref: t.id };
   }
@@ -113,7 +116,7 @@ export class ExecutorSync {
     const base = team.stackBase(t);
     if (base === undefined) throw new TeamError('задача зависит от нескольких незавершённых задач, которые не выстроены в цепочку: подожди, пока хотя бы одна из них будет слита');
     if (base && !base.branch) throw new TeamError(`у задачи-зависимости «${base.title}» ещё не известна ветка: повтори позже`);
-    const { ref } = await this.forProject(p.id).start({ repoPath: p.repoPath, title: t.title, prompt, pipeline: pipeline ?? p.pipeline, baseBranch: base?.branch ?? null });
+    const { ref } = await this.forProject(p.id).start({ repoPath: p.repoPath, title: t.title, prompt, pipeline: pipeline ?? p.pipeline, baseBranch: base?.branch ?? p.baseBranch ?? null, baseRemote: base ? null : p.baseBranch ? 'origin' : null });
     team.db.update('tasks', t.id, { executorRef: ref, executorStatus: 'created', baseTaskId: base?.id ?? null, staleBase: false, branch: null, updatedAt: now() });
     if (base) team.emit({ type: 'executor.stacked', projectId: p.id, actor: SYSTEM, taskId: t.id, summary: `«${t.title}» стартует от ветки задачи «${base.title}» (${base.branch})`, payload: { baseTaskId: base.id, baseBranch: base.branch } });
     team.emit({ type: 'executor.started', projectId: p.id, actor: { kind: 'agent', id: agentId }, taskId: t.id, summary: `«${t.title}» ${dead ? 'заново ' : ''}передана исполнителю (${p.executor}: ${ref})`, payload: { ref, pipeline: pipeline ?? p.pipeline } });

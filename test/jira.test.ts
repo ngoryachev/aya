@@ -1,0 +1,54 @@
+import { describe, expect, it } from 'vitest';
+import { JiraTracker, adfToText } from '../src/jira.js';
+
+const doc = (...paras: string[]) => ({ type: 'doc', version: 1, content: paras.map((p) => ({ type: 'paragraph', content: [{ type: 'text', text: p }] })) });
+
+/** A scripted Jira: answers by method and path, keeps what it was asked. */
+function fakeJira(routes: Record<string, (body: any) => { status?: number; json?: unknown }>) {
+  const calls: { method: string; path: string; body: any; auth: string }[] = [];
+  const fetchFn = (async (url: string, init: RequestInit) => {
+    const path = new URL(url).pathname + new URL(url).search; const body = init.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push({ method: init.method ?? 'GET', path, body, auth: String((init.headers as Record<string, string>).authorization) });
+    const route = routes[`${init.method ?? 'GET'} ${new URL(url).pathname}`];
+    const r = route ? route(body) : { status: 404 };
+    return new Response(r.json === undefined ? null : JSON.stringify(r.json), { status: r.status ?? 200 });
+  }) as unknown as typeof fetch;
+  return { tracker: new JiraTracker({ baseUrl: 'https://jira.example.test/', email: 'me@example.test', token: 'secret' }, fetchFn), calls };
+}
+
+describe('the Jira tracker', () => {
+  it('reads an issue as plain text and tells a missing one from an error', async () => {
+    const { tracker, calls } = fakeJira({
+      'GET /rest/api/3/issue/APP-1': () => ({ json: { key: 'APP-1', fields: { summary: 'Попап поверх Guide', description: doc('Шаги:', 'открыть по пушу'), status: { name: 'Ready for Testing' }, project: { key: 'APP' }, created: '2026-11-26', updated: '2026-11-27', comment: { comments: [{ created: '2026-11-27', author: { displayName: 'Анна' }, body: doc('Не воспроизводится') }] } } } }),
+    });
+    const i = (await tracker.get('APP-1'))!;
+    expect(i).toMatchObject({ key: 'APP-1', project: 'APP', title: 'Попап поверх Guide', status: 'Ready for Testing', description: 'Шаги:\nоткрыть по пушу' });
+    expect(i.comments).toEqual([{ at: '2026-11-27', author: 'Анна', text: 'Не воспроизводится' }]);
+    expect(calls[0]!.auth).toBe(`Basic ${Buffer.from('me@example.test:secret').toString('base64')}`);
+    expect(await tracker.get('APP-404')).toBeNull();
+    await expect(tracker.get('../../admin')).rejects.toThrow('не похоже на ключ');
+  });
+
+  it('lists the open issues of a project key or of a JQL scope', async () => {
+    const { tracker, calls } = fakeJira({ 'POST /rest/api/3/search/jql': () => ({ json: { issues: [{ key: 'APP-2', fields: { summary: 'Баг', status: { name: 'В работе' } } }] } }) });
+    expect((await tracker.list('APP')).map((i) => [i.key, i.title, i.status, i.project])).toEqual([['APP-2', 'Баг', 'В работе', 'APP']]);
+    expect(calls[0]!.body.jql).toBe('project = APP AND statusCategory != Done ORDER BY updated DESC');
+    await tracker.list('project = APP AND component = Parent');
+    expect(calls[1]!.body.jql).toBe('(project = APP AND component = Parent) AND statusCategory != Done ORDER BY updated DESC');
+    await expect(tracker.list('')).rejects.toThrow('не задана область');
+  });
+
+  it('moves an issue by the name of the target status and adds a comment', async () => {
+    const issue = { key: 'APP-3', fields: { summary: 'Задача', status: { name: 'В работе' } } };
+    const { tracker, calls } = fakeJira({
+      'GET /rest/api/3/issue/APP-3': () => ({ json: issue }),
+      'GET /rest/api/3/issue/APP-3/transitions': () => ({ json: { transitions: [{ id: '11', name: 'Review', to: { name: 'Проверка' } }, { id: '12', name: 'Ready for Testing', to: { name: 'Ready for Testing' } }] } }),
+      'POST /rest/api/3/issue/APP-3/transitions': () => ({ status: 204 }),
+      'POST /rest/api/3/issue/APP-3/comment': () => ({ status: 201, json: {} }),
+    });
+    await tracker.update('APP-3', { status: 'проверка', comment: '[Майя · ПМ] Передано\nна проверку' });
+    expect(calls.find((c) => c.method === 'POST' && c.path.endsWith('/transitions'))!.body).toEqual({ transition: { id: '11' } });
+    expect(adfToText(calls.find((c) => c.path.endsWith('/comment'))!.body.body).trim()).toBe('[Майя · ПМ] Передано\nна проверку');
+    await expect(tracker.update('APP-3', { status: 'Нет такого' })).rejects.toThrow('Доступны: Проверка, Ready for Testing');
+  });
+});

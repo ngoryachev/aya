@@ -11,12 +11,13 @@ import { createHttpApp, ensureToken } from './http.js';
 import { ensureBasics } from './seed.js';
 import { OwnerNotifier, TelegramTarget } from './notify.js';
 import { SlackConnector } from './connector.js';
+import { JiraTracker } from './jira.js';
 
 function arg(name: string, def?: string): string | undefined { const i = process.argv.indexOf(`--${name}`); return i >= 0 ? process.argv[i + 1] : def; }
 
 async function main() {
   const cmd = process.argv[2] ?? 'serve';
-  if (cmd !== 'serve') { console.log('usage: aya serve [--port 7450] [--host 127.0.0.1] [--home ~/.aya] [--model <id>] [--telegram sdlc] [--public-url <url>]'); process.exit(cmd === 'help' ? 0 : 1); }
+  if (cmd !== 'serve') { console.log('usage: aya serve [--port 7450] [--host 127.0.0.1] [--home ~/.aya] [--model <id>] [--telegram sdlc] [--jira sdlc] [--public-url <url>]'); process.exit(cmd === 'help' ? 0 : 1); }
   const home = arg('home', process.env.AYA_HOME ?? path.join(os.homedir(), '.aya'))!;
   const port = Number(arg('port', process.env.AYA_PORT ?? '7450'));
   const host = arg('host', process.env.AYA_HOST ?? '127.0.0.1')!;
@@ -29,6 +30,13 @@ async function main() {
   // the gateway reads and writes Slack through the owner's own connector, in a service session
   const slack = new SlackConnector({ model: arg('model', process.env.AYA_MODEL) ?? null });
   team.gateway.reader = slack;
+  // the company tracker: Jira with the account sdlc already uses (--jira sdlc), or its own (AYA_JIRA_BASE_URL, AYA_JIRA_EMAIL, AYA_JIRA_TOKEN)
+  const jira = arg('jira', process.env.AYA_JIRA);
+  try {
+    const own = process.env.AYA_JIRA_BASE_URL && process.env.AYA_JIRA_EMAIL && process.env.AYA_JIRA_TOKEN ? new JiraTracker({ baseUrl: process.env.AYA_JIRA_BASE_URL, email: process.env.AYA_JIRA_EMAIL, token: process.env.AYA_JIRA_TOKEN }) : null;
+    const tracker = jira === 'sdlc' ? JiraTracker.fromSdlc() : own;
+    if (tracker) { team.gateway.tracker = tracker; console.log(`[aya] tracker: Jira${jira === 'sdlc' ? ' (the sdlc account)' : ''}`); }
+  } catch (e) { console.warn(`[aya] Jira is not connected, the tracker is simulated: ${e instanceof Error ? e.message : String(e)}`); }
   team.gateway.channels.set('slack', slack);   // personas whose channel is `slack` are written to for real, from the owner's account
   const runtime = new Runtime(team, new SdkRunner(), { defaultModel: arg('model', process.env.AYA_MODEL) ?? null });
   const app = createHttpApp(team, runtime);

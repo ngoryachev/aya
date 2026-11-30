@@ -41,7 +41,11 @@ export interface Agent {
 export interface ContentPolicy { denyPatterns: string[]; maxChars: number; allowCode: boolean }
 export interface Project {
   id: string; name: string; goal: string; repoPath: string | null;
-  executor: string; pipeline: string | null; trackerProject: string | null;
+  executor: string; pipeline: string | null;
+  /** Where this project's issues are in the company tracker: a project key or a JQL condition. */
+  trackerProject: string | null;
+  /** The branch the work starts from and is merged into, when it is not the repository's main one. */
+  baseBranch: string | null;
   policy: ContentPolicy; status: 'active' | 'paused'; memory: string;
   budgetUsd: number | null; createdAt: string;
   /** Who merges accepted work: the owner, or the tech lead when the owner delegated it. */
