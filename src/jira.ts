@@ -1,0 +1,103 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { TrackerIssue } from './types.js';
+import type { Tracker } from './gateway.js';
+import { TeamError } from './team.js';
+
+/**
+ * The company tracker for real: Jira Cloud over its REST API with the owner's API token. Plain code, no model in it.
+ * Agents never hold it: reads come through the team tools, writes through the gateway's approval and log.
+ */
+const KEY = /^[A-Z][A-Z0-9]*-\d+$/;
+const MAX_LIST = 100;
+
+type Fetch = typeof fetch;
+interface Adf { type?: string; text?: string; content?: Adf[]; attrs?: Record<string, unknown> }
+
+/** Atlassian's document format as plain text: enough for an agent to read a description or a comment. */
+export function adfToText(node: Adf | string | null | undefined): string {
+  if (!node) return '';
+  if (typeof node === 'string') return node;
+  const inner = () => (node.content ?? []).map(adfToText).join('');
+  switch (node.type) {
+    case 'text': return node.text ?? '';
+    case 'hardBreak': return '\n';
+    case 'mention': return String(node.attrs?.text ?? '');
+    case 'emoji': return String(node.attrs?.shortName ?? '');
+    case 'inlineCard': case 'blockCard': return String(node.attrs?.url ?? '');
+    case 'paragraph': case 'heading': case 'codeBlock': case 'blockquote': case 'rule': return `${inner()}\n`;
+    case 'listItem': return `- ${inner().trim()}\n`;
+    case 'tableCell': case 'tableHeader': return `${inner().trim()} | `;
+    case 'tableRow': return `${inner().trim()}\n`;
+    default: return inner();
+  }
+}
+const textToAdf = (text: string) => ({ type: 'doc', version: 1, content: text.split(/\n{2,}/).map((p) => ({ type: 'paragraph', content: p.split('\n').flatMap((line, i) => [...(i ? [{ type: 'hardBreak' }] : []), ...(line ? [{ type: 'text', text: line }] : [])]) })) });
+
+interface JiraIssue { key: string; fields: { summary?: string; description?: Adf | null; status?: { name?: string }; project?: { key?: string }; created?: string; updated?: string; comment?: { comments?: { created: string; author?: { displayName?: string }; body?: Adf }[] } } }
+
+export class JiraTracker implements Tracker {
+  private auth: string; private base: string;
+  constructor(opts: { baseUrl: string; email: string; token: string }, private fetchFn: Fetch = fetch) {
+    this.base = opts.baseUrl.replace(/\/+$/, '');
+    this.auth = `Basic ${Buffer.from(`${opts.email}:${opts.token}`).toString('base64')}`;
+  }
+
+  /** The Jira account the local sdlc server already uses (its env file): the owner's own token, nothing new to issue. */
+  static fromSdlc(home = process.env.SDLC_HOME ?? path.join(os.homedir(), '.sdlc')): JiraTracker {
+    const file = path.join(home, 'env');
+    const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+    const pick = (name: string) => new RegExp(`^(?:export\\s+)?${name}=(.+)$`, 'm').exec(text)?.[1]?.trim().replace(/^["']|["']$/g, '');
+    const baseUrl = pick('JIRA_BASE_URL'); const email = pick('JIRA_EMAIL'); const token = pick('JIRA_API_TOKEN');
+    if (!baseUrl || !email || !token) throw new Error('sdlc has no Jira account configured (JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN)');
+    return new JiraTracker({ baseUrl, email, token });
+  }
+
+  private async call<T>(method: string, pathname: string, body?: unknown): Promise<T | null> {
+    const r = await this.fetchFn(`${this.base}${pathname}`, { method, headers: { authorization: this.auth, accept: 'application/json', ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(30_000) });
+    if (r.status === 404) return null;
+    if (!r.ok) throw new TeamError(`Jira ответила ${r.status}: ${(await r.text()).slice(0, 300)}`);
+    return r.status === 204 ? ({} as T) : ((await r.json()) as T);
+  }
+
+  private issue(i: JiraIssue): TrackerIssue {
+    const f = i.fields;
+    return {
+      key: i.key, project: f.project?.key ?? i.key.split('-')[0]!, title: f.summary ?? '', description: adfToText(f.description).trim(), status: f.status?.name ?? '',
+      comments: (f.comment?.comments ?? []).map((c) => ({ at: c.created, author: c.author?.displayName ?? '', text: adfToText(c.body).trim() })),
+      createdAt: f.created ?? '', updatedAt: f.updated ?? '',
+    };
+  }
+
+  async get(key: string): Promise<TrackerIssue | null> {
+    if (!KEY.test(key)) throw new TeamError(`«${key}» не похоже на ключ задачи`);
+    const i = await this.call<JiraIssue>('GET', `/rest/api/3/issue/${key}?fields=summary,description,status,project,created,updated,comment`);
+    return i ? this.issue(i) : null;
+  }
+
+  /**
+   * The open issues of a scope, the most recently changed first. The scope is a project key (`APP`) or any JQL
+   * condition (`project = APP AND component = Parent`): a project in the tracker rarely maps to one team's work.
+   */
+  async list(scope?: string): Promise<TrackerIssue[]> {
+    if (!scope?.trim()) throw new TeamError('у проекта не задана область в трекере: ключ проекта или условие JQL');
+    const where = /^[A-Z][A-Z0-9]*$/.test(scope.trim()) ? `project = ${scope.trim()}` : `(${scope.trim()})`;
+    const r = await this.call<{ issues?: JiraIssue[] }>('POST', '/rest/api/3/search/jql', { jql: `${where} AND statusCategory != Done ORDER BY updated DESC`, maxResults: MAX_LIST, fields: ['summary', 'status', 'project', 'created', 'updated'] });
+    return (r?.issues ?? []).map((i) => this.issue(i));
+  }
+
+  async update(key: string, patch: { status?: string; comment?: string; author?: string }): Promise<TrackerIssue> {
+    if (!KEY.test(key)) throw new TeamError(`«${key}» не похоже на ключ задачи`);
+    if (!(await this.get(key))) throw new TeamError(`задача ${key} не найдена в трекере`, 404);
+    if (patch.status) {
+      const want = patch.status.trim().toLowerCase();
+      const t = (await this.call<{ transitions?: { id: string; name: string; to?: { name?: string } }[] }>('GET', `/rest/api/3/issue/${key}/transitions`))?.transitions ?? [];
+      const hit = t.find((x) => x.to?.name?.toLowerCase() === want) ?? t.find((x) => x.name.toLowerCase() === want);
+      if (!hit) throw new TeamError(`в ${key} нет перехода в статус «${patch.status}». Доступны: ${t.map((x) => x.to?.name ?? x.name).join(', ')}`);
+      await this.call('POST', `/rest/api/3/issue/${key}/transitions`, { transition: { id: hit.id } });
+    }
+    if (patch.comment) await this.call('POST', `/rest/api/3/issue/${key}/comment`, { body: textToAdf(patch.comment) });
+    return (await this.get(key))!;
+  }
+}

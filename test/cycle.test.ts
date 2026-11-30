@@ -149,6 +149,19 @@ describe('the whole cycle', () => {
   });
 });
 
+describe('a project on its own branch', () => {
+  it('starts the work from that branch on the remote', async () => {
+    defaultScripts(c);
+    const starts: unknown[] = []; const start = c.executor.start.bind(c.executor);
+    c.executor.start = async (input) => { starts.push({ baseBranch: input.baseBranch, baseRemote: input.baseRemote }); return start(input); };
+    project = createProject(c.team, { name: 'Ветка', goal: 'Сделать сервис', repoPath: process.cwd(), executor: 'fake', baseBranch: 'feature/long-running' });
+    await c.runtime.settle();
+    const bases = [...c.executor.tasks.values()].map((t) => t.baseBranch);
+    expect(bases[0]).toBe('feature/long-running');
+    expect(starts[0]).toEqual({ baseBranch: 'feature/long-running', baseRemote: 'origin' });
+  });
+});
+
 describe('style lessons', () => {
   it('reach the very next message without a restart', async () => {
     start();

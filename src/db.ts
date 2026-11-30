@@ -85,6 +85,10 @@ const MIGRATIONS: string[] = [
   ALTER TABLE projects ADD COLUMN merge_by TEXT NOT NULL DEFAULT 'owner';
   ALTER TABLE tasks ADD COLUMN merged INTEGER NOT NULL DEFAULT 0;
   `,
+  // a project may live on a long-running branch instead of the repository's main one
+  `
+  ALTER TABLE projects ADD COLUMN base_branch TEXT;
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */

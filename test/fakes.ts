@@ -12,7 +12,7 @@ export class FakeExecutor implements Executor {
   /** Checkpoints every new task goes through, in order. */
   plan: Omit<ExecutorCheckpoint, 'ref'>[] = [{ kind: 'approve_plan', title: 'Утвердить план', summary: 'План готов', payload: { planMd: '1. сделать' }, allowed: ['approve', 'request_changes', 'abort'] }];
   private n = 0;
-  async start(input: { repoPath: string; title: string; prompt: string; baseBranch?: string | null }) {
+  async start(input: { repoPath: string; title: string; prompt: string; baseBranch?: string | null; baseRemote?: string | null }) {
     const ref = `x${++this.n}`;
     this.tasks.set(ref, { prompt: input.prompt, title: input.title, baseBranch: input.baseBranch ?? null, reworks: [], status: this.plan.length ? 'waiting_hil' : 'pr_open', prUrl: this.plan.length ? null : `https://example.test/pr/${this.n}`, pending: this.plan.map((c, i) => ({ ...c, ref: `${ref}-h${i}` })), answers: [] });
     return { ref };
