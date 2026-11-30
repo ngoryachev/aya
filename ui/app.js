@@ -51,7 +51,7 @@ const date = (iso) => (iso ? new Date(iso).toLocaleString('ru', { day: '2-digit'
 const pct = (x) => (x == null ? '—' : `${Math.round(x * 100)}%`);
 const STATUS_RU = { open: 'открыта', in_progress: 'в работе', blocked: 'заблокирована', verify: 'на приёмке', done: 'готова', cancelled: 'отменена', obsolete: 'неактуальна' };
 const STATUS_CHIP = { in_progress: 'acc', blocked: 'bad', verify: 'warn', done: 'ok' };
-const KIND_RU = { decision_package: 'пакет решения', question: 'вопрос', status: 'статус', qa_handoff: 'передача тестировщикам', tracker: 'запись в трекер' };
+const KIND_RU = { decision_package: 'пакет решения', question: 'вопрос', status: 'статус', qa_handoff: 'передача тестировщикам', tracker: 'запись в трекер', read: 'чтение Slack' };
 const MSG_RU = { pending_contact: 'ждёт утверждения контакта', pending_approval: 'ждёт одобрения', sent: 'отправлено', blocked: 'остановлено политикой', rejected: 'отклонено', received: 'получено' };
 const IMPORTANCE_RU = { low: 'низкая', medium: 'средняя', high: 'высокая' };
 const SCOPE_RU = { all: 'все сообщения', role: 'роль', persona: 'адресат' };
@@ -161,7 +161,7 @@ const VIEWS = {
       ...section('Остановлены или отклонены', blocked.length, blocked.length ? blocked.slice(0, 20).map((m) => h('div', { class: 'card' }, msgHead(m), h('div', { class: 'quote' }, m.draftText), m.violations.length ? h('div', { class: 'chip bad' }, m.violations.join('; ')) : null, m.rejectReason ? h('div', { class: 'chip bad' }, `Причина: ${m.rejectReason}`) : null)) : empty('Нет.')),
       ...section('Переписка', rest.length, rest.length ? rest.slice(0, 60).map((m) => h('div', { class: 'card' }, msgHead(m), h('div', { class: `quote ${m.direction === 'in' ? 'in' : ''}` }, m.finalText || m.draftText))) : empty('Пока пусто.')),
       ...section('Когда нужно твоё одобрение', null, h('div', { class: 'card scroll' }, h('table', {}, h('tr', {}, h('th', {}, 'Вид сообщения'), h('th', {}, 'Отправлено'), h('th', {}, 'Без твоих правок'), h('th', {}, 'Одобрение')),
-        kinds.map((k) => { const st = S.messageStats.find((x) => x.kind === k); const rule = S.approvalRules.find((r) => r.kind === k && r.personaId === '*'); const req = rule ? rule.requireApproval : true;
+        kinds.map((k) => { const st = S.messageStats.find((x) => x.kind === k); const rule = S.approvalRules.find((r) => r.kind === k && r.personaId === '*'); const req = rule ? rule.requireApproval : k !== 'read';
           return h('tr', {}, h('td', {}, KIND_RU[k]), h('td', {}, st?.sent ?? 0), h('td', {}, pct(st?.unedited)), h('td', {}, h('label', { class: 'inline' }, h('input', { type: 'checkbox', checked: req, onchange: (e) => act('POST', '/approval-rules', { kind: k, requireApproval: e.target.checked }) }), 'обязательно'))); })))),
     ];
   },
@@ -234,7 +234,7 @@ const VIEWS = {
 
 // ------------------------------------------------------------------ cards
 function msgHead(m) {
-  const who = m.direction === 'in' ? `${persona(m.personaId)?.name} → ${agent(m.agentId)?.alias ?? ''}` : m.action ? `${agent(m.agentId)?.alias} → трекер ${m.action.key}` : `${agent(m.agentId)?.alias} → ${persona(m.personaId)?.name}`;
+  const who = m.kind === 'read' ? (m.direction === 'in' ? `Slack → ${agent(m.agentId)?.alias ?? ''}` : `${agent(m.agentId)?.alias} → Slack`) : m.direction === 'in' ? `${persona(m.personaId)?.name} → ${agent(m.agentId)?.alias ?? ''}` : m.action ? `${agent(m.agentId)?.alias} → трекер ${m.action.key}` : `${agent(m.agentId)?.alias} → ${persona(m.personaId)?.name}`;
   return h('div', { class: 'row', style: 'margin-bottom:6px' }, h('b', {}, who), h('span', { class: 'chip' }, KIND_RU[m.kind]), h('span', { class: `chip ${m.status === 'sent' || m.status === 'received' ? 'ok' : m.status === 'blocked' || m.status === 'rejected' ? 'bad' : 'warn'}` }, MSG_RU[m.status]), m.edited ? h('span', { class: 'chip acc' }, 'с твоими правками') : null, m.decisionId ? h('span', { class: 'chip' }, 'по решению') : null, h('span', { class: 'muted small' }, date(m.sentAt || m.createdAt)));
 }
 

@@ -10,6 +10,7 @@ import { SdlcExecutor, type Executor } from './executor.js';
 import { createHttpApp, ensureToken } from './http.js';
 import { ensureBasics } from './seed.js';
 import { OwnerNotifier, TelegramTarget } from './notify.js';
+import { SlackConnector } from './connector.js';
 
 function arg(name: string, def?: string): string | undefined { const i = process.argv.indexOf(`--${name}`); return i >= 0 ? process.argv[i + 1] : def; }
 
@@ -25,6 +26,8 @@ async function main() {
 
   const team = new Team({ db: new Db(path.join(home, 'aya.db')), executors });
   ensureBasics(team);
+  // the gateway reads Slack through the owner's own connector, in a service session
+  team.gateway.reader = new SlackConnector({ model: arg('model', process.env.AYA_MODEL) ?? null });
   const runtime = new Runtime(team, new SdkRunner(), { defaultModel: arg('model', process.env.AYA_MODEL) ?? null });
   const app = createHttpApp(team, runtime);
   // notifications outside the console: an own bot (AYA_TELEGRAM_TOKEN + AYA_TELEGRAM_CHAT), or the one sdlc already uses (--telegram sdlc)

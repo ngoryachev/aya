@@ -5,6 +5,13 @@ import type { AgentRunner, RunResult, RunSpec } from './runtime.js';
 
 const BLOCKED = ['Bash', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'WebFetch', 'WebSearch', 'Agent', 'Task', 'AskUserQuestion', 'TodoWrite'];
 
+/**
+ * The only way out of an agent's session is the team tools. The account's own connectors (Slack, mail, drive) attach
+ * to any session of a logged-in account regardless of setting sources, and the built-in set holds tools that reach
+ * outside (schedules, remote triggers, notifications): both are left out, not just denied by the permission mode.
+ */
+const SEALED = { strictMcpConfig: true, tools: ['Read', 'Glob', 'Grep'] };
+
 /** The agent's own process must not look like a nested Claude Code session. */
 function cleanEnv(): Record<string, string | undefined> {
   const out: Record<string, string | undefined> = {};
@@ -40,7 +47,7 @@ export class SdkRunner implements AgentRunner {
         options: {
           cwd: spec.cwd, systemPrompt: spec.systemPrompt, model: spec.model ?? undefined, resume: spec.resume ?? undefined,
           mcpServers: { team: server }, allowedTools: [...spec.tools.map((t) => `mcp__team__${t.name}`), 'Read', 'Glob', 'Grep'], disallowedTools: BLOCKED,
-          permissionMode: 'dontAsk', maxTurns: this.opts.maxTurns ?? 40, settingSources: [], abortController, env: cleanEnv(),
+          permissionMode: 'dontAsk', maxTurns: this.opts.maxTurns ?? 40, settingSources: [], ...SEALED, abortController, env: cleanEnv(),
         },
       });
       for await (const m of q) {
@@ -64,7 +71,7 @@ export class SdkRunner implements AgentRunner {
     const abortController = new AbortController();
     const timer = setTimeout(() => abortController.abort(), 60_000);
     try {
-      const q = query({ prompt, options: { systemPrompt: system, maxTurns: 1, permissionMode: 'dontAsk', disallowedTools: [...BLOCKED, 'Read', 'Glob', 'Grep'], settingSources: [], abortController, env: cleanEnv() } });
+      const q = query({ prompt, options: { systemPrompt: system, maxTurns: 1, permissionMode: 'dontAsk', disallowedTools: [...BLOCKED, 'Read', 'Glob', 'Grep'], settingSources: [], strictMcpConfig: true, tools: [], abortController, env: cleanEnv() } });
       for await (const m of q) if (m.type === 'result') return m.subtype === 'success' ? m.result : '';
       return '';
     } finally { clearTimeout(timer); }
