@@ -46,6 +46,8 @@ export interface Project {
   trackerProject: string | null;
   /** The branch the work starts from and is merged into, when it is not the repository's main one. */
   baseBranch: string | null;
+  /** The GitHub account the team pushes and opens pull requests with (a login `gh` is signed in to). */
+  ghUser: string | null;
   policy: ContentPolicy; status: 'active' | 'paused'; memory: string;
   budgetUsd: number | null; createdAt: string;
   /** Who merges accepted work: the owner, or the tech lead when the owner delegated it. */

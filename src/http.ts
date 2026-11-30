@@ -115,12 +115,12 @@ export function createHttpApp(team: Team, runtime: Runtime) {
 
   // ------------------------------------------------------------------ projects, personas, agents
   app.post('/api/projects', async (c) => {
-    const b = z.object({ name: z.string().min(1), goal: z.string(), repoPath: z.string().nullable().optional(), executor: z.string().optional(), pipeline: z.string().nullable().optional(), trackerProject: z.string().nullable().optional(), baseBranch: z.string().nullable().optional(), budgetUsd: z.number().positive().nullable().optional(), mergeBy: z.enum(['owner', 'techlead']).optional(), start: z.boolean().optional() }).parse(await c.req.json());
+    const b = z.object({ name: z.string().min(1), goal: z.string(), repoPath: z.string().nullable().optional(), executor: z.string().optional(), pipeline: z.string().nullable().optional(), trackerProject: z.string().nullable().optional(), baseBranch: z.string().nullable().optional(), ghUser: z.string().nullable().optional(), budgetUsd: z.number().positive().nullable().optional(), mergeBy: z.enum(['owner', 'techlead']).optional(), start: z.boolean().optional() }).parse(await c.req.json());
     if (b.repoPath && !fs.existsSync(b.repoPath)) throw new TeamError(`каталог ${b.repoPath} не найден`);
     return c.json(createProject(team, b), 201);
   });
   app.patch('/api/projects/:id', async (c) => {
-    const b = z.object({ status: z.enum(['active', 'paused']).optional(), mergeBy: z.enum(['owner', 'techlead']).optional(), name: z.string().trim().min(1).optional(), goal: z.string().optional(), memory: z.string().optional(), repoPath: z.string().nullable().optional(), baseBranch: z.string().nullable().optional(), budgetUsd: z.number().positive().nullable().optional(), pipeline: z.string().nullable().optional(), trackerProject: z.string().nullable().optional(), policy: z.object({ denyPatterns: z.array(z.string()), maxChars: z.number().int().positive(), allowCode: z.boolean() }).optional() }).parse(await c.req.json());
+    const b = z.object({ status: z.enum(['active', 'paused']).optional(), mergeBy: z.enum(['owner', 'techlead']).optional(), name: z.string().trim().min(1).optional(), goal: z.string().optional(), memory: z.string().optional(), repoPath: z.string().nullable().optional(), baseBranch: z.string().nullable().optional(), ghUser: z.string().nullable().optional(), budgetUsd: z.number().positive().nullable().optional(), pipeline: z.string().nullable().optional(), trackerProject: z.string().nullable().optional(), policy: z.object({ denyPatterns: z.array(z.string()), maxChars: z.number().int().positive(), allowCode: z.boolean() }).optional() }).parse(await c.req.json());
     const p = team.project(c.req.param('id'));
     if (b.repoPath && !fs.existsSync(b.repoPath)) throw new TeamError(`каталог ${b.repoPath} не найден`);
     const { status, ...rest } = b;

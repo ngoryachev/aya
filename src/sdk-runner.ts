@@ -12,6 +12,14 @@ const BLOCKED = ['Bash', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'WebFetch
  */
 const SEALED = { strictMcpConfig: true, tools: ['Read', 'Glob', 'Grep'] };
 
+/**
+ * With a working copy the agent works like a person at a terminal: a shell for everyone, file edits for the roles that
+ * write code, the repository's own instructions and skills. The connectors stay out, so people are still written to
+ * through the gateway only; a short list of irreversible commands is refused.
+ */
+const SHELL = ['Read', 'Glob', 'Grep', 'Bash', 'Skill'];
+const EDIT = ['Edit', 'Write', 'MultiEdit', 'NotebookEdit'];
+
 /** The agent's own process must not look like a nested Claude Code session. */
 function cleanEnv(): Record<string, string | undefined> {
   const out: Record<string, string | undefined> = {};
@@ -40,19 +48,26 @@ export class SdkRunner implements AgentRunner {
     let finish!: () => void; const finished = new Promise<void>((r) => { finish = r; });
     async function* input(): AsyncGenerator<SDKUserMessage> { yield userMessage(spec.prompt); await finished; }
 
+    const ws = spec.workspace ?? null;
+    const builtIn = ws ? [...SHELL, ...(ws.write ? EDIT : [])] : SEALED.tools;
     const result: RunResult = { sessionId: spec.resume, costUsd: 0, turns: 0, text: '' };
     try {
       const q = query({
         prompt: input(),
         options: {
           cwd: spec.cwd, systemPrompt: spec.systemPrompt, model: spec.model ?? undefined, resume: spec.resume ?? undefined,
-          mcpServers: { team: server }, allowedTools: [...spec.tools.map((t) => `mcp__team__${t.name}`), 'Read', 'Glob', 'Grep'], disallowedTools: BLOCKED,
-          permissionMode: 'dontAsk', maxTurns: this.opts.maxTurns ?? 40, settingSources: [], ...SEALED, abortController, env: cleanEnv(),
+          mcpServers: { team: server }, allowedTools: [...spec.tools.map((t) => `mcp__team__${t.name}`), ...builtIn], disallowedTools: [...BLOCKED.filter((t) => !builtIn.includes(t)), ...(ws?.deny ?? [])],
+          permissionMode: 'dontAsk', maxTurns: this.opts.maxTurns ?? (ws ? 200 : 40), settingSources: ws ? ['project'] : [], strictMcpConfig: true, tools: builtIn, abortController, env: { ...cleanEnv(), ...(ws?.env ?? {}) },
         },
       });
       for await (const m of q) {
         if (m.type === 'system' && m.subtype === 'init') result.sessionId = m.session_id;
-        if (m.type === 'assistant') { for (const b of m.message.content) if (b.type === 'text' && b.text.trim()) spec.onProgress?.(b.text); }
+        if (m.type === 'assistant') {
+          for (const b of m.message.content) {
+            if (b.type === 'text' && b.text.trim()) spec.onProgress?.(b.text);
+            if (b.type === 'tool_use' && (b.name === 'Bash' || EDIT.includes(b.name))) { const i = b.input as { command?: string; file_path?: string }; spec.onAction?.(b.name, b.name === 'Bash' ? String(i.command ?? '') : String(i.file_path ?? '')); }
+          }
+        }
         if (m.type === 'result') {
           result.sessionId = m.session_id || result.sessionId; result.costUsd = m.total_cost_usd ?? 0; result.turns = m.num_turns ?? 0;
           if (m.subtype === 'success') result.text = m.result ?? '';

@@ -95,6 +95,10 @@ const MIGRATIONS: string[] = [
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL, agent_id TEXT NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL,
     at TEXT, days TEXT, every_minutes INTEGER, enabled INTEGER NOT NULL DEFAULT 1, last_run_at TEXT, next_run_at TEXT NOT NULL, created_at TEXT NOT NULL);
   `,
+  // the account the team's own pushes and pull requests go under
+  `
+  ALTER TABLE projects ADD COLUMN gh_user TEXT;
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */
