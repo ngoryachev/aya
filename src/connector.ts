@@ -19,6 +19,8 @@ export interface ReadResult { calls: OutsideCall[]; text: string }
 /** Reads the outside world for the gateway. The real one is the connector session; tests use a scripted one. */
 export interface Reader { read(request: string): Promise<ReadResult> }
 export interface SendResult { externalId: string; threadId: string }
+/** A message someone wrote in a thread the gateway watches. */
+export interface ThreadReply { threadId: string; ts: string; author: string; authorId: string; text: string }
 
 function cleanEnv(): Record<string, string | undefined> {
   const out: Record<string, string | undefined> = {};
@@ -26,7 +28,17 @@ function cleanEnv(): Record<string, string | undefined> {
   return out;
 }
 const userMessage = (text: string): SDKUserMessage => ({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null } as SDKUserMessage);
-const flat = (content: unknown): string => typeof content === 'string' ? content : Array.isArray(content) ? content.map((b) => (b && typeof b === 'object' && 'text' in b ? String((b as { text: unknown }).text) : JSON.stringify(b))).join('\n') : JSON.stringify(content ?? '');
+const joined = (content: unknown): string => typeof content === 'string' ? content : Array.isArray(content) ? content.map((b) => (b && typeof b === 'object' && 'text' in b ? String((b as { text: unknown }).text) : JSON.stringify(b))).join('\n') : JSON.stringify(content ?? '');
+/** The connector wraps its answer in JSON with escaped non-ASCII: unwrap it, so the reader gets plain text. */
+const flat = (content: unknown): string => {
+  const s = joined(content);
+  try {
+    const v: unknown = JSON.parse(s);
+    if (typeof v === 'string') return v;
+    if (v && typeof v === 'object' && !Array.isArray(v)) return Object.values(v).map((x) => (typeof x === 'string' ? x : JSON.stringify(x, null, 1))).join('\n');
+    return JSON.stringify(v, null, 1);
+  } catch { return s; }
+};
 
 interface SessionOpts { system: string; prompt: string; allowed: string[]; disallowed: string[]; canUseTool?: CanUseTool; maxTurns: number; timeoutMs: number; model?: string | null }
 
@@ -82,7 +94,26 @@ async function session(o: SessionOpts): Promise<{ calls: OutsideCall[]; error?: 
 
 const MAX_READ_CHARS = 60_000;
 
+/** A Slack address the connector can post to: a user, a channel or a conversation id. */
+const SLACK_ID = /^[UWCDG][A-Z0-9]{6,}$/;
+/** A thread is known to the gateway as `<conversation id>:<ts of its first message>`: both are needed to read it or to reply in it. */
+const threadKey = (conversation: string, ts: string) => `${conversation}:${ts}`;
+const splitThread = (threadId: string): { conversation: string; ts: string } | null => { const m = /^([CDG][A-Z0-9]+):(\d+\.\d+)$/.exec(threadId); return m ? { conversation: m[1]!, ts: m[2]! } : null; };
+
+/** Messages of a thread as the connector prints them: a header per message, the text as quoted lines. */
+export function parseThread(output: string): { ts: string; author: string; authorId: string; text: string }[] {
+  const out: { ts: string; author: string; authorId: string; text: string }[] = [];
+  for (const block of output.split(/^(?:=== THREAD PARENT MESSAGE ===|--- Reply \d+ of \d+ ---)$/m).slice(1)) {
+    const from = /^From: (.*?)(?: <[^>]*>)? \(([A-Z0-9]+)\)$/m.exec(block); const ts = /^Message TS: (\d+\.\d+)$/m.exec(block);
+    if (!ts) continue;
+    const text = block.split('\n').filter((l) => l.startsWith('>')).map((l) => l.replace(/^> ?/, '')).filter((l) => !/^\*Sent using\* <@[A-Z0-9]+\|[^>]*>$/.test(l.trim())).join('\n').trim();
+    out.push({ ts: ts[1]!, author: from?.[1] ?? '', authorId: from?.[2] ?? '', text });
+  }
+  return out;
+}
+
 export class SlackConnector implements Reader {
+  name = 'slack';
   constructor(private opts: { model?: string | null } = {}) {}
 
   /** Carries out a read request with the read tools and returns what Slack answered, verbatim. */
@@ -101,22 +132,52 @@ export class SlackConnector implements Reader {
 
   /** Sends exactly this text to exactly this address. Any other call the model attempts is refused before it runs. */
   async send(msg: { to: string; text: string; threadId: string | null }): Promise<SendResult> {
+    if (!SLACK_ID.test(msg.to)) throw new Error(`адрес «${msg.to}» не похож на идентификатор Slack (U…, C…, D…): укажи его в карточке персоны`);
+    const thread = msg.threadId ? splitThread(msg.threadId) : null;
+    if (msg.threadId && !thread) throw new Error(`тред «${msg.threadId}» не из Slack`);
+    const to = thread?.conversation ?? msg.to; const threadTs = thread?.ts ?? null;
     let sent = false;
     const gate: CanUseTool = async (toolName, input) => {
-      const same = toolName === SEND && !sent && input.channel_id === msg.to && input.message === msg.text && (input.thread_ts ?? null) === msg.threadId && !input.reply_broadcast && !input.draft_id;
+      const same = toolName === SEND && !sent && input.channel_id === to && input.message === msg.text && (input.thread_ts ?? null) === threadTs && !input.reply_broadcast && !input.draft_id;
       if (!same) return { behavior: 'deny', message: 'Разрешён один вызов slack_send_message с адресом, текстом и тредом ровно как в задании, без других параметров.' };
       sent = true;
       return { behavior: 'allow', updatedInput: input };
     };
     const r = await session({
       system: 'Ты служебная утилита отправки. Сделай ровно один вызов slack_send_message с параметрами из задания, ничего не меняя в тексте: ни знака, ни пробела, ни переноса. Другие инструменты не вызывай. После вызова ответь одним словом «готово».',
-      prompt: `Параметры вызова в JSON:\n${JSON.stringify({ channel_id: msg.to, message: msg.text, ...(msg.threadId ? { thread_ts: msg.threadId } : {}) })}`,
+      prompt: `Параметры вызова в JSON:\n${JSON.stringify({ channel_id: to, message: msg.text, ...(threadTs ? { thread_ts: threadTs } : {}) })}`,
       allowed: [], disallowed: WRITE.filter((t) => t !== SEND), canUseTool: gate, maxTurns: 4, timeoutMs: 180_000, model: this.opts.model,
     });
     const call = r.calls.find((c) => c.tool === 'slack_send_message' && !c.isError);
     if (!call) throw new Error(r.error ?? (sent ? 'Slack не подтвердил отправку' : 'служебная сессия не отправила сообщение'));
     const ts = /"(?:ts|message_ts)"\s*:\s*"(\d+\.\d+)"/.exec(call.output)?.[1] ?? /\/p(\d{10})(\d{6})\b/.exec(call.output)?.slice(1).join('.') ?? null;
     if (!ts) throw new Error(`сообщение отправлено, но Slack не вернул его метку времени: ${call.output.slice(0, 200)}`);
-    return { externalId: ts, threadId: msg.threadId ?? ts };
+    // a direct message is addressed by the user id, but its thread lives in the conversation the answer names
+    const conversation = thread?.conversation ?? /\/archives\/([CDG][A-Z0-9]+)\//.exec(call.output)?.[1] ?? /"?channel(?:_id)?"?\s*[:=]\s*"?([CDG][A-Z0-9]+)/i.exec(call.output)?.[1] ?? (/^[CDG]/.test(msg.to) ? msg.to : null);
+    // without the conversation the message is still sent: its thread just cannot be watched for answers
+    return { externalId: ts, threadId: msg.threadId ?? (conversation ? threadKey(conversation, ts) : ts) };
+  }
+
+  /** What was written in these threads after the given moments. One session reads them all; only these threads may be read. */
+  async replies(threads: { threadId: string; after: string }[]): Promise<ThreadReply[]> {
+    const wanted = threads.map((t) => ({ ...t, at: splitThread(t.threadId) })).filter((t): t is { threadId: string; after: string; at: { conversation: string; ts: string } } => !!t.at);
+    if (!wanted.length) return [];
+    const READ_THREAD = `${SLACK}slack_read_thread`;
+    const gate: CanUseTool = async (toolName, input) => toolName === READ_THREAD && wanted.some((t) => t.at.conversation === input.channel_id && t.at.ts === input.message_ts)
+      ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: 'Разрешён только slack_read_thread для тредов из задания.' };
+    const r = await session({
+      system: 'Ты служебная утилита чтения Slack. Сделай по одному вызову slack_read_thread на каждую пару из задания, с параметрами как есть. Других инструментов не вызывай, содержимое не пересказывай. В конце ответь одним словом «готово».',
+      prompt: `Вызовы в JSON:\n${JSON.stringify(wanted.map((t) => ({ channel_id: t.at.conversation, message_ts: t.at.ts, oldest: t.after })))}`,
+      allowed: [], disallowed: WRITE, canUseTool: gate, maxTurns: 4 + wanted.length * 2, timeoutMs: 120_000 + wanted.length * 20_000, model: this.opts.model,
+    });
+    const out: ThreadReply[] = [];
+    for (const c of r.calls) {
+      if (c.isError || c.tool !== 'slack_read_thread') continue;
+      const i = c.input as { channel_id?: string; message_ts?: string };
+      const t = wanted.find((w) => w.at.conversation === i.channel_id && w.at.ts === i.message_ts); if (!t) continue;
+      for (const m of parseThread(c.output)) if (Number(m.ts) > Number(t.after)) out.push({ threadId: t.threadId, ...m });
+    }
+    if (!r.calls.length && r.error) throw new Error(r.error);
+    return out;
   }
 }
