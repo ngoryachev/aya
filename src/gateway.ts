@@ -8,6 +8,8 @@ import type { Reader } from './connector.js';
 export interface Channel {
   name: string;
   send(msg: { to: string; text: string; threadId: string | null }): Promise<{ externalId: string; threadId: string }>;
+  /** What people wrote in these threads after the given message ids. A channel without it has no way to hear answers by itself. */
+  replies?(threads: { threadId: string; after: string }[]): Promise<{ threadId: string; ts: string; author: string; text: string }[]>;
 }
 
 export class MockChannel implements Channel {
@@ -306,7 +308,7 @@ export class Gateway {
 
   // ------------------------------------------------------------------ incoming
   /** Something arrived from outside. It is matched to its thread and passed on as data. */
-  receive(input: { threadId?: string; replyTo?: string; text: string; bySubstitute?: boolean }): Message {
+  receive(input: { threadId?: string; replyTo?: string; text: string; bySubstitute?: boolean; externalId?: string | null }): Message {
     const { team } = this;
     const origin = input.replyTo ? this.message(input.replyTo) : team.db.one<Message>('messages', "thread_id = ? AND direction = 'out' ORDER BY created_at DESC", input.threadId ?? '');
     if (!origin || !origin.personaId) throw new TeamError('не нашёл, на какое сообщение это ответ', 404);
@@ -314,7 +316,7 @@ export class Gateway {
     const m: Message = {
       id: newId('m'), projectId: origin.projectId, direction: 'in', channel: origin.channel, agentId: origin.agentId, personaId: persona.id, kind: origin.kind,
       threadId: origin.threadId, decisionId: origin.decisionId, taskId: origin.taskId, draftText: input.text, finalText: input.text, status: 'received', edited: false,
-      violations: [], externalId: null, rejectReason: null, action: null, createdAt: now(), sentAt: null,
+      violations: [], externalId: input.externalId ?? null, rejectReason: null, action: null, createdAt: now(), sentAt: null,
     };
     team.db.insert('messages', m);
     team.emit({ type: 'gateway.received', projectId: m.projectId, actor: { kind: 'persona', id: persona.id }, decisionId: m.decisionId, taskId: m.taskId, summary: `Ответ от ${persona.name}${input.bySubstitute ? ' (ИИ-подмена)' : ''}: ${input.text.slice(0, 140)}`, payload: { messageId: m.id, bySubstitute: !!input.bySubstitute } });
@@ -328,6 +330,41 @@ export class Gateway {
     }
     if (m.agentId) team.wake(m.agentId, 'message_reply', { messageId: m.id });
     return m;
+  }
+
+  private polling = false;
+  /**
+   * Asks the channels that can tell what was answered in the threads still waiting for an answer: those where the last
+   * word is the team's. Whatever the gateway did not send itself is taken as an answer. Returns how many arrived.
+   */
+  async pollReplies(maxAgeDays = 14): Promise<number> {
+    if (this.polling) return 0;
+    this.polling = true; let got = 0;
+    try {
+      const since = new Date(Date.now() - maxAgeDays * 86_400_000).toISOString();
+      for (const [name, channel] of this.channels) {
+        if (!channel.replies) continue;
+        const sent = this.team.db.all<Message>('messages', "channel = ? AND direction = 'out' AND status = 'sent' AND persona_id IS NOT NULL AND thread_id IS NOT NULL AND sent_at > ? ORDER BY created_at", name, since);
+        const threads = new Map<string, { after: string; known: Set<string> }>();
+        for (const threadId of new Set(sent.map((m) => m.threadId!))) {
+          const all = this.team.db.all<Message>('messages', 'thread_id = ? AND channel = ? ORDER BY created_at', threadId, name);
+          if (all[all.length - 1]!.direction !== 'out') continue;   // answered, and the team has not written since
+          const ids = all.map((m) => m.externalId).filter((x): x is string => !!x);
+          if (ids.length) threads.set(threadId, { after: ids.reduce((a, b) => (Number(b) > Number(a) ? b : a)), known: new Set(ids) });
+        }
+        if (!threads.size) continue;
+        let replies;
+        try { replies = await channel.replies([...threads].map(([threadId, t]) => ({ threadId, after: t.after }))); } catch (e) {
+          this.team.emit({ type: 'gateway.error', actor: SYSTEM, summary: `Не удалось проверить ответы в канале «${name}»: ${e instanceof Error ? e.message : String(e)}` });
+          continue;
+        }
+        for (const r of replies.sort((a, b) => Number(a.ts) - Number(b.ts))) {
+          const t = threads.get(r.threadId); if (!t || t.known.has(r.ts) || !r.text.trim()) continue;
+          t.known.add(r.ts); this.receive({ threadId: r.threadId, text: r.text, externalId: r.ts }); got++;
+        }
+      }
+    } finally { this.polling = false; }
+    return got;
   }
 
   /** A structured answer names an option first: "Вариант B. Комментарий…" or just "B — …". */

@@ -230,6 +230,37 @@ describe('gateway', () => {
     expect(woken).toContain('message_rejected');
   });
 
+  it('hears answers in the threads that wait for one, once each, and ignores its own messages', async () => {
+    start(); await c.runtime.settle();
+    const dev = c.team.agentByAlias(project.id, 'Даша');
+    const sentTo: string[] = []; let asked: { threadId: string; after: string }[] = [];
+    let inThread: { threadId: string; ts: string; author: string; text: string }[] = [];
+    c.team.gateway.channels.set('chat', { name: 'chat', send: async (m) => { sentTo.push(m.to); return { externalId: '100.000001', threadId: m.threadId ?? 'D1:100.000001' }; }, replies: async (threads) => { asked = threads; return inThread; } });
+    const ann = createPersona(c.team, { name: 'Анна', title: 'QA', channel: 'chat', address: 'U123' });
+    c.team.gateway.setContact(dev.id, ann.id, 'approved');
+    const m = await c.team.gateway.submit({ agentId: dev.id, personaId: ann.id, kind: 'question', text: 'Какой статус?' });
+    expect(await c.team.gateway.pollReplies()).toBe(0);   // nothing is sent yet, so nothing is asked
+    expect(asked).toEqual([]);
+    await c.team.gateway.approve(m.id);
+    expect(sentTo).toEqual(['U123']);
+
+    inThread = [{ threadId: 'D1:100.000001', ts: '100.000001', author: 'Владелец', text: 'сам вопрос' }, { threadId: 'D1:100.000001', ts: '101.000000', author: 'Анна', text: 'Всё починили.' }];
+    expect(await c.team.gateway.pollReplies()).toBe(1);
+    expect(asked).toEqual([{ threadId: 'D1:100.000001', after: '100.000001' }]);
+    const got = c.team.gateway.messages(project.id).find((x) => x.direction === 'in' && x.threadId === 'D1:100.000001')!;
+    expect(got.draftText).toBe('Всё починили.');
+    expect(got.externalId).toBe('101.000000');
+    asked = [];
+    expect(await c.team.gateway.pollReplies()).toBe(0);   // answered: the thread is not asked about again
+    expect(asked).toEqual([]);
+  });
+
+  it('reads the messages of a Slack thread as the connector prints them', async () => {
+    const { parseThread } = await import('../src/connector.js');
+    const out = '=== THREAD PARENT MESSAGE ===\nFrom: Owner Name <o@example.com> (U1)\nTime: 2026-12-01 01:17:28 +04\nMessage TS: 100.000001\n> [Майя · ПМ] Вопрос\n> вторая строка\n> *Sent using* <@UAPP|Claude>\n\n=== THREAD REPLIES (1 total) ===\n\n--- Reply 1 of 1 ---\nFrom: Anna (U2)\nTime: 2026-12-01 01:18:33 +04\nMessage TS: 101.000000\n> Ответ\n';
+    expect(parseThread(out)).toEqual([{ ts: '100.000001', author: 'Owner Name', authorId: 'U1', text: '[Майя · ПМ] Вопрос\nвторая строка' }, { ts: '101.000000', author: 'Anna', authorId: 'U2', text: 'Ответ' }]);
+  });
+
   it('writes to the tracker only through approval, signed with the alias', async () => {
     start(); await c.runtime.settle();
     (c.team.gateway.tracker as any).create({ key: 'DEMO-1', project: 'DEMO', title: 'Внешняя задача' });

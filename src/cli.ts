@@ -26,8 +26,10 @@ async function main() {
 
   const team = new Team({ db: new Db(path.join(home, 'aya.db')), executors });
   ensureBasics(team);
-  // the gateway reads Slack through the owner's own connector, in a service session
-  team.gateway.reader = new SlackConnector({ model: arg('model', process.env.AYA_MODEL) ?? null });
+  // the gateway reads and writes Slack through the owner's own connector, in a service session
+  const slack = new SlackConnector({ model: arg('model', process.env.AYA_MODEL) ?? null });
+  team.gateway.reader = slack;
+  team.gateway.channels.set('slack', slack);   // personas whose channel is `slack` are written to for real, from the owner's account
   const runtime = new Runtime(team, new SdkRunner(), { defaultModel: arg('model', process.env.AYA_MODEL) ?? null });
   const app = createHttpApp(team, runtime);
   // notifications outside the console: an own bot (AYA_TELEGRAM_TOKEN + AYA_TELEGRAM_CHAT), or the one sdlc already uses (--telegram sdlc)
@@ -39,6 +41,9 @@ async function main() {
   } catch (e) { console.warn(`[aya] telegram notifications are off: ${e instanceof Error ? e.message : String(e)}`); }
   runtime.recover();
   team.exec.startTicker(Number(process.env.AYA_SYNC_MS ?? 5000));
+  // answers people give in Slack threads: asked for only while some thread waits for one
+  const replyTimer = setInterval(() => { void team.gateway.pollReplies().catch((e) => console.warn(`[aya] reply poll failed: ${e instanceof Error ? e.message : String(e)}`)); }, Number(process.env.AYA_REPLY_POLL_MS ?? 120_000));
+  replyTimer.unref();
 
   serve({ fetch: app.fetch, port, hostname: host }, () => {
     console.log(`[aya] data: ${home}`);
