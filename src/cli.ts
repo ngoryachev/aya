@@ -52,12 +52,13 @@ async function main() {
   // answers people give in Slack threads: asked for only while some thread waits for one
   const replyTimer = setInterval(() => { void team.gateway.pollReplies().catch((e) => console.warn(`[aya] reply poll failed: ${e instanceof Error ? e.message : String(e)}`)); }, Number(process.env.AYA_REPLY_POLL_MS ?? 120_000));
   replyTimer.unref();
+  team.schedules.start();
 
   serve({ fetch: app.fetch, port, hostname: host }, () => {
     console.log(`[aya] data: ${home}`);
     console.log(`[aya] open: http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${port}/?t=${ensureToken(team)}`);
   });
-  const stop = () => { runtime.stop(); team.exec.stopTicker(); process.exit(0); };
+  const stop = () => { runtime.stop(); team.exec.stopTicker(); team.schedules.stop(); process.exit(0); };
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
 }
 

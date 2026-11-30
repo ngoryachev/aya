@@ -144,6 +144,15 @@ export interface AgentRun {
 export interface TrackerIssue {
   key: string; project: string; title: string; description: string; status: string;
   comments: { at: string; author: string; text: string }[]; createdAt: string; updatedAt: string;
+  /** Who moved the issue between statuses and when, the oldest first. Absent when the tracker does not keep it. */
+  statusHistory?: { at: string; author: string; from: string; to: string }[];
+}
+
+/** An assignment an agent gets by the clock: every N minutes, or at a time of day on the given days of the week (1 Monday … 7 Sunday). */
+export interface Schedule {
+  id: string; projectId: string; agentId: string; title: string; text: string;
+  at: string | null; days: number[] | null; everyMinutes: number | null;
+  enabled: boolean; lastRunAt: string | null; nextRunAt: string; createdAt: string;
 }
 
 export interface TeamEvent {

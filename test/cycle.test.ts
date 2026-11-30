@@ -162,6 +162,44 @@ describe('a project on its own branch', () => {
   });
 });
 
+describe('schedules', () => {
+  it('wake an agent with the assignment of the owner when due, once per slot, and wait while paused', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!;
+    const got: string[] = [];
+    c.runner.scripts.pm = async (w) => { if (w.reason === 'schedule') got.push(String(w.payload.text)); };
+    const mon0900 = new Date(2026, 10, 30, 9, 0);   // a Monday
+    const s = c.team.schedules.create({ agentId: pm.id, title: 'Статус', text: 'Проверь статус фиксов', at: '10:00', days: [1, 2, 3, 4, 5] }, mon0900);
+    expect(new Date(s.nextRunAt)).toEqual(new Date(2026, 10, 30, 10, 0));
+    expect(c.team.schedules.tick(new Date(2026, 10, 30, 9, 59))).toBe(0);
+    expect(c.team.schedules.tick(new Date(2026, 10, 30, 10, 0))).toBe(1);
+    expect(c.team.schedules.tick(new Date(2026, 10, 30, 10, 1))).toBe(0);   // the slot is spent
+    await c.runtime.settle();
+    expect(got).toEqual(['Проверь статус фиксов']);
+    expect(new Date(c.team.schedules.get(s.id).nextRunAt)).toEqual(new Date(2026, 11, 1, 10, 0));
+
+    // Friday's run is followed by Monday's; a week of downtime gives one run, not five
+    expect(c.team.schedules.tick(new Date(2026, 11, 4, 10, 0))).toBe(1);
+    expect(new Date(c.team.schedules.get(s.id).nextRunAt)).toEqual(new Date(2026, 11, 7, 10, 0));
+    await c.runtime.settle();
+    expect(c.team.schedules.tick(new Date(2026, 11, 15, 12, 0))).toBe(1);
+    expect(c.team.schedules.tick(new Date(2026, 11, 15, 12, 0))).toBe(0);
+    await c.runtime.settle();
+    expect(got.length).toBe(3);
+
+    c.team.setProjectStatus(project.id, 'paused');
+    expect(c.team.schedules.tick(new Date(2026, 11, 16, 10, 0))).toBe(0);
+    c.team.setProjectStatus(project.id, 'active');
+    c.team.schedules.update(s.id, { enabled: false });
+    expect(c.team.schedules.tick(new Date(2026, 11, 17, 10, 0))).toBe(0);
+
+    const every = c.team.schedules.create({ agentId: pm.id, title: 'Часто', text: 'Глянь', everyMinutes: 30 }, mon0900);
+    expect(new Date(every.nextRunAt)).toEqual(new Date(2026, 10, 30, 9, 30));
+    expect(() => c.team.schedules.create({ agentId: pm.id, title: 'x', text: 'y' })).toThrow('одно из двух');
+    expect(() => c.team.schedules.create({ agentId: pm.id, title: 'x', text: 'y', everyMinutes: 1 })).toThrow('не меньше 5');
+  });
+});
+
 describe('style lessons', () => {
   it('reach the very next message without a restart', async () => {
     start();

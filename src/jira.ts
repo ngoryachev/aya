@@ -35,7 +35,8 @@ export function adfToText(node: Adf | string | null | undefined): string {
 }
 const textToAdf = (text: string) => ({ type: 'doc', version: 1, content: text.split(/\n{2,}/).map((p) => ({ type: 'paragraph', content: p.split('\n').flatMap((line, i) => [...(i ? [{ type: 'hardBreak' }] : []), ...(line ? [{ type: 'text', text: line }] : [])]) })) });
 
-interface JiraIssue { key: string; fields: { summary?: string; description?: Adf | null; status?: { name?: string }; project?: { key?: string }; created?: string; updated?: string; comment?: { comments?: { created: string; author?: { displayName?: string }; body?: Adf }[] } } }
+interface JiraChange { created: string; author?: { displayName?: string }; items?: { field?: string; fromString?: string | null; toString?: string | null }[] }
+interface JiraIssue { key: string; changelog?: { histories?: JiraChange[] }; fields: { summary?: string; description?: Adf | null; status?: { name?: string }; project?: { key?: string }; created?: string; updated?: string; comment?: { comments?: { created: string; author?: { displayName?: string }; body?: Adf }[] } } }
 
 export class JiraTracker implements Tracker {
   private auth: string; private base: string;
@@ -67,12 +68,13 @@ export class JiraTracker implements Tracker {
       key: i.key, project: f.project?.key ?? i.key.split('-')[0]!, title: f.summary ?? '', description: adfToText(f.description).trim(), status: f.status?.name ?? '',
       comments: (f.comment?.comments ?? []).map((c) => ({ at: c.created, author: c.author?.displayName ?? '', text: adfToText(c.body).trim() })),
       createdAt: f.created ?? '', updatedAt: f.updated ?? '',
+      ...(i.changelog ? { statusHistory: (i.changelog.histories ?? []).flatMap((h) => (h.items ?? []).filter((x) => x.field === 'status').map((x) => ({ at: h.created, author: h.author?.displayName ?? '', from: x.fromString ?? '', to: x['toString'] ?? '' }))).sort((a, b) => a.at.localeCompare(b.at)) } : {}),
     };
   }
 
   async get(key: string): Promise<TrackerIssue | null> {
     if (!KEY.test(key)) throw new TeamError(`«${key}» не похоже на ключ задачи`);
-    const i = await this.call<JiraIssue>('GET', `/rest/api/3/issue/${key}?fields=summary,description,status,project,created,updated,comment`);
+    const i = await this.call<JiraIssue>('GET', `/rest/api/3/issue/${key}?fields=summary,description,status,project,created,updated,comment&expand=changelog`);
     return i ? this.issue(i) : null;
   }
 
