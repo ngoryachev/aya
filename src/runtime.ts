@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { newId, now } from './db.js';
 import type { Agent, AgentRun, Checkpoint, Decision, Message, Project, Role, Task, Wakeup } from './types.js';
+import type { Workspace, Workspaces } from './workspace.js';
 import { SYSTEM, type Team } from './team.js';
 import { toolsFor, type ToolCtx, type ToolDef } from './tools.js';
 
@@ -12,6 +13,10 @@ export interface RunSpec {
   /** What woke the agent up, as structured data (the prompt carries the same as text). */
   wakeups: Wakeup[];
   onProgress?: (text: string) => void;
+  /** The agent's own working copy of the code with a shell, when the project has a repository. */
+  workspace?: Workspace | null;
+  /** What the agent did in its working copy: a shell command or a file it changed. */
+  onAction?: (tool: string, what: string) => void;
 }
 export interface RunResult { sessionId: string | null; costUsd: number; turns: number; text: string; error?: string }
 /** Runs one turn of an agent. The real one talks to Claude through the Agent SDK; tests use a scripted one. */
@@ -31,6 +36,8 @@ export interface RuntimeOptions {
   maxConcurrent?: number; maxRunsPerHour?: number; defaultModel?: string | null;
   /** A session is continued only while it is fresh and short: after this idle time or this many turns the agent starts a new one. */
   sessionIdleMs?: number; sessionMaxRuns?: number;
+  /** Gives the agents working copies of the code. Without it they only read the project's repository where it lies. */
+  workspaces?: Workspaces | null;
 }
 
 /** The agents' working loop: takes queued wakeups, runs a turn per agent, keeps the session for the next turn. */
@@ -115,10 +122,16 @@ export class Runtime {
     team.emit({ type: 'agent.run_started', projectId: project.id, actor: { kind: 'agent', id: agent.id }, summary: `${agent.alias}: ход начат (${wakeups.map((w) => REASON_TITLES[w.reason] ?? w.reason).join(', ')})`, payload: { runId: run.id, reasons: wakeups.map((w) => w.reason) } });
 
     const resume = this.sessionToResume(agent);
+    let workspace: Workspace | null = null;
+    if (this.opts.workspaces) {
+      try { workspace = await this.opts.workspaces.prepare(project, agent, role.name === 'developer'); }
+      catch (e) { team.emit({ type: 'workspace.error', projectId: project.id, actor: SYSTEM, summary: `Рабочая копия для ${agent.alias} не готова: ${(e instanceof Error ? e.message : String(e)).slice(0, 300)}` }); }
+    }
     const spec: RunSpec = {
       agent, role, project, systemPrompt: this.systemPrompt(agent, role, project, !resume), prompt: wakeups.map((w) => this.wakePrompt(w)).join('\n\n---\n\n'),
-      resume, tools: toolsFor(role.name, role.tools), ctx: { team, agent }, cwd: project.repoPath && fs.existsSync(project.repoPath) ? project.repoPath : process.cwd(),
-      model: agent.model ?? role.model ?? this.opts.defaultModel ?? null, signal: abort.signal, wakeups,
+      resume, tools: toolsFor(role.name, role.tools), ctx: { team, agent }, cwd: workspace?.path ?? (project.repoPath && fs.existsSync(project.repoPath) ? project.repoPath : process.cwd()),
+      model: agent.model ?? role.model ?? this.opts.defaultModel ?? null, signal: abort.signal, wakeups, workspace,
+      onAction: (tool, what) => team.emit({ type: 'agent.action', projectId: project.id, actor: { kind: 'agent', id: agent.id }, summary: `${agent.alias} ${tool === 'Bash' ? '$' : `${tool}:`} ${what.replace(/\s+/g, ' ').slice(0, 300)}`, payload: { runId: run.id, tool, what: what.slice(0, 4000) } }),
     };
     let result: RunResult;
     try {
@@ -163,8 +176,9 @@ export class Runtime {
       readPrompt('common.md'),
       `# Кто ты\n\nТы ${agent.alias}, ${role.title} в команде проекта «${project.name}». Подчиняешься: ${boss}.\n\n${role.responsibilities}`,
       rolePrompt,
-      [`# Проект\n\nЦель: ${project.goal || 'не задана'}`, `Репозиторий: ${project.repoPath ?? 'не задан'} (тебе доступно чтение: Read, Glob, Grep)`,
-        project.baseBranch ? `Ветка проекта: ${project.baseBranch}. Работа исполнителя начинается от неё и сливается в неё. Файлы на диске могут быть на другой ветке: то, что ты читаешь, не обязательно совпадает с веткой проекта.` : '',
+      this.opts.workspaces && project.repoPath ? readPrompt(role.name === 'developer' ? 'code-write.md' : 'code-read.md') : '',
+      [`# Проект\n\nЦель: ${project.goal || 'не задана'}`, this.opts.workspaces && project.repoPath ? 'Репозиторий: у тебя своя рабочая копия, ты в ней находишься (текущий каталог).' : `Репозиторий: ${project.repoPath ?? 'не задан'} (тебе доступно чтение: Read, Glob, Grep)`,
+        project.baseBranch ? `Ветка проекта: ${project.baseBranch}. Работа начинается от неё и сливается в неё.${this.opts.workspaces ? '' : ' Файлы на диске могут быть на другой ветке: то, что ты читаешь, не обязательно совпадает с веткой проекта.'}` : '',
         project.trackerProject ? `Задачи проекта в трекере компании: ${project.trackerProject} (tracker_list показывает открытые, tracker_get — задачу целиком с комментариями)` : '',
         `Исполнитель: ${project.executor}`].filter(Boolean).join('\n'),
       project.memory ? `# Память проекта\n\n${project.memory}` : '',

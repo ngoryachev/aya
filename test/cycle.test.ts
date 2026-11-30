@@ -162,6 +162,24 @@ describe('a project on its own branch', () => {
   });
 });
 
+describe('work done by a developer directly', () => {
+  it('is handed in with its branch and pull request and goes to acceptance like the work of the executor', async () => {
+    start(); await c.runtime.settle();
+    const dev = c.team.agentByAlias(project.id, 'Даша'); const other = c.team.agentByAlias(project.id, 'Дима');
+    const { toolsFor, callTool } = await import('../src/tools.js');
+    const submit = toolsFor('developer', []).find((x) => x.name === 'task_submit')!;
+    const t = c.team.createTask({ projectId: project.id, title: 'Починить событие', description: 'APP-1' }, { kind: 'owner' });
+    c.team.assignTask(t.id, dev.id, { kind: 'owner' });
+    const args = { task_id: t.id, branch: 'APP-1_fix', pr_url: 'https://example.test/pr/7', summary: 'Событие не отправлялось, теперь отправляется; тесты рядом проходят' };
+    expect((await callTool(submit, { team: c.team, agent: other }, args)).isError).toBe(true);   // not their task
+    const r = await callTool(submit, { team: c.team, agent: dev }, args);
+    expect(r.isError).toBe(false);
+    const done = c.team.task(t.id);
+    expect([done.status, done.branch, done.prUrl, done.executorStatus]).toEqual(['verify', 'APP-1_fix', 'https://example.test/pr/7', 'direct']);
+    expect((await callTool(submit, { team: c.team, agent: dev }, args)).isError).toBe(true);     // already handed in
+  });
+});
+
 describe('memory', () => {
   it('replaces the earlier note on the same topic and keeps the others', () => {
     start();

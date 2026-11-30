@@ -12,6 +12,7 @@ import { ensureBasics } from './seed.js';
 import { OwnerNotifier, TelegramTarget } from './notify.js';
 import { SlackConnector } from './connector.js';
 import { JiraTracker } from './jira.js';
+import { Workspaces } from './workspace.js';
 
 function arg(name: string, def?: string): string | undefined { const i = process.argv.indexOf(`--${name}`); return i >= 0 ? process.argv[i + 1] : def; }
 
@@ -38,7 +39,7 @@ async function main() {
     if (tracker) { team.gateway.tracker = tracker; console.log(`[aya] tracker: Jira${jira === 'sdlc' ? ' (the sdlc account)' : ''}`); }
   } catch (e) { console.warn(`[aya] Jira is not connected, the tracker is simulated: ${e instanceof Error ? e.message : String(e)}`); }
   team.gateway.channels.set('slack', slack);   // personas whose channel is `slack` are written to for real, from the owner's account
-  const runtime = new Runtime(team, new SdkRunner(), { defaultModel: arg('model', process.env.AYA_MODEL) ?? null });
+  const runtime = new Runtime(team, new SdkRunner(), { defaultModel: arg('model', process.env.AYA_MODEL) ?? null, workspaces: new Workspaces(home) });
   const app = createHttpApp(team, runtime);
   // notifications outside the console: an own bot (AYA_TELEGRAM_TOKEN + AYA_TELEGRAM_CHAT), or the one sdlc already uses (--telegram sdlc)
   const tg = arg('telegram', process.env.AYA_TELEGRAM);
