@@ -290,11 +290,15 @@ export class Team {
   }
 
   // ------------------------------------------------------------------ memory
-  appendMemory(scope: 'agent' | 'project', id: string, text: string, by: Actor) {
+  /** A note for the turns to come. With a topic it takes the place of the earlier note on the same topic instead of piling up next to it. */
+  appendMemory(scope: 'agent' | 'project', id: string, text: string, by: Actor, topic?: string | null) {
     const table = scope === 'agent' ? 'agents' : 'projects';
     const cur = this.db.get<{ memory: string }>(table, id)?.memory ?? '';
-    const line = `- ${now().slice(0, 10)}: ${text.trim()}`;
-    this.db.update(table, id, { memory: (cur ? `${cur}\n` : '') + line });
+    const tag = topic?.trim().replace(/[\[\]\n]/g, ' ').trim() || null;
+    const entries = cur ? cur.split(/\n(?=- \d{4}-\d{2}-\d{2}(?: \[[^\]\n]*\])?: )/) : [];
+    const kept = tag ? entries.filter((e) => !e.startsWith('- ') || e.slice(13, 13 + tag.length + 3).toLowerCase() !== `[${tag}]:`.toLowerCase()) : entries;
+    const line = `- ${now().slice(0, 10)}${tag ? ` [${tag}]` : ''}: ${text.trim()}`;
+    this.db.update(table, id, { memory: [...kept, line].join('\n') });
     const projectId = scope === 'project' ? id : this.agent(id).projectId;
     this.emit({ type: 'memory.appended', projectId, actor: by, summary: `Память (${scope === 'agent' ? 'агент' : 'проект'}): ${text.trim().slice(0, 120)}`, payload: { scope, id } });
   }

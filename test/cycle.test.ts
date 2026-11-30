@@ -162,6 +162,24 @@ describe('a project on its own branch', () => {
   });
 });
 
+describe('memory', () => {
+  it('replaces the earlier note on the same topic and keeps the others', () => {
+    start();
+    const by = { kind: 'owner' as const };
+    c.team.appendMemory('project', project.id, 'Договорились о формате id', by);
+    c.team.appendMemory('project', project.id, 'Три тикета ждут проверки\nвторая строка', by, 'статус фиксов');
+    c.team.appendMemory('project', project.id, 'Другое', by, 'план');
+    c.team.appendMemory('project', project.id, 'Все тикеты приняты', by, 'Статус фиксов');
+    const m = c.team.project(project.id).memory;
+    expect(m).toContain('Договорились о формате id');
+    expect(m).toContain('[план]: Другое');
+    expect(m).toContain('[Статус фиксов]: Все тикеты приняты');
+    expect(m).not.toContain('Три тикета ждут проверки');
+    expect(m).not.toContain('вторая строка');
+    expect(m.split('\n').filter((l) => l.startsWith('- ')).length).toBe(3);
+  });
+});
+
 describe('schedules', () => {
   it('wake an agent with the assignment of the owner when due, once per slot, and wait while paused', async () => {
     start(); await c.runtime.settle();

@@ -131,7 +131,7 @@ export class Runtime {
     this.running.delete(agent.id);
     const fresh = team.db.get<Agent>('agents', agent.id);
     team.db.update('agents', agent.id, { status: fresh?.status === 'paused' ? 'paused' : 'idle', sessionId: result.sessionId ?? agent.sessionId });
-    team.db.update('agent_runs', run.id, { status: aborted ? 'aborted' : result.error ? 'failed' : 'done', sessionId: result.sessionId, costUsd: result.costUsd, turns: result.turns, summary: result.text.slice(0, 4000), error: result.error ?? null, endedAt: now() });
+    team.db.update('agent_runs', run.id, { status: aborted ? 'aborted' : result.error ? 'failed' : 'done', sessionId: result.sessionId, costUsd: result.costUsd, turns: result.turns, summary: result.text.slice(0, 30_000), error: result.error ?? null, endedAt: now() });
     // an interrupted turn keeps its work queued, so nothing the agent was told is lost
     for (const w of wakeups) team.db.update('wakeups', w.id, aborted ? { status: 'queued', startedAt: null } : { status: result.error ? 'failed' : 'done', error: result.error ?? null, endedAt: now() });
     if (aborted) team.emit({ type: 'agent.run_aborted', projectId: project.id, actor: SYSTEM, summary: `Ход ${agent.alias} прерван`, payload: { runId: run.id } });
