@@ -26,6 +26,8 @@ export interface Role {
   id: string; name: string; title: string; responsibilities: string;
   /** Path of the prompt file (relative to prompts/) or inline text. */
   prompt: string; tools: string[]; model: string | null;
+  /** What the role has learnt and the owner's rules for it: read by every agent of the role, in every project. */
+  memory: string;
   /** Classes this role may decide when the owner routes a decision to it. */
   canDecide: DecisionClass[];
 }

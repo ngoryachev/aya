@@ -15,6 +15,20 @@ function setup() {
 }
 
 describe('http', () => {
+  it('lets the owner replace the text of a role and take the built-in one back', async () => {
+    const { call } = setup();
+    const lead = (await call('GET', '/state')).json.roles.find((r: { name: string }) => r.name === 'techlead');
+    expect(lead.customPrompt).toBe(false); expect(lead.promptText).toContain('# Роль: техлид');
+    expect((await call('PATCH', `/roles/${lead.id}`, { prompt: 'Ты техлид. Делай по-моему.', memory: 'Сборки запускаешь сам.' })).status).toBe(200);
+    let now = (await call('GET', '/state')).json.roles.find((r: { name: string }) => r.name === 'techlead');
+    expect(now).toMatchObject({ customPrompt: true, promptText: 'Ты техлид. Делай по-моему.', memory: 'Сборки запускаешь сам.' });
+    expect((await call('PATCH', `/roles/${lead.id}`, { resetPrompt: true })).status).toBe(200);
+    now = (await call('GET', '/state')).json.roles.find((r: { name: string }) => r.name === 'techlead');
+    expect(now.customPrompt).toBe(false); expect(now.promptText).toContain('# Роль: техлид'); expect(now.memory).toBe('Сборки запускаешь сам.');
+    expect((await call('PUT', '/memory', { memory: 'Общее правило.' })).status).toBe(200);
+    expect((await call('GET', '/state')).json.globalMemory).toBe('Общее правило.');
+  });
+
   it('refuses requests without the token', async () => {
     const { call } = setup();
     expect((await call('GET', '/state', undefined, false)).status).toBe(401);

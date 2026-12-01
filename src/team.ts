@@ -297,16 +297,23 @@ export class Team {
 
   // ------------------------------------------------------------------ memory
   /** A note for the turns to come. With a topic it takes the place of the earlier note on the same topic instead of piling up next to it. */
-  appendMemory(scope: 'agent' | 'project', id: string, text: string, by: Actor, topic?: string | null) {
-    const table = scope === 'agent' ? 'agents' : 'projects';
+appendMemory(scope: 'agent' | 'project' | 'role', id: string, text: string, by: Actor, topic?: string | null) {
+    const table = scope === 'agent' ? 'agents' : scope === 'role' ? 'roles' : 'projects';
     const cur = this.db.get<{ memory: string }>(table, id)?.memory ?? '';
     const tag = topic?.trim().replace(/[\[\]\n]/g, ' ').trim() || null;
     const entries = cur ? cur.split(/\n(?=- \d{4}-\d{2}-\d{2}(?: \[[^\]\n]*\])?: )/) : [];
     const kept = tag ? entries.filter((e) => !e.startsWith('- ') || e.slice(13, 13 + tag.length + 3).toLowerCase() !== `[${tag}]:`.toLowerCase()) : entries;
     const line = `- ${now().slice(0, 10)}${tag ? ` [${tag}]` : ''}: ${text.trim()}`;
     this.db.update(table, id, { memory: [...kept, line].join('\n') });
-    const projectId = scope === 'project' ? id : this.agent(id).projectId;
-    this.emit({ type: 'memory.appended', projectId, actor: by, summary: `Память (${scope === 'agent' ? 'агент' : 'проект'}): ${text.trim().slice(0, 120)}`, payload: { scope, id } });
+    const projectId = scope === 'project' ? id : by.kind === 'agent' && by.id ? this.agent(by.id).projectId : scope === 'agent' ? this.agent(id).projectId : undefined;
+    this.emit({ type: 'memory.appended', projectId, actor: by, summary: `Память (${scope === 'agent' ? 'агент' : scope === 'role' ? `роль ${this.role(id).title}` : 'проект'}): ${text.trim().slice(0, 120)}`, payload: { scope, id } });
+  }
+
+  /** The owner's rules for every project and every role. Only the owner writes them. */
+  globalMemory(): string { return this.db.setting('memory') ?? ''; }
+  setGlobalMemory(text: string) {
+    this.db.setSetting('memory', text);
+    this.emit({ type: 'memory.edited', actor: OWNER, summary: 'Владелец поправил общую память' });
   }
 
   // ------------------------------------------------------------------ pause / resume

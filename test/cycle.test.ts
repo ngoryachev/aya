@@ -184,6 +184,19 @@ describe('work done by a developer directly', () => {
 });
 
 describe('memory', () => {
+  it('gives every agent the rules of the owner for all projects and the memory of its role', () => {
+    start();
+    const pm = c.team.pm(project.id)!; const dev = c.team.agentByAlias(project.id, 'Даша');
+    c.team.setGlobalMemory('Людям пишем коротко.');
+    c.team.appendMemory('role', pm.roleId, 'Пакет тестировщикам: только что готово и где взять.', { kind: 'agent', id: pm.id }, 'пакеты');
+    const prompt = (a: typeof pm) => c.runtime.systemPrompt(a, c.team.role(a.roleId), c.team.project(project.id));
+    expect(prompt(pm)).toContain('Людям пишем коротко.');
+    expect(prompt(dev)).toContain('Людям пишем коротко.');
+    expect(prompt(pm)).toContain('[пакеты]: Пакет тестировщикам');
+    expect(prompt(dev)).not.toContain('Пакет тестировщикам');
+    expect(c.team.role(pm.roleId).memory).toContain('[пакеты]');
+  });
+
   it('replaces the earlier note on the same topic and keeps the others', () => {
     start();
     const by = { kind: 'owner' as const };

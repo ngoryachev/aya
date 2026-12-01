@@ -103,6 +103,10 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE projects ADD COLUMN signature TEXT NOT NULL DEFAULT 'full';
   `,
+  // the memory of a role, above any one project
+  `
+  ALTER TABLE roles ADD COLUMN memory TEXT NOT NULL DEFAULT '';
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */

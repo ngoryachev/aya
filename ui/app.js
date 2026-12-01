@@ -127,6 +127,7 @@ const VIEWS = {
         stat(S.tasks.filter((t) => t.status === 'blocked').length, 'задач заблокировано', '#tasks'), stat(S.checkpoints.filter((c) => c.status === 'open' || c.status === 'proposed').length, 'чекпоинтов исполнителя в работе'))),
       ...section('Задачи', S.tasks.length, h('div', { class: 'row' }, Object.keys(STATUS_RU).filter((s) => byStatus[s]).map((s) => h('span', { class: `chip ${STATUS_CHIP[s] || ''}` }, `${STATUS_RU[s]}: ${byStatus[s]}`)), !S.tasks.length ? empty('ПМ ещё не завёл задачи.') : null)),
       ...section('Память проекта', null, projectMemory(p)),
+      ...section('Общая память', null, globalMemory()),
       ...section('Команда', null, h('div', { class: 'row' }, S.agents.map((a) => h('span', { class: 'chip' }, h('span', { class: `dot ${a.running ? 'working' : a.status === 'paused' ? 'paused' : ''}` }), ` ${a.alias} · ${role(a.roleId).title}${a.queued.length ? ` (в очереди ${a.queued.length})` : ''}`)))),
       ...section('Метрики', null, h('div', { class: 'grid' },
         stat(pct(m.selfAssessmentMatch), 'самооценка агентов совпала с твоей'), stat(pct(m.recommendationMatch), 'рекомендаций агентов принято'),
@@ -182,6 +183,7 @@ const VIEWS = {
   team() {
     const tree = (boss, depth) => S.agents.filter((a) => (a.reportsTo || null) === boss).map((a) => [agentCard(a, depth), tree(a.id, depth + 1)]);
     return [h('h1', {}, 'Команда'), ...section('Агенты', S.agents.length, h('p', { class: 'muted small' }, 'Вложенность показывает подчинение. Наверху владелец.'), tree(null, 0)),
+      ...section('Роли', S.roles.length, h('p', { class: 'muted small' }, 'Роль общая для всех проектов: её текст и память получает каждый агент этой роли.'), S.roles.map(roleCard)),
       ...section('Расписания', S.schedules.length, h('p', { class: 'muted small' }, 'Агент спит, пока его не разбудит событие. Расписание будит его по часам с твоим поручением. Время местное для машины, где работает сервис.'), S.schedules.map(scheduleCard), h('details', {}, h('summary', {}, 'Добавить расписание'), scheduleForm())),
       ...section('Люди', S.personas.length, S.personas.map(personaCard), h('details', {}, h('summary', {}, 'Добавить человека'), personaForm(null)))];
   },
@@ -332,6 +334,24 @@ function projectMemory(p) {
   const memory = watch(h('textarea', { value: p.memory, placeholder: 'Память проекта пуста' }));
   return h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Общие заметки команды: их видит каждый агент в начале каждого хода. Агенты дополняют их сами, ты можешь править.'), memory,
     h('button', { style: 'margin-top:6px', onclick: () => act('PATCH', `/projects/${p.id}`, { memory: memory.value }, 'Память сохранена') }, 'Сохранить'));
+}
+
+function globalMemory() {
+  const memory = watch(h('textarea', { value: S.globalMemory, placeholder: 'Общая память пуста' }));
+  return h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Твои правила для всех проектов и всех ролей. Их видит каждый агент в начале каждого хода. Пишешь их только ты.'), memory,
+    h('button', { style: 'margin-top:6px', onclick: () => act('PUT', '/memory', { memory: memory.value }, 'Память сохранена') }, 'Сохранить'));
+}
+
+function roleCard(r) {
+  const memory = watch(h('textarea', { value: r.memory, placeholder: 'Память роли пуста' }));
+  const prompt = watch(h('textarea', { value: r.promptText, style: 'min-height:260px' }));
+  return h('div', { class: 'card' }, h('div', { class: 'row' }, h('b', {}, r.title), r.customPrompt ? h('span', { class: 'chip warn' }, 'текст изменён тобой') : null),
+    h('div', { class: 'small muted', style: 'margin-top:4px' }, r.responsibilities),
+    h('details', {}, h('summary', {}, 'Память роли'), h('p', { class: 'muted small' }, 'Что верно для этой роли в любом проекте: приёмы работы, твои правила для роли. Агенты дополняют её сами, ты можешь править.'), memory,
+      h('button', { style: 'margin-top:6px', onclick: () => act('PATCH', `/roles/${r.id}`, { memory: memory.value }, 'Память сохранена') }, 'Сохранить')),
+    h('details', {}, h('summary', {}, 'Текст роли'), h('p', { class: 'muted small' }, r.customPrompt ? 'Это твой текст. Встроенный текст роли обновляется вместе с aya, твой остаётся как есть.' : 'Это встроенный текст, он обновляется вместе с aya. Если сохранишь правку, роль останется на твоём тексте и обновления встроенного до неё не дойдут. Для отдельного правила удобнее память роли.'), prompt,
+      h('div', { class: 'row', style: 'margin-top:6px' }, h('button', { onclick: () => prompt.value.trim() && act('PATCH', `/roles/${r.id}`, { prompt: prompt.value }, 'Текст роли сохранён') }, 'Сохранить'),
+        r.customPrompt && r.builtin ? h('button', { onclick: () => confirm(`Вернуть роли «${r.title}» встроенный текст? Твой текст будет потерян.`) && act('PATCH', `/roles/${r.id}`, { resetPrompt: true }, 'Возвращён встроенный текст') }, 'Вернуть встроенный') : null)));
 }
 
 function scheduleCard(s) {
