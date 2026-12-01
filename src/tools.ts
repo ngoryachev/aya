@@ -237,7 +237,7 @@ export const TOOLS: ToolDef[] = [
     handler: async ({ team, agent }, a) => { const t = team.task(a.task_id); if (t.assigneeId !== agent.id) throw new TeamError('задача назначена не тебе'); return { task: taskView(team, await team.exec.rework(a.task_id, agent.id, a.text)), next: 'Исполнитель дорабатывает. Заверши ход.' }; },
   },
   {
-    name: 'task_land', description: 'Слить принятую тестировщиками задачу (статус done) в ветку, от которой она начата. Доступно, только если владелец делегировал слияние техлиду. Стопку сливай снизу вверх: сначала задачу-основу.',
+    name: 'task_land', description: 'Слить принятую задачу (статус done) в ветку, от которой она начата. Доступно, только если владелец делегировал слияние техлиду. Стопку сливай снизу вверх: сначала задачу-основу.',
     schema: { task_id: z.string() },
     handler: async (ctx, a) => ({ task: taskView(ctx.team, await ctx.team.exec.land(a.task_id, actorOf(ctx))) }),
   },
@@ -283,6 +283,21 @@ export const TOOLS: ToolDef[] = [
     handler: ({ team, agent }, a) => { team.db.update('packages', a.package_id, { status: 'sent' }); team.emit({ type: 'package.sent', projectId: agent.projectId, actor: { kind: 'agent', id: agent.id }, summary: 'Пакет передан тестировщикам', payload: { packageId: a.package_id } }); return 'Отмечено.'; },
   },
   {
+    name: 'task_accept', description: 'Записать итог приёмки работы, которую разработчик сдал сам (задача в статусе verify). passed=true: задача принята и становится done. passed=false: задача возвращается разработчику с твоими замечаниями. Работает в проектах, где работу принимает сама команда, а не люди-тестировщики.',
+    schema: { task_id: z.string(), passed: z.boolean(), notes: z.string().min(10).describe('Что проверено и как, чего проверить не удалось; при возврате — дефекты: что сделал, что ожидал, что получил') },
+    handler: (ctx, a) => {
+      const { team, agent } = ctx; const t = team.task(a.task_id);
+      if (team.project(t.projectId).acceptance !== 'executor') throw new TeamError('в этом проекте работу принимают люди: пакет тестировщикам ведёт ПМ');
+      if (t.status !== 'verify') throw new TeamError(`задача в статусе ${t.status}: принимать нечего`);
+      if (t.assigneeId === agent.id) throw new TeamError('свою работу не принимают');
+      team.emit({ type: 'task.accepted', projectId: t.projectId, actor: actorOf(ctx), taskId: t.id, summary: `${agent.alias}: «${t.title}» ${a.passed ? 'принята' : 'возвращена'}: ${a.notes.slice(0, 200)}`, payload: { passed: a.passed, notes: a.notes } });
+      if (a.passed) { team.setTaskStatus(t.id, 'done', actorOf(ctx), `приёмка: ${agent.alias}`); return 'Принято. Задача готова к слиянию.'; }
+      team.setTaskStatus(t.id, 'in_progress', actorOf(ctx), `возвращена: ${agent.alias}`);
+      if (t.assigneeId) team.wake(t.assigneeId, 'acceptance_failed', { taskId: t.id, notes: a.notes }, `back:${t.id}`);
+      return 'Возвращено разработчику.';
+    },
+  },
+  {
     name: 'package_result', description: 'Записать результат проверки пакета тестировщиками. passed=true: задачи пакета становятся done. passed=false: заведи задачи на найденные дефекты.',
     schema: { package_id: z.string(), passed: z.boolean(), notes: z.string() },
     handler: (ctx, a) => {
@@ -299,8 +314,9 @@ const COMMON = ['team_roster', 'task_list', 'task_get', 'precedent_search', 'dec
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
   pm: [...COMMON, 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],
-  techlead: [...COMMON, 'task_create', 'task_assign', 'task_update', 'checkpoint_get', 'checkpoint_answer', 'decision_decide', 'executor_status', 'task_land'],
+  techlead: [...COMMON, 'task_create', 'task_assign', 'task_update', 'checkpoint_get', 'checkpoint_answer', 'decision_decide', 'executor_status', 'task_land', 'task_accept'],
   architect: [...COMMON, 'task_create', 'decision_decide'],
+  tester: [...COMMON, 'task_accept'],
   developer: [...COMMON, 'task_create', 'task_update', 'task_intake', 'task_submit', 'executor_start', 'executor_rework', 'executor_status'],
 };
 

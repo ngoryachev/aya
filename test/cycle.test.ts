@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { makeTeam, type Script } from './fakes.js';
+import { callTool, toolsFor } from '../src/tools.js';
 import { createPersona, createProject } from '../src/seed.js';
 import type { Project, Persona, Decision, Message } from '../src/types.js';
 
@@ -701,6 +702,37 @@ describe('merging', () => {
     const [model] = tasks();
     expect(model).toMatchObject({ status: 'done', merged: true });
     expect(c.runner.calls('package_create')).toHaveLength(0);   // nobody is asked to test it by hand
+  });
+
+  it('sends work a developer did directly to the tester, back on defects, and to the lead to merge once accepted', async () => {
+    start(); c.db.update('projects', project.id, { mergeBy: 'techlead', acceptance: 'executor', mergeMethod: 'squash' });
+    const merged: unknown[] = []; c.team.exec.mergePr = async (...args) => { merged.push(args); };
+    const dev = c.team.agentByAlias(project.id, 'Даша'); const tester = c.team.tester(project.id)!; const lead = c.team.lead(project.id)!;
+    const woke = (agentId: string, reason: string) => c.team.db.all<{ reason: string }>('wakeups', 'agent_id = ? AND reason = ?', agentId, reason).length;
+    const tool = (alias: string, name: string, args: unknown) => callTool(toolsFor(c.team.role(c.team.agentByAlias(project.id, alias).roleId).name, []).find((t) => t.name === name)!, { team: c.team, agent: c.team.agentByAlias(project.id, alias) }, args);
+    const t = c.team.createTask({ projectId: project.id, title: 'Починить опечатку' }, { kind: 'owner' });
+    c.team.assignTask(t.id, dev.id, { kind: 'owner' });
+    const submit = () => tool('Даша', 'task_submit', { task_id: t.id, branch: 'fix/typo', pr_url: 'https://github.com/acme/app/pull/7', summary: 'Исправила опечатку, тесты прошли.' });
+
+    expect((await submit()).isError).toBe(false);
+    expect(c.team.task(t.id).status).toBe('verify');
+    expect(woke(tester.id, 'tasks_to_test')).toBe(1);
+    expect(woke(c.team.pm(project.id)!.id, 'tasks_to_package')).toBe(0);   // no package for people
+    expect((await tool('Даша', 'task_update', { task_id: t.id, status: 'in_progress' })).isError).toBe(false);   // a developer has no tool to accept
+    c.team.setTaskStatus(t.id, 'verify', { kind: 'owner' });
+
+    expect((await tool('Вера', 'task_accept', { task_id: t.id, passed: false, notes: 'Сборка падает: не хватает импорта.' })).text).toMatch(/Возвращено/);
+    expect(c.team.task(t.id).status).toBe('in_progress');
+    expect(woke(dev.id, 'acceptance_failed')).toBe(1);
+    await expect(c.team.exec.land(t.id, { kind: 'agent', id: lead.id })).rejects.toThrow(/только принятые/);
+
+    await submit();
+    expect((await tool('Тимур', 'task_accept', { task_id: t.id, passed: true, notes: 'Ревью на блокеры: блокеров нет.' })).text).toMatch(/Принято/);
+    expect(c.team.task(t.id).status).toBe('done');
+    expect(woke(lead.id, 'tasks_to_land')).toBeGreaterThan(0);
+    const landed = await c.team.exec.land(t.id, { kind: 'agent', id: lead.id });
+    expect(landed.merged).toBe(true);
+    expect(merged).toEqual([['https://github.com/acme/app/pull/7', 'squash', null]]);
   });
 
   it('lets the owner merge work that is still with the testers', async () => {

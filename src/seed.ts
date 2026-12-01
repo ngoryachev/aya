@@ -7,6 +7,7 @@ const ROLES: (Omit<Role, 'id' | 'tools' | 'model' | 'memory'>)[] = [
   { name: 'techlead', title: 'Техлид', prompt: 'techlead.md', responsibilities: 'Решает, кто и как делает задачу. Отвечает на чекпоинты исполнителя, принимает технические решения внутри задачи.', canDecide: ['process', 'api', 'architecture'] },
   { name: 'architect', title: 'Архитектор', prompt: 'architect.md', responsibilities: 'Отвечает за решения, общие для многих задач: структура, контракты, модель данных, выбор технологий.', canDecide: ['architecture', 'api', 'data', 'infra'] },
   { name: 'developer', title: 'Разработчик', prompt: 'developer.md', responsibilities: 'Фулстек. Ведёт задачу от входного контроля до передачи исполнителю и следит за результатом.', canDecide: [] },
+  { name: 'tester', title: 'Тестировщик', prompt: 'tester.md', responsibilities: 'Проверяет работу, которую разработчик сделал сам, без исполнителя: собирает, запускает тесты, проходит сценарий задачи. Принимает работу или возвращает её с дефектами.', canDecide: [] },
 ];
 
 /** The prompt file a built-in role starts with: what the owner's own text of the role is reset to. */
@@ -39,6 +40,7 @@ const DEFAULT_TEAM: { alias: string; role: string; boss?: string }[] = [
   { alias: 'Артём', role: 'architect' },
   { alias: 'Даша', role: 'developer', boss: 'Тимур' },
   { alias: 'Дима', role: 'developer', boss: 'Тимур' },
+  { alias: 'Вера', role: 'tester', boss: 'Тимур' },
 ];
 
 export interface ProjectInput {
@@ -51,7 +53,7 @@ export function createProject(team: Team, input: ProjectInput): Project {
   ensureBasics(team);
   const p: Project = {
     id: newId('prj'), name: input.name.trim(), goal: input.goal, repoPath: input.repoPath ?? null, executor: input.executor ?? 'sdlc', pipeline: input.pipeline ?? null,
-    trackerProject: input.trackerProject ?? null, baseBranch: input.baseBranch?.trim() || null, ghUser: input.ghUser?.trim() || null, policy: { denyPatterns: [], maxChars: 4000, allowCode: false }, status: 'active', memory: '', budgetUsd: input.budgetUsd ?? null, createdAt: now(), mergeBy: input.mergeBy ?? 'owner', signature: 'full', repos: [], acceptance: 'people',
+    trackerProject: input.trackerProject ?? null, baseBranch: input.baseBranch?.trim() || null, ghUser: input.ghUser?.trim() || null, policy: { denyPatterns: [], maxChars: 4000, allowCode: false }, status: 'active', memory: '', budgetUsd: input.budgetUsd ?? null, createdAt: now(), mergeBy: input.mergeBy ?? 'owner', signature: 'full', repos: [], acceptance: 'people', mergeMethod: 'rebase',
   };
   if (!p.name) throw new TeamError('у проекта должно быть название');
   team.db.insert('projects', p);

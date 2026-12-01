@@ -56,8 +56,13 @@ export interface Project {
   budgetUsd: number | null; createdAt: string;
   /** Who merges accepted work: the owner, or the tech lead when the owner delegated it. */
   mergeBy: 'owner' | 'techlead';
-  /** Who accepts finished work: people (the testers' package), or the executor's own test phase is enough. */
+  /**
+   * Who accepts finished work. `people`: the PM hands a package to human testers. `executor`: the team accepts it
+   * itself — the executor's own test phase is enough for its work, and what a developer did directly goes to the tester agent.
+   */
   acceptance: 'people' | 'executor';
+  /** How a pull request a developer opened directly is merged. */
+  mergeMethod: 'merge' | 'squash' | 'rebase';
   /** What the gateway puts in front of an agent's message to a person and of its tracker comment: `[alias · role]`, `[role]` or nothing. */
   signature: 'full' | 'role' | 'none';
 }
