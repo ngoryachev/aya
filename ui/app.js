@@ -52,7 +52,7 @@ const date = (iso) => (iso ? new Date(iso).toLocaleString('ru', { day: '2-digit'
 const pct = (x) => (x == null ? '—' : `${Math.round(x * 100)}%`);
 const STATUS_RU = { open: 'открыта', in_progress: 'в работе', blocked: 'заблокирована', verify: 'на приёмке', done: 'готова', cancelled: 'отменена', obsolete: 'неактуальна' };
 const STATUS_CHIP = { in_progress: 'acc', blocked: 'bad', verify: 'warn', done: 'ok' };
-const KIND_RU = { decision_package: 'пакет решения', question: 'вопрос', status: 'статус', qa_handoff: 'передача тестировщикам', tracker: 'запись в трекер', read: 'чтение Slack', review_mark: 'отметка ревью в канале', review_request: 'объявление PR в канале' };
+const KIND_RU = { decision_package: 'пакет решения', question: 'вопрос', status: 'статус', qa_handoff: 'передача тестировщикам', tracker: 'запись в трекер', read: 'чтение Slack', review_mark: 'отметка ревью в канале', review_request: 'объявление PR в канале', thread_reply: 'ответ в тред канала' };
 const MSG_RU = { pending_contact: 'ждёт утверждения контакта', pending_approval: 'ждёт одобрения', sent: 'отправлено', blocked: 'остановлено политикой', rejected: 'отклонено', received: 'получено' };
 const IMPORTANCE_RU = { low: 'низкая', medium: 'средняя', high: 'высокая' };
 const SCOPE_RU = { all: 'все сообщения', role: 'роль', persona: 'адресат' };
@@ -130,6 +130,7 @@ const VIEWS = {
         stat(S.tasks.filter((t) => t.status === 'blocked').length, 'задач заблокировано', '#tasks'), stat(S.checkpoints.filter((c) => c.status === 'open' || c.status === 'proposed').length, 'чекпоинтов исполнителя в работе'))),
       ...section('Задачи', S.tasks.length, h('div', { class: 'row' }, Object.keys(STATUS_RU).filter((s) => byStatus[s]).map((s) => h('span', { class: `chip ${STATUS_CHIP[s] || ''}` }, `${STATUS_RU[s]}: ${byStatus[s]}`)), !S.tasks.length ? empty('ПМ ещё не завёл задачи.') : null)),
       ...section('Репозитории', p.repos.length, projectRepos(p)),
+      ...section('Каналы для ответов', null, writeChannels(p)),
       ...section('Канал ревью', null, reviewChannel(p)),
       ...section('Память проекта', null, projectMemory(p)),
       ...section('Общая память', null, globalMemory()),
@@ -297,7 +298,7 @@ const VIEWS = {
 
 // ------------------------------------------------------------------ cards
 function msgHead(m) {
-  const who = m.kind === 'read' ? (m.direction === 'in' ? `Slack → ${agent(m.agentId)?.alias ?? ''}` : `${agent(m.agentId)?.alias} → Slack`) : m.direction === 'in' ? `${persona(m.personaId)?.name} → ${agent(m.agentId)?.alias ?? ''}` : m.action?.type === 'review_mark' || m.action?.type === 'review_request' ? `${agent(m.agentId)?.alias} → канал ревью` : m.action ? `${agent(m.agentId)?.alias} → трекер ${m.action.key}` : `${agent(m.agentId)?.alias} → ${persona(m.personaId)?.name}`;
+  const who = m.kind === 'read' ? (m.direction === 'in' ? `Slack → ${agent(m.agentId)?.alias ?? ''}` : `${agent(m.agentId)?.alias} → Slack`) : m.direction === 'in' ? `${persona(m.personaId)?.name} → ${agent(m.agentId)?.alias ?? ''}` : m.action?.type === 'thread_reply' ? `${agent(m.agentId)?.alias} → тред в канале ${m.action.conversation}` : m.action?.type === 'review_mark' || m.action?.type === 'review_request' ? `${agent(m.agentId)?.alias} → канал ревью` : m.action ? `${agent(m.agentId)?.alias} → трекер ${m.action.key}` : `${agent(m.agentId)?.alias} → ${persona(m.personaId)?.name}`;
   return h('div', { class: 'row', style: 'margin-bottom:6px' }, h('b', {}, who), h('span', { class: 'chip' }, KIND_RU[m.kind]), h('span', { class: `chip ${m.status === 'sent' || m.status === 'received' ? 'ok' : m.status === 'blocked' || m.status === 'rejected' ? 'bad' : 'warn'}` }, MSG_RU[m.status]), m.edited ? h('span', { class: 'chip acc' }, 'с твоими правками') : null, m.decisionId ? h('span', { class: 'chip' }, 'по решению') : null, h('span', { class: 'muted small' }, date(m.sentAt || m.createdAt)));
 }
 
@@ -397,6 +398,12 @@ function projectRepos(p) {
         h('td', {}, h('button', { onclick: () => confirm(`Отвязать репозиторий «${r.name}» от проекта? Сам репозиторий и рабочие копии агентов останутся на диске.`) && save(p.repos.filter((x) => x.name !== r.name), 'Отвязан') }, 'Отвязать'))))) : empty('Репозиториев нет: агенты работают без кода.'),
     h('details', {}, h('summary', {}, 'Добавить репозиторий'), h('div', { class: 'row' }, field('Имя', f.name), h('div', { class: 'grow' }, field('Локальный клон', f.path)), field('Ветка проекта', f.branch)),
       h('button', { class: 'primary', style: 'margin-top:8px', onclick: () => save([...p.repos, { name: f.name.value.trim(), path: f.path.value.trim(), baseBranch: f.branch.value.trim() }], 'Репозиторий добавлен') }, 'Добавить')));
+}
+
+function writeChannels(p) {
+  const ids = watch(h('input', { type: 'text', class: 'wide', value: p.writeChannels || '', placeholder: 'идентификаторы каналов через запятую, например C0BE6GMPWDN' }));
+  return h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Каналы Slack, где команда может отвечать в тредах от твоего имени. Каждый ответ ждёт твоего одобрения на странице «Сообщения». Новых тем в канале команда не заводит. Пусто: в каналы она не пишет вообще.'),
+    h('div', { class: 'row' }, h('div', { class: 'grow' }, ids), h('button', { onclick: () => act('PATCH', `/projects/${p.id}`, { writeChannels: ids.value.trim() || null }, 'Сохранено') }, 'Сохранить')));
 }
 
 function reviewChannel(p) {

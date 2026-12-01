@@ -361,6 +361,22 @@ describe('gateway', () => {
     expect(c.team.events({ projectId: project.id }).filter((e) => e.type === 'agent.report').at(-1)!.payload).toEqual({ text: 'Оля написала, что ждут только мобильный сабмит.' });
   });
 
+  it('answers in a thread of a channel the owner opened, and nowhere else', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!; const sent: any[] = [];
+    c.team.gateway.channels.set('slack', { name: 'slack', send: async (m) => { sent.push(m); return { externalId: '300.000002', threadId: m.threadId! }; }, replies: async ([t]) => (t!.threadId === 'C0PODCHAN1:300.000001' ? [{ threadId: t!.threadId, ts: '300.000001', author: 'Оля', text: 'Должно работать?' }] : []) });
+    const reply = (channelId: string, threadTs = '300.000001') => c.team.gateway.submitThreadReply({ agentId: pm.id, channelId, threadTs, text: 'Да, работает как задумано.' });
+    await expect(reply('C0PODCHAN1')).rejects.toThrow(/не открыл ни одного канала/);
+    c.db.update('projects', project.id, { writeChannels: 'C0PODCHAN1, C0OTHER001', signature: 'none' });
+    await expect(reply('C0PUBLIC01')).rejects.toThrow(/команда не пишет/);
+    await expect(reply('C0PODCHAN1', '300.000009')).rejects.toThrow(/нет треда/);
+    const m = await reply('C0PODCHAN1');
+    expect(m).toMatchObject({ status: 'pending_approval', kind: 'thread_reply', threadId: 'C0PODCHAN1:300.000001' });
+    expect(sent).toEqual([]);
+    await c.team.gateway.approve(m.id, { text: 'Да, клиент работает как задумано.' });
+    expect(sent).toEqual([{ to: 'C0PODCHAN1', text: 'Да, клиент работает как задумано.', threadId: 'C0PODCHAN1:300.000001' }]);   // the owner's edit goes out
+  });
+
   it('stops secrets and code at the border', async () => {
     start(); await c.runtime.settle();
     const dev = c.team.agentByAlias(project.id, 'Даша');

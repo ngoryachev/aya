@@ -143,6 +143,10 @@ const MIGRATIONS: string[] = [
   ALTER TABLE projects ADD COLUMN reviewers TEXT;
   ALTER TABLE projects ADD COLUMN announce_since TEXT;
   `,
+  // channels where the team answers in threads
+  `
+  ALTER TABLE projects ADD COLUMN write_channels TEXT;
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */

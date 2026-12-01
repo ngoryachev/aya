@@ -210,6 +210,35 @@ export class Gateway {
     return { state: last.state.toLowerCase() as Review['state'], url: last.html_url, comments, open: pull.state === 'open' };
   };
 
+  /**
+   * An answer in a thread of a channel the owner opened for the team. It goes out in the owner's name, so it always
+   * waits for the owner unless the owner lifted that. The thread has to exist: a wrong mark would start a new
+   * conversation in front of the whole channel.
+   */
+  async submitThreadReply(input: { agentId: string; channelId: string; threadTs: string; text: string; taskId?: string | null }): Promise<Message> {
+    const { team } = this; const agent = team.agent(input.agentId); const project = team.project(agent.projectId);
+    const allowed = (project.writeChannels ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+    if (!allowed.includes(input.channelId)) throw new TeamError(allowed.length ? `в канал ${input.channelId} команда не пишет. Владелец открыл для ответов в тредах: ${allowed.join(', ')}` : 'владелец не открыл ни одного канала для ответов команды');
+    if (!/^\d+\.\d+$/.test(input.threadTs)) throw new TeamError('thread_ts — метка времени первого сообщения треда, вида 1796133144.738129');
+    if (!input.text.trim()) throw new TeamError('пустой текст');
+    const channel = this.channels.get('slack');
+    if (!channel?.replies) throw new TeamError('канал Slack не подключён');
+    const threadId = `${input.channelId}:${input.threadTs}`;
+    const thread = await channel.replies([{ threadId, after: '0.000000' }]);
+    if (!thread.some((x) => x.ts === input.threadTs)) throw new TeamError('в этом канале нет треда с такой меткой времени: нужна метка первого сообщения треда');
+    const violations = this.checkPolicy(project, input.text);
+    const m: Message = {
+      id: newId('m'), projectId: project.id, direction: 'out', channel: 'slack', agentId: agent.id, personaId: null, kind: 'thread_reply', threadId, decisionId: null, taskId: input.taskId ?? null,
+      draftText: input.text.trim(), finalText: null, status: violations.length ? 'blocked' : 'pending_approval', edited: false, violations, externalId: null, rejectReason: null,
+      action: { type: 'thread_reply', conversation: input.channelId, ts: input.threadTs }, createdAt: now(), sentAt: null,
+    };
+    team.db.insert('messages', m);
+    if (violations.length) { team.emit({ type: 'gateway.blocked', projectId: project.id, actor: { kind: 'agent', id: agent.id }, summary: `Ответ в тред остановлен политикой: ${violations.join('; ')}`, payload: { messageId: m.id, violations } }); return m; }
+    team.emit({ type: 'gateway.drafted', projectId: project.id, actor: { kind: 'agent', id: agent.id }, taskId: m.taskId, summary: `Черновик ${agent.alias} → тред в канале ${input.channelId}`, payload: { messageId: m.id, kind: 'thread_reply' } });
+    await this.advance(m.id);
+    return this.message(m.id);
+  }
+
   /** What GitHub says about a pull request. Replaced in tests. */
   pullOf: (prUrl: string, ghUser: string) => Promise<PullInfo> = async (prUrl, ghUser) => {
     const m = PR_URL.exec(prUrl); if (!m) throw new TeamError(`не похоже на ссылку на PR: ${prUrl}`);
@@ -411,6 +440,13 @@ export class Gateway {
     let externalId: string | null = null; let threadId = m.threadId;
     if (m.action?.type === 'tracker_update') {
       await this.tracker.update(m.action.key, { status: m.action.status, comment: m.action.comment ? sign(m.action.comment) : undefined, author: agent?.alias });
+    } else if (m.action?.type === 'thread_reply') {
+      const channel = this.channels.get('slack');
+      if (!channel) throw new TeamError('канал Slack не подключён');
+      const r = await channel.send({ to: m.action.conversation, text: signed, threadId: m.threadId });
+      team.db.update('messages', m.id, { status: 'sent', finalText: signed, externalId: r.externalId, sentAt: now() });
+      team.emit({ type: 'gateway.sent', projectId: m.projectId, actor: agent ? { kind: 'agent', id: agent.id } : SYSTEM, taskId: m.taskId, summary: `Ответ в тред канала ${m.action.conversation} отправлен`, payload: { messageId: m.id, kind: m.kind } });
+      return this.message(m.id);
     } else if (m.action?.type === 'review_request') {
       const channel = this.channels.get('slack');
       if (!channel) throw new TeamError('канал Slack не подключён');
