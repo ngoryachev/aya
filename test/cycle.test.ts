@@ -667,6 +667,8 @@ describe('merging', () => {
     await approveAll();
     const t = await c.team.exec.land(tasks()[0]!.id, { kind: 'owner' });
     expect(t.merged).toBe(true);
+    // the PM learns that the work reached the project branch
+    expect(c.team.db.all<{ reason: string }>('wakeups', "agent_id = ? AND reason = 'task_merged'", c.team.pm(project.id)!.id)).toHaveLength(1);
   });
 });
 

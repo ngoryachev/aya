@@ -199,6 +199,8 @@ export class ExecutorSync {
     team.db.update('tasks', t.id, { merged: true, executorStatus: 'merged', updatedAt: now() });
     team.emit({ type: 'task.merged', projectId: p.id, actor: by, taskId: t.id, summary: `«${t.title}» слита (${team.actorName(by)})`, payload: { ref: t.executorRef, branch: t.branch } });
     team.releaseDependents(t.id);   // what waited for this work to reach the main branch can start now
+    // the work is in the project branch: the PM plans what follows (a build, the testers' package, the tracker)
+    const pm = team.pm(p.id); if (pm) team.wake(pm.id, 'task_merged', { taskId: t.id }, `merged:${t.id}`);
     return team.task(t.id);
   }
 
