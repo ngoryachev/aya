@@ -130,6 +130,10 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE tasks ADD COLUMN work_base TEXT;
   `,
+  // what the team had no means to do
+  `
+  CREATE TABLE gaps (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, agent_id TEXT NOT NULL, task_id TEXT, what TEXT NOT NULL, needed TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', note TEXT, created_at TEXT NOT NULL, closed_at TEXT);
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */

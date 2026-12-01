@@ -232,8 +232,13 @@ const VIEWS = {
     return [h('h1', {}, 'Поручения'),
       h('p', { class: 'muted' }, 'Всё, что ты поручил агентам во всех проектах, и что они ответили. Строка раскрывается в полный ответ. Сверху то, что стоит, пока ты не решишь.'),
       h('div', { class: 'grid' }, stat(all.length, 'поручений всего'), stat(all.filter((x) => x.status === 'done').length, 'с ответом'), stat(all.filter((x) => x.status === 'running' || x.status === 'queued').length, 'в работе'),
-        stat(REQ.waiting.length, 'ждёт тебя', REQ.waiting.length > 0), stat(`$${all.reduce((n, x) => n + (x.costUsd || 0), 0).toFixed(2)}`, 'стоили ответы')),
+        stat(REQ.waiting.length, 'ждёт тебя', REQ.waiting.length > 0), stat(REQ.gaps.length, 'нечем сделать', REQ.gaps.length > 0), stat(`$${all.reduce((n, x) => n + (x.costUsd || 0), 0).toFixed(2)}`, 'стоили ответы')),
       ...(REQ.waiting.length ? section('Ждёт тебя', REQ.waiting.length, REQ.waiting.map((w) => waitingCard(w, KIND, go))) : []),
+      ...(REQ.gaps.length ? section('Команде нечем это сделать', REQ.gaps.length, h('p', { class: 'muted small' }, 'Здесь не вопросы к тебе, а то, чего не хватает самой aya: инструмента, параметра или доступа. Когда это добавлено, закрой запись: агентов разбудят, и работа продолжится.'),
+        REQ.gaps.map((g) => { const note = watch(h('input', { type: 'text', class: 'wide', placeholder: 'Что изменилось (агенты это прочитают)' }));
+          return h('div', { class: 'card attn' }, h('div', { class: 'row' }, h('span', { class: 'chip acc' }, g.project), h('span', { class: 'muted small' }, `${g.agent} · ${new Date(g.createdAt).toLocaleString('ru')}`)),
+            h('div', { style: 'margin-top:6px' }, h('b', {}, g.what)), h('div', { class: 'small' }, `Не хватает: ${g.needed}`), g.task ? h('div', { class: 'small muted' }, `Задача: ${g.task}`) : null,
+            h('div', { class: 'row', style: 'margin-top:8px' }, h('div', { class: 'grow' }, note), h('button', { onclick: () => actHere('POST', `/gaps/${g.id}/close`, { note: note.value || undefined }, 'Закрыто, агенты разбужены') }, 'Закрыть'))); })) : []),
       ...(REQ.atExecutor.length ? section('Сейчас у исполнителя', REQ.atExecutor.length, REQ.atExecutor.map((t) => h('div', { class: 'card row' }, h('span', { class: 'chip acc' }, t.project), h('span', { class: 'chip' }, t.executorStatus || ''), h('span', { class: 'grow' }, t.title), t.executorUrl ? h('a', { href: t.executorUrl, target: '_blank', rel: 'noopener' }, 'Открыть в sdlc') : null))) : []),
       ...section('Поручения и ответы', shown.length,
         h('div', { class: 'row' }, [['', `Все (${all.length})`], ...projects.map(([id, name]) => [id, `${name} (${all.filter((x) => x.projectId === id).length})`])].map(([id, label]) => h('button', { class: id === reqProject ? 'primary' : '', onclick: () => { reqProject = id; render(); } }, label))),
@@ -499,7 +504,7 @@ function waitingCard(w, KIND, go) {
       w.context ? h('details', {}, h('summary', {}, 'Суть вопроса'), md(w.context), w.rationale ? h('p', { class: 'small muted' }, `Обоснование рекомендации: ${w.rationale}`) : null) : null,
       h('div', { style: 'margin-top:8px;display:flex;flex-direction:column;gap:6px' }, w.options.map((o) => h('div', { class: 'row' }, h('button', { class: o.key === w.recommendation ? 'primary' : '', onclick: () => choose(o.key) }, `Выбрать ${o.key}`), h('div', { class: 'grow' }, o.label, o.key === w.recommendation ? h('span', { class: 'chip ok', style: 'margin-left:6px' }, 'рекомендация') : null, o.consequences ? h('div', { class: 'small muted' }, o.consequences) : null)))),
       h('div', { class: 'row', style: 'margin-top:8px' }, h('div', { class: 'grow' }, comment),
-        w.status === 'candidate' && w.proposedDecider.kind !== 'owner' ? h('button', { title: 'Принять оценку агента: решение примет тот, кого он назвал', onclick: () => actHere('POST', `/decisions/${w.id}/classify`, { pivotal: w.proposedPivotal, decider: w.proposedDecider }, 'Передано') }, `Пусть решает ${w.proposedDeciderName}`) : null));
+        w.status === 'candidate' && w.proposedDecider.kind !== 'owner' ? h('button', { title: 'Принять оценку агента: решение примет тот, кого он назвал', onclick: () => actHere('POST', `/decisions/${w.id}/classify`, { pivotal: w.proposedPivotal, decider: w.proposedDecider }, 'Передано') }, `Пусть решает ${w.proposedDeciderName} (выберет ${w.recommendation})`) : null));
   }
   if (w.kind === 'message') {
     const reason = watch(h('input', { type: 'text', class: 'wide', placeholder: 'Причина, если отклоняешь' }));

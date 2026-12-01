@@ -88,6 +88,8 @@ export function createHttpApp(team: Team, runtime: Runtime) {
       ...team.gateway.contacts().filter((x) => x.status === 'pending').map((x) => { const a = all.find((y) => y.id === x.agentId); return a ? { projectId: a.projectId, project: name(a.projectId), kind: 'contact' as const, page: 'messages', agentId: x.agentId, personaId: x.personaId, title: `${a.alias} → ${team.persona(x.personaId).name}`, at: x.createdAt } : null; }).filter((x): x is NonNullable<typeof x> => !!x),
     ];
     return c.json({ exportedAt: new Date().toISOString(), waiting, assignments: assignmentsOf(all).map((x) => { const a = all.find((y) => y.id === x.agentId)!; return { ...x, agent: a.alias, role: team.role(a.roleId).title, projectId: a.projectId, project: name(a.projectId) }; }),
+      // what the teams had no means to do: things to add to the tool, not questions to answer
+      gaps: team.gaps(undefined, 'open').map((g) => ({ ...g, project: name(g.projectId), agent: all.find((a) => a.id === g.agentId)?.alias ?? '', task: g.taskId ? db.get<Task>('tasks', g.taskId)?.title ?? null : null })),
       // work that is with the executor right now: the owner may want to look at it there
       atExecutor: db.all<Task>('tasks', "executor_ref IS NOT NULL AND status = 'in_progress'").map((t) => ({ projectId: t.projectId, project: name(t.projectId), taskId: t.id, title: t.title, executorStatus: t.executorStatus, executorUrl: team.exec.pageUrl(t) })) });
   });
@@ -207,6 +209,7 @@ export function createHttpApp(team: Team, runtime: Runtime) {
   app.post('/api/knowledge/:id/restore', (c) => c.json(team.knowledge.restore(c.req.param('id'))));
   app.get('/api/setup/export', (c) => c.json(team.knowledge.exportSetup()));
   app.post('/api/setup/import', async (c) => c.json(team.knowledge.importSetup(await c.req.json() as Setup)));
+  app.post('/api/gaps/:id/close', async (c) => { const b = z.object({ note: z.string().optional() }).parse(await c.req.json().catch(() => ({}))); return c.json(team.closeGap(c.req.param('id'), b.note)); });
   app.put('/api/memory', async (c) => { const b = z.object({ memory: z.string() }).parse(await c.req.json()); team.setGlobalMemory(b.memory); return c.json({ ok: true }); });
   app.patch('/api/roles/:id', async (c) => {
     const b = z.object({ memory: z.string().optional(), prompt: z.string().trim().min(1).optional(), resetPrompt: z.boolean().optional(), responsibilities: z.string().optional() }).parse(await c.req.json());

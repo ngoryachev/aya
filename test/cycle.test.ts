@@ -753,6 +753,25 @@ describe('merging', () => {
     expect(c.team.exec.checkpoints(project.id).filter((cp) => cp.executorRef.startsWith(first.executorRef!) && cp.status !== 'gone' && cp.status !== 'answered')).toEqual([]);
   });
 
+  it('records what the team has no means for once per task, and asks the owner one question per task', async () => {
+    start(); await c.runtime.settle();
+    const [t] = tasks(); const dev = c.team.agentByAlias(project.id, 'Даша'); const lead = c.team.lead(project.id)!; const pm = c.team.pm(project.id)!;
+    const first = c.team.reportGap(dev.id, { what: 'Запустить исполнителя от ветки develop', needed: 'у запуска нет параметра базовой ветки', taskId: t!.id });
+    expect(first.added).toBe(true);
+    expect(c.team.reportGap(lead.id, { what: 'То же самое другими словами', needed: 'параметр базы', taskId: t!.id })).toMatchObject({ added: false, gap: { id: first.gap.id } });
+    expect(c.team.gaps(project.id, 'open')).toHaveLength(1);
+    c.team.closeGap(first.gap.id, 'У задачи теперь есть своя ветка.');
+    expect(c.team.db.all<{ reason: string }>('wakeups', "agent_id = ? AND reason = 'gap_closed'", dev.id)).toHaveLength(1);
+    expect(c.team.gaps(project.id, 'open')).toHaveLength(0);
+
+    const ask = (agentId: string) => c.team.decisions.propose({ projectId: project.id, taskId: t!.id, agentId, title: 'Как быть с базой', context: '', options: [{ key: 'A', label: 'а' }, { key: 'B', label: 'б' }], recommendation: 'A', rationale: '', klass: 'process', reversible: true, importance: 'low', confidence: 0.8, proposedPivotal: false, proposedDecider: { kind: 'owner' } });
+    for (const d of candidates()) c.team.decisions.cancel(d.id, { kind: 'owner' });
+    const d = ask(lead.id);
+    expect(() => ask(pm.id)).toThrow(new RegExp(`уже ждёт решения вопрос ${d.id}`));
+    c.team.decisions.cancel(d.id, { kind: 'owner' });
+    expect(ask(pm.id).status).toBe('candidate');
+  });
+
   it('lets the owner merge work that is still with the testers', async () => {
     start(); await c.runtime.settle();
     await approveAll();

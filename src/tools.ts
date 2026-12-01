@@ -283,6 +283,11 @@ export const TOOLS: ToolDef[] = [
     handler: ({ team, agent }, a) => { team.db.update('packages', a.package_id, { status: 'sent' }); team.emit({ type: 'package.sent', projectId: agent.projectId, actor: { kind: 'agent', id: agent.id }, summary: 'Пакет передан тестировщикам', payload: { packageId: a.package_id } }); return 'Отмечено.'; },
   },
   {
+    name: 'gap_report', description: 'Записать, что работу нечем сделать: у команды нет нужного инструмента, параметра или доступа. Это не выбор для владельца, а то, что нужно добавить команде. Вызывай вместо decision_propose, когда любой вариант сводится к «владелец делает это руками». По одной задаче хватает одной записи.',
+    schema: { what: z.string().min(10).describe('Что нужно было сделать'), needed: z.string().min(10).describe('Чего для этого не хватило: какого инструмента, параметра, доступа'), task_id: z.string().optional() },
+    handler: ({ team, agent }, a) => { const r = team.reportGap(agent.id, { what: a.what, needed: a.needed, taskId: a.task_id ?? null }); return r.added ? { gap_id: r.gap.id, next: 'Записано, владелец это увидит. Если задача из-за этого стоит, переведи её в blocked с короткой причиной и заверши ход. Когда пробел закроют, тебя разбудят.' } : { gap_id: r.gap.id, next: `По этой задаче пробел уже записан: «${r.gap.what}». Вторую запись не делай.` }; },
+  },
+  {
     name: 'task_accept', description: 'Записать итог приёмки работы, которую разработчик сдал сам (задача в статусе verify). passed=true: задача принята и становится done. passed=false: задача возвращается разработчику с твоими замечаниями. Работает в проектах, где работу принимает сама команда, а не люди-тестировщики.',
     schema: { task_id: z.string(), passed: z.boolean(), notes: z.string().min(10).describe('Что проверено и как, чего проверить не удалось; при возврате — дефекты: что сделал, что ожидал, что получил') },
     handler: (ctx, a) => {
@@ -310,7 +315,7 @@ export const TOOLS: ToolDef[] = [
   },
 ];
 
-const COMMON = ['team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
+const COMMON = ['gap_report', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
   pm: [...COMMON, 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],

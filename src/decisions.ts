@@ -51,6 +51,11 @@ export class Decisions {
     if (!keys.includes(input.recommendation)) throw new TeamError(`recommendation должен быть ключом одного из вариантов: ${keys.join(', ')}`);
     const agent = team.agent(input.agentId);
     this.checkDecider(input.projectId, input.proposedDecider);
+    // the owner is not asked twice about one task: what a second agent has to say goes to the question that already waits
+    if (input.taskId && (input.source ?? 'agent') === 'agent') {
+      const open = team.db.all<Decision>('decisions', "task_id = ? AND source = 'agent' AND status IN ('candidate','awaiting') AND agent_id != ?", input.taskId, agent.id)[0];
+      if (open) throw new TeamError(`по этой задаче уже ждёт решения вопрос ${open.id} «${open.title}» (предложил ${team.agent(open.agentId).alias}). Второй не заводи: если есть что добавить, напиши автору (agent_message)`);
+    }
     const d: Decision = {
       id: newId('d'), projectId: input.projectId, taskId: input.taskId ?? null, agentId: agent.id, title: input.title.trim(), context: input.context,
       options: input.options, recommendation: input.recommendation, rationale: input.rationale, klass: input.klass, reversible: input.reversible,

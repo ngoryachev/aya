@@ -49,6 +49,7 @@ export class OwnerNotifier {
       case 'runtime.budget_exhausted': case 'runtime.rate_limited': case 'agent.run_failed': return { text: e.summary, page: 'team' };
       case 'package.result': case 'task.merged': return { text: e.summary, page: 'tasks' };
       case 'assignment.answered': return { text: e.summary, page: 'inbox' };
+      case 'gap.reported': return { text: e.summary, page: 'inbox' };
       default: return null;
     }
   }
