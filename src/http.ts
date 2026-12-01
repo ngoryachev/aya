@@ -10,6 +10,7 @@ import { CLASS_TITLES, DECISION_CLASSES, TASK_STATUSES, type Agent, type AgentRu
 import { OWNER, TeamError, type Team } from './team.js';
 import { MockTracker } from './gateway.js';
 import { builtinPrompt, createPersona, createProject } from './seed.js';
+import { REVERT_REASONS, type Setup } from './knowledge.js';
 import { REASON_TITLES, rolePromptText, type Runtime } from './runtime.js';
 
 const UI_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'ui');
@@ -70,7 +71,7 @@ export function createHttpApp(team: Team, runtime: Runtime) {
     const projectId = c.req.query('project') || projects[0]?.id;
     // the console shows a role's text as the agents get it, and whether the owner has replaced the built-in one
     const roles = db.all<Role>('roles').map((r) => ({ ...r, promptText: rolePromptText(r), customPrompt: !r.prompt.endsWith('.md'), builtin: !!builtinPrompt(r.name) }));
-    const base = { globalMemory: team.globalMemory(), projects, projectId: projectId ?? null, roles, personas: team.personas(), classes: CLASS_TITLES, taskStatuses: TASK_STATUSES, reasonTitles: REASON_TITLES, lessons: team.gateway.lessons(), approvalRules: team.gateway.approvalRules(), tracker: db.all('tracker_issues', '1=1 ORDER BY key'), nodes: db.all('nodes') };
+    const base = { globalMemory: team.globalMemory(), knowledge: team.knowledge.list(), revertReasons: REVERT_REASONS, learning: team.knowledge.status(), projects, projectId: projectId ?? null, roles, personas: team.personas(), classes: CLASS_TITLES, taskStatuses: TASK_STATUSES, reasonTitles: REASON_TITLES, lessons: team.gateway.lessons(), approvalRules: team.gateway.approvalRules(), tracker: db.all('tracker_issues', '1=1 ORDER BY key'), nodes: db.all('nodes') };
     if (!projectId) return c.json(base);
     const agents = team.agents(projectId).map((a) => ({
       ...a, running: runtime.isRunning(a.id),
@@ -154,6 +155,11 @@ export function createHttpApp(team: Team, runtime: Runtime) {
   app.get('/api/agents/:id/runs', (c) => c.json({ runs: team.db.all<AgentRun>('agent_runs', 'agent_id = ? ORDER BY started_at DESC LIMIT 50', c.req.param('id')) }));
   app.patch('/api/agents/:id/memory', async (c) => { const a = team.agent(c.req.param('id')); const b = z.object({ memory: z.string() }).parse(await c.req.json()); team.db.update('agents', a.id, { memory: b.memory }); team.emit({ type: 'memory.edited', projectId: a.projectId, actor: OWNER, summary: `Владелец поправил память ${a.alias}` }); return c.json({ ok: true }); });
 
+  app.post('/api/knowledge/learn', async (c) => { const r = await team.knowledge.learn(); return c.json({ read: r.read, added: r.added.length }); });
+  app.post('/api/knowledge/:id/revert', async (c) => { const b = z.object({ reason: z.string() }).parse(await c.req.json()); return c.json(team.knowledge.revert(c.req.param('id'), b.reason)); });
+  app.post('/api/knowledge/:id/restore', (c) => c.json(team.knowledge.restore(c.req.param('id'))));
+  app.get('/api/setup/export', (c) => c.json(team.knowledge.exportSetup()));
+  app.post('/api/setup/import', async (c) => c.json(team.knowledge.importSetup(await c.req.json() as Setup)));
   app.put('/api/memory', async (c) => { const b = z.object({ memory: z.string() }).parse(await c.req.json()); team.setGlobalMemory(b.memory); return c.json({ ok: true }); });
   app.patch('/api/roles/:id', async (c) => {
     const b = z.object({ memory: z.string().optional(), prompt: z.string().trim().min(1).optional(), resetPrompt: z.boolean().optional(), responsibilities: z.string().optional() }).parse(await c.req.json());

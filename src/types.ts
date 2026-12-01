@@ -118,6 +118,16 @@ export interface Message {
   createdAt: string; sentAt: string | null;
 }
 
+/** A rule learnt from the owner's feedback, above any one project: for every agent or for a role. */
+export interface Knowledge {
+  id: string; scope: 'all' | 'role'; roleId: string | null; text: string;
+  /** The owner's feedback the rule was taken from, as the learner read it. */
+  basis: string;
+  /** The project the feedback came from, when it was one. */
+  projectId: string | null; source: 'learned' | 'import';
+  status: 'active' | 'reverted'; revertReason: string | null; createdAt: string; revertedAt: string | null;
+}
+
 export interface StyleLesson {
   id: string; scope: 'all' | 'role' | 'persona'; scopeId: string | null;
   text: string; source: 'edit' | 'rule' | 'reject'; before: string | null; after: string | null;

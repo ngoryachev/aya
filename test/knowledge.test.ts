@@ -1,0 +1,102 @@
+import { describe, expect, it } from 'vitest';
+import { makeTeam } from './fakes.js';
+import { createPersona, createProject } from '../src/seed.js';
+
+/** A team with one project, where the owner has rejected a message of the PM and written a note to the tech lead. */
+async function taught() {
+  const c = makeTeam();
+  const project = createProject(c.team, { name: 'Демо', goal: 'Сделать сервис', executor: 'fake', start: false });
+  const pm = c.team.pm(project.id)!; const lead = c.team.lead(project.id)!;
+  const anna = createPersona(c.team, { name: 'Анна' });
+  c.team.gateway.setContact(pm.id, anna.id, 'approved');
+  const m = await c.team.gateway.submit({ agentId: pm.id, personaId: anna.id, kind: 'question', text: 'Анна, сборка 26 готова. Проверь так-то и так-то.' });
+  c.team.gateway.reject(m.id, 'Не пиши специалисту, что и как проверять.');
+  c.team.emit({ type: 'intervention.note', projectId: project.id, actor: { kind: 'owner' }, summary: 'note', payload: { agentId: lead.id, text: 'Сборки запускай сам, меня не спрашивай.' } });
+  const seen: string[] = [];
+  const answer = (rules: unknown) => { c.team.knowledge.think = async (_system, prompt) => { seen.push(prompt); return `Вот правила:\n${JSON.stringify(rules)}`; }; };
+  const prompt = (agent: typeof pm) => c.runtime.systemPrompt(agent, c.team.role(agent.roleId), c.team.project(project.id));
+  return { c, project, pm, lead, seen, answer, prompt };
+}
+
+describe('learning from the owner', () => {
+  it('takes rules out of the feedback: for everyone and for a role', async () => {
+    const { c, project, pm, lead, seen, answer, prompt } = await taught();
+    answer([
+      { scope: 'all', role: null, text: 'Не давай людям непрошеных советов в сообщениях.', basis: [1] },
+      { scope: 'role', role: 'techlead', text: 'Сборки для проверки запускай сам, без вопроса владельцу.', basis: [2] },
+      { scope: 'role', role: 'no-such-role', text: 'Правило для несуществующей роли.', basis: [] },
+      { scope: 'all', text: 'коротко' },
+    ]);
+    const r = await c.team.knowledge.learn();
+    expect(r.read).toBe(2); expect(r.added).toHaveLength(2);
+    expect(seen[0]).toContain('Не пиши специалисту, что и как проверять.');
+    expect(seen[0]).toContain('Сборки запускай сам, меня не спрашивай.');
+    expect(seen[0]).toContain('роль агента: techlead');
+    const [forRole] = c.team.knowledge.list().filter((k) => k.scope === 'role');
+    expect(forRole).toMatchObject({ roleId: lead.roleId, projectId: project.id, status: 'active' });
+    expect(forRole!.basis).toContain('Сборки запускай сам');
+    // every agent reads the common rule, only the role reads its own
+    expect(prompt(pm)).toContain('Не давай людям непрошеных советов');
+    expect(prompt(lead)).toContain('Не давай людям непрошеных советов');
+    expect(prompt(lead)).toContain('Сборки для проверки запускай сам');
+    expect(prompt(pm)).not.toContain('Сборки для проверки запускай сам');
+  });
+
+  it('reads each piece of feedback once and does not ask the model when there is nothing new', async () => {
+    const { c, seen, answer } = await taught();
+    answer([{ scope: 'all', text: 'Не давай людям непрошеных советов в сообщениях.', basis: [1] }]);
+    await c.team.knowledge.learn();
+    expect((await c.team.knowledge.learn()).read).toBe(0);
+    expect(seen).toHaveLength(1);
+    expect(c.team.knowledge.status().lastResult).toContain('не было');
+  });
+
+  it('keeps the feedback for the next pass when the model fails', async () => {
+    const { c, answer } = await taught();
+    c.team.knowledge.think = async () => { throw new Error('нет связи'); };
+    await expect(c.team.knowledge.learn()).rejects.toThrow('нет связи');
+    answer([{ scope: 'all', text: 'Не давай людям непрошеных советов в сообщениях.', basis: [1] }]);
+    expect((await c.team.knowledge.learn()).added).toHaveLength(1);
+  });
+
+  it('lets the owner take a rule back with a reason, and tells the learner about it', async () => {
+    const { c, pm, project, seen, answer, prompt } = await taught();
+    answer([{ scope: 'all', text: 'Всегда пиши людям про сборку 26.', basis: [1] }]);
+    const [k] = (await c.team.knowledge.learn()).added;
+    expect(() => c.team.knowledge.revert(k!.id, 'потому что')).toThrow(/причина/);
+    c.team.knowledge.revert(k!.id, 'project_specific');
+    expect(prompt(pm)).not.toContain('сборку 26');
+    // the same rule is not learnt again, and the next pass sees why it was taken back
+    c.team.emit({ type: 'intervention.note', projectId: project.id, actor: { kind: 'owner' }, summary: 'note', payload: { agentId: pm.id, text: 'Ещё замечание.' } });
+    expect((await c.team.knowledge.learn()).added).toHaveLength(0);
+    expect(seen[1]).toContain('Всегда пиши людям про сборку 26. — причина: Относится только к одному проекту');
+    c.team.knowledge.restore(k!.id);
+    expect(prompt(pm)).toContain('сборку 26');
+  });
+
+  it('carries the setup to another machine without the projects', async () => {
+    const { c, lead, answer } = await taught();
+    answer([{ scope: 'role', role: 'techlead', text: 'Сборки для проверки запускай сам, без вопроса владельцу.', basis: [2] }, { scope: 'all', text: 'Отменённое правило для всех проектов.', basis: [1] }]);
+    const added = (await c.team.knowledge.learn()).added;
+    c.team.knowledge.revert(added[1]!.id, 'misread');
+    c.team.setGlobalMemory('Людям пишем коротко.');
+    c.team.db.update('roles', lead.roleId, { memory: 'Память техлида.', prompt: 'Ты техлид. Делай по-моему.' });
+    c.team.gateway.addLesson({ scope: 'all', text: 'Обращайся по имени.' });
+    c.team.decisions.setLevel(lead.roleId, 'infra', 2);
+    const file = JSON.parse(JSON.stringify(c.team.knowledge.exportSetup()));
+    expect(JSON.stringify(file)).not.toContain('Демо');
+
+    const other = makeTeam();
+    const n = other.team.knowledge.importSetup(file);
+    expect(n).toMatchObject({ globalMemory: 1, roleMemory: 1, rolePrompts: 1, knowledge: 2, lessons: 1, autonomy: 1 });
+    const role = other.team.db.one<{ id: string; memory: string; prompt: string }>('roles', "name = 'techlead'")!;
+    expect(role).toMatchObject({ memory: 'Память техлида.', prompt: 'Ты техлид. Делай по-моему.' });
+    expect(other.team.globalMemory()).toBe('Людям пишем коротко.');
+    expect(other.team.knowledge.rules('role', role.id)).toContain('Сборки для проверки запускай сам');
+    expect(other.team.knowledge.rules('all')).toBe('');   // the reverted rule arrives reverted
+    expect(other.team.decisions.level(role.id, 'infra')).toBe(2);
+    // loading the same file again adds nothing
+    expect(Object.values(other.team.knowledge.importSetup(file)).filter((v, i) => v && i !== 5)).toEqual([]);
+    expect(() => other.team.knowledge.importSetup({ format: 'other' } as never)).toThrow(/aya-setup/);
+  });
+});

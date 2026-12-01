@@ -4,6 +4,7 @@ import { Decisions } from './decisions.js';
 import { Gateway } from './gateway.js';
 import { ExecutorSync, type Executor } from './executor.js';
 import { Schedules } from './schedules.js';
+import { KnowledgeBase } from './knowledge.js';
 
 export class TeamError extends Error { constructor(message: string, public status = 400) { super(message); } }
 
@@ -31,6 +32,7 @@ export class Team {
   readonly gateway: Gateway;
   readonly exec: ExecutorSync;
   readonly schedules: Schedules;
+  readonly knowledge: KnowledgeBase;
   readonly auditRate: number;
   readonly random: () => number;
   private listeners = new Set<(e: TeamEvent) => void>();
@@ -44,6 +46,7 @@ export class Team {
     this.gateway = new Gateway(this);
     this.exec = new ExecutorSync(this, opts.executors ?? {});
     this.schedules = new Schedules(this);
+    this.knowledge = new KnowledgeBase(this);
   }
 
   // ------------------------------------------------------------------ events
