@@ -106,6 +106,8 @@ export function createHttpApp(team: Team, runtime: Runtime) {
     return c.json({ exportedAt: new Date().toISOString(), waiting, assignments: assignmentsOf(all).map((x) => { const a = all.find((y) => y.id === x.agentId)!; return { ...x, agent: a.alias, role: team.role(a.roleId).title, projectId: a.projectId, project: name(a.projectId) }; }),
       // what the teams had no means to do: things to add to the tool, not questions to answer
       gaps: team.gaps(undefined, 'open').map((g) => ({ ...g, project: name(g.projectId), agent: all.find((a) => a.id === g.agentId)?.alias ?? '', task: g.taskId ? db.get<Task>('tasks', g.taskId)?.title ?? null : null })),
+      // what the agents wanted the owner to know at once, the latest first
+      reports: db.all<{ id: number; ts: string; projectId: string | null; actorId: string | null; taskId: string | null; payload: { text?: string } }>('events', "type = 'agent.report' ORDER BY id DESC LIMIT 30").map((e) => ({ id: e.id, at: e.ts, projectId: e.projectId, project: e.projectId ? name(e.projectId) : '', agent: all.find((a) => a.id === e.actorId)?.alias ?? '', text: e.payload.text ?? '' })),
       // work that is with the executor right now: the owner may want to look at it there
       atExecutor: db.all<Task>('tasks', "executor_ref IS NOT NULL AND status = 'in_progress'").map((t) => ({ projectId: t.projectId, project: name(t.projectId), taskId: t.id, title: t.title, executorStatus: t.executorStatus, executorUrl: team.exec.pageUrl(t) })) });
   });

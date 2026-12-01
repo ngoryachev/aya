@@ -131,21 +131,25 @@ export class ExecutorSync {
     const { team } = this; let t = team.task(taskId); const p = team.project(t.projectId);
     if (opts.workBase?.trim() && opts.workBase.trim() !== t.workBase) { team.updateTask(t.id, { workBase: opts.workBase.trim() }, { kind: 'agent', id: agentId }); t = team.task(t.id); }
     // the run went the wrong way (a wrong base, a wrong statement): it is dropped and the work starts over
+    let restarted = false;
     if (opts.restart && t.executorRef && !['failed', 'aborted', 'closed', 'merged', 'pr_open'].includes(t.executorStatus ?? '')) {
       const ex = this.forProject(p.id);
       if (!ex.abort) throw new TeamError('этот исполнитель не умеет прерывать запуск');
-      await ex.abort(t.executorRef);
+      const dropped = t.executorRef;
+      // the task lets go of the dropped run first: nothing must read its end as a failure of the task while it is being aborted and the new one started
+      team.db.update('tasks', t.id, { executorRef: null, executorStatus: null, updatedAt: now() });
+      try { await ex.abort(dropped); } catch (e) { team.db.update('tasks', t.id, { executorRef: dropped, executorStatus: t.executorStatus }); throw e; }
       for (const cp of team.db.all<Checkpoint>('checkpoints', "task_id = ? AND status IN ('open','proposed')", t.id)) {
         team.db.update('checkpoints', cp.id, { status: 'gone' });
         if (cp.decisionId) { const d = team.decisions.get(cp.decisionId); if (d.status !== 'resolved' && d.status !== 'cancelled') team.decisions.cancel(d.id, SYSTEM, 'запуск исполнителя прерван и начат заново'); }
       }
-      team.db.update('tasks', t.id, { executorStatus: 'aborted', updatedAt: now() });
-      team.emit({ type: 'executor.aborted', projectId: p.id, actor: { kind: 'agent', id: agentId }, taskId: t.id, summary: `Запуск исполнителя по «${t.title}» прерван, чтобы начать заново (${t.executorRef})`, payload: { ref: t.executorRef } });
+      restarted = true;
+      team.emit({ type: 'executor.aborted', projectId: p.id, actor: { kind: 'agent', id: agentId }, taskId: t.id, summary: `Запуск исполнителя по «${t.title}» прерван, чтобы начать заново (${dropped})`, payload: { ref: dropped } });
       t = team.task(t.id);
     }
     if (!t.intake?.ready) throw new TeamError('сначала входной контроль: вызови task_intake и закрой пробелы, потом запускай исполнителя');
     // a run that failed or was aborted may be started again; a live one may not
-    const dead = ['failed', 'aborted', 'closed'].includes(t.executorStatus ?? '');
+    const dead = restarted || ['failed', 'aborted', 'closed'].includes(t.executorStatus ?? '');
     if (t.executorRef && !dead) throw new TeamError(`задача уже у исполнителя (${t.executorRef})`);
     if (!team.isReady(t) && !(dead && (t.status === 'blocked' || t.status === 'in_progress'))) throw new TeamError('задача заблокирована зависимостями или уже не открыта');
     const repo = team.repoFor(p, repoName ?? t.repo); const many = team.repos(p).length > 1;

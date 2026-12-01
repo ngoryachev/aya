@@ -345,6 +345,22 @@ describe('gateway', () => {
     expect(sent).toHaveLength(1);
   });
 
+  it('answers a person in the thread of the question, and tells the owner what cannot wait', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!;
+    c.team.gateway.setContact(pm.id, expert.id, 'approved');
+    const first = await c.team.gateway.approve((await c.team.gateway.submit({ agentId: pm.id, personaId: expert.id, kind: 'status', text: 'Фикс готов.' })).id);
+    const answer = c.team.gateway.receive({ replyTo: first.id, text: 'А в релиз вливаем?' });
+    const tool = (name: string, args: unknown) => callTool(toolsFor('pm', []).find((x) => x.name === name)!, { team: c.team, agent: pm }, args);
+    const style = c.team.gateway.styleFor(pm, expert.id).version;
+    expect((await tool('message_send', { persona: expert.name, kind: 'status', text: 'Нет, позже.', reply_to: answer.id, style_version: style })).isError).toBe(false);
+    const reply = c.team.gateway.messages(project.id).filter((m) => m.direction === 'out').at(-1)!;
+    expect(reply.threadId).toBe(first.threadId);
+    expect((await tool('message_send', { persona: qa.name, kind: 'status', text: 'Не туда.', reply_to: answer.id })).text).toMatch(/с этим же человеком/);
+    expect((await tool('owner_report', { text: 'Оля написала, что ждут только мобильный сабмит.' })).text).toBe('Передано владельцу.');
+    expect(c.team.events({ projectId: project.id }).filter((e) => e.type === 'agent.report').at(-1)!.payload).toEqual({ text: 'Оля написала, что ждут только мобильный сабмит.' });
+  });
+
   it('stops secrets and code at the border', async () => {
     start(); await c.runtime.settle();
     const dev = c.team.agentByAlias(project.id, 'Даша');
@@ -800,6 +816,9 @@ describe('merging', () => {
     await expect(c.team.exec.start(t.id, dev.id, 'сделай', null, null, { workBase: 'develop' })).rejects.toThrow(/уже у исполнителя/);
     const again = await c.team.exec.start(t.id, dev.id, 'сделай', null, null, { workBase: 'develop', restart: true });
     expect(c.executor.aborted).toEqual([first.executorRef]);
+    await c.team.exec.sync();
+    expect(c.team.task(t.id).status).toBe('in_progress');   // the dropped run is not taken for a failure of the task
+    expect(c.team.db.all('wakeups', "agent_id = ? AND reason = 'executor_failed'", dev.id)).toHaveLength(0);
     expect(again.executorRef).not.toBe(first.executorRef);
     expect(again.workBase).toBe('develop');
     expect(c.executor.tasks.get(again.executorRef!)!.baseBranch).toBe('develop');

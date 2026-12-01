@@ -74,6 +74,8 @@ const SECRET_PATTERNS: [RegExp, string][] = [
 export interface SubmitInput {
   agentId: string; personaId: string; kind: MessageKind; text: string;
   decisionId?: string | null; taskId?: string | null;
+  /** An earlier message of the conversation, sent or received: this one goes into the same thread. */
+  replyTo?: string | null;
 }
 
 /**
@@ -173,9 +175,12 @@ export class Gateway {
     const contact = this.contact(agent.id, persona.id);
     if (contact?.status === 'denied') throw new TeamError(`владелец не утвердил твой контакт с ${persona.name}`);
     const violations = this.checkPolicy(project, input.text);
+    const origin = input.replyTo ? this.message(input.replyTo) : null;
+    if (origin && (origin.personaId !== persona.id || origin.projectId !== project.id)) throw new TeamError('reply_to — сообщение из переписки с этим же человеком в этом проекте');
+    if (origin && !origin.threadId) throw new TeamError('у того сообщения ещё нет треда: оно не отправлено');
     const m: Message = {
       id: newId('m'), projectId: project.id, direction: 'out', channel: persona.channel, agentId: agent.id, personaId: persona.id, kind: input.kind,
-      threadId: this.threadFor(input.decisionId ?? null, persona.id), decisionId: input.decisionId ?? null, taskId: input.taskId ?? null,
+      threadId: origin?.threadId ?? this.threadFor(input.decisionId ?? null, persona.id), decisionId: input.decisionId ?? null, taskId: input.taskId ?? null,
       draftText: input.text, finalText: null, status: violations.length ? 'blocked' : contact?.status === 'approved' ? 'pending_approval' : 'pending_contact',
       edited: false, violations, externalId: null, rejectReason: null, action: null, createdAt: now(), sentAt: null,
     };
