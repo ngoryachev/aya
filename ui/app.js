@@ -52,7 +52,7 @@ const date = (iso) => (iso ? new Date(iso).toLocaleString('ru', { day: '2-digit'
 const pct = (x) => (x == null ? '—' : `${Math.round(x * 100)}%`);
 const STATUS_RU = { open: 'открыта', in_progress: 'в работе', blocked: 'заблокирована', verify: 'на приёмке', done: 'готова', cancelled: 'отменена', obsolete: 'неактуальна' };
 const STATUS_CHIP = { in_progress: 'acc', blocked: 'bad', verify: 'warn', done: 'ok' };
-const KIND_RU = { decision_package: 'пакет решения', question: 'вопрос', status: 'статус', qa_handoff: 'передача тестировщикам', tracker: 'запись в трекер', read: 'чтение Slack' };
+const KIND_RU = { decision_package: 'пакет решения', question: 'вопрос', status: 'статус', qa_handoff: 'передача тестировщикам', tracker: 'запись в трекер', read: 'чтение Slack', review_mark: 'отметка ревью в канале' };
 const MSG_RU = { pending_contact: 'ждёт утверждения контакта', pending_approval: 'ждёт одобрения', sent: 'отправлено', blocked: 'остановлено политикой', rejected: 'отклонено', received: 'получено' };
 const IMPORTANCE_RU = { low: 'низкая', medium: 'средняя', high: 'высокая' };
 const SCOPE_RU = { all: 'все сообщения', role: 'роль', persona: 'адресат' };
@@ -130,6 +130,7 @@ const VIEWS = {
         stat(S.tasks.filter((t) => t.status === 'blocked').length, 'задач заблокировано', '#tasks'), stat(S.checkpoints.filter((c) => c.status === 'open' || c.status === 'proposed').length, 'чекпоинтов исполнителя в работе'))),
       ...section('Задачи', S.tasks.length, h('div', { class: 'row' }, Object.keys(STATUS_RU).filter((s) => byStatus[s]).map((s) => h('span', { class: `chip ${STATUS_CHIP[s] || ''}` }, `${STATUS_RU[s]}: ${byStatus[s]}`)), !S.tasks.length ? empty('ПМ ещё не завёл задачи.') : null)),
       ...section('Репозитории', p.repos.length, projectRepos(p)),
+      ...section('Канал ревью', null, reviewChannel(p)),
       ...section('Память проекта', null, projectMemory(p)),
       ...section('Общая память', null, globalMemory()),
       ...section('Команда', null, h('div', { class: 'row' }, S.agents.map((a) => h('span', { class: 'chip' }, h('span', { class: `dot ${a.running ? 'working' : a.status === 'paused' ? 'paused' : ''}` }), ` ${a.alias} · ${role(a.roleId).title}${a.queued.length ? ` (в очереди ${a.queued.length})` : ''}`)))),
@@ -294,7 +295,7 @@ const VIEWS = {
 
 // ------------------------------------------------------------------ cards
 function msgHead(m) {
-  const who = m.kind === 'read' ? (m.direction === 'in' ? `Slack → ${agent(m.agentId)?.alias ?? ''}` : `${agent(m.agentId)?.alias} → Slack`) : m.direction === 'in' ? `${persona(m.personaId)?.name} → ${agent(m.agentId)?.alias ?? ''}` : m.action ? `${agent(m.agentId)?.alias} → трекер ${m.action.key}` : `${agent(m.agentId)?.alias} → ${persona(m.personaId)?.name}`;
+  const who = m.kind === 'read' ? (m.direction === 'in' ? `Slack → ${agent(m.agentId)?.alias ?? ''}` : `${agent(m.agentId)?.alias} → Slack`) : m.direction === 'in' ? `${persona(m.personaId)?.name} → ${agent(m.agentId)?.alias ?? ''}` : m.action?.type === 'review_mark' ? `${agent(m.agentId)?.alias} → канал ревью` : m.action ? `${agent(m.agentId)?.alias} → трекер ${m.action.key}` : `${agent(m.agentId)?.alias} → ${persona(m.personaId)?.name}`;
   return h('div', { class: 'row', style: 'margin-bottom:6px' }, h('b', {}, who), h('span', { class: 'chip' }, KIND_RU[m.kind]), h('span', { class: `chip ${m.status === 'sent' || m.status === 'received' ? 'ok' : m.status === 'blocked' || m.status === 'rejected' ? 'bad' : 'warn'}` }, MSG_RU[m.status]), m.edited ? h('span', { class: 'chip acc' }, 'с твоими правками') : null, m.decisionId ? h('span', { class: 'chip' }, 'по решению') : null, h('span', { class: 'muted small' }, date(m.sentAt || m.createdAt)));
 }
 
@@ -394,6 +395,12 @@ function projectRepos(p) {
         h('td', {}, h('button', { onclick: () => confirm(`Отвязать репозиторий «${r.name}» от проекта? Сам репозиторий и рабочие копии агентов останутся на диске.`) && save(p.repos.filter((x) => x.name !== r.name), 'Отвязан') }, 'Отвязать'))))) : empty('Репозиториев нет: агенты работают без кода.'),
     h('details', {}, h('summary', {}, 'Добавить репозиторий'), h('div', { class: 'row' }, field('Имя', f.name), h('div', { class: 'grow' }, field('Локальный клон', f.path)), field('Ветка проекта', f.branch)),
       h('button', { class: 'primary', style: 'margin-top:8px', onclick: () => save([...p.repos, { name: f.name.value.trim(), path: f.path.value.trim(), baseBranch: f.branch.value.trim() }], 'Репозиторий добавлен') }, 'Добавить')));
+}
+
+function reviewChannel(p) {
+  const id = watch(h('input', { type: 'text', value: p.reviewChannel || '', placeholder: 'например, C0AR331R3ED' }));
+  return h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Канал Slack, где команда объявляет PR на ревью. Когда ты проверил PR на GitHub, техлид отмечает это там: строка в треде и реакция на сообщении. Было ли ревью, aya читает на GitHub сама. Нужен идентификатор канала, а не название.'),
+    h('div', { class: 'row' }, id, h('button', { onclick: () => act('PATCH', `/projects/${p.id}`, { reviewChannel: id.value.trim() || null }, 'Сохранено') }, 'Сохранить')));
 }
 
 function projectMemory(p) {

@@ -61,6 +61,8 @@ export interface Project {
    * itself — the executor's own test phase is enough for its work, and what a developer did directly goes to the tester agent.
    */
   acceptance: 'people' | 'executor';
+  /** The chat channel where the team announces pull requests for review; the owner's reviews are marked there. */
+  reviewChannel: string | null;
   /** How a pull request a developer opened directly is merged. */
   mergeMethod: 'merge' | 'squash' | 'rebase';
   /** What the gateway puts in front of an agent's message to a person and of its tracker comment: `[alias · role]`, `[role]` or nothing. */
@@ -128,7 +130,7 @@ export interface Decision {
 }
 
 /** `read` is a request to read the outside world (the owner's Slack): the same door as writing, its own approval rule. */
-export type MessageKind = 'decision_package' | 'question' | 'status' | 'qa_handoff' | 'tracker' | 'read';
+export type MessageKind = 'decision_package' | 'question' | 'status' | 'qa_handoff' | 'tracker' | 'read' | 'review_mark';
 export type MessageStatus = 'pending_contact' | 'pending_approval' | 'sent' | 'blocked' | 'rejected' | 'received';
 export interface Message {
   id: string; projectId: string; direction: 'out' | 'in'; channel: string;
@@ -137,7 +139,9 @@ export interface Message {
   draftText: string; finalText: string | null; status: MessageStatus; edited: boolean;
   violations: string[]; externalId: string | null; rejectReason: string | null;
   /** tracker writes: what to do on the outside when the message is sent */
-  action: { type: 'tracker_update'; key: string; status?: string; comment?: string } | null;
+  action: { type: 'tracker_update'; key: string; status?: string; comment?: string }
+    /** the owner's review of a pull request, shown in the team's review channel: a line in the thread and a reaction on the message */
+    | { type: 'review_mark'; conversation: string; ts: string; emoji: string; prUrl: string; reviewUrl: string } | null;
   createdAt: string; sentAt: string | null;
 }
 

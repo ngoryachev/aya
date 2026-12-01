@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { newId, now } from './db.js';
 import type { Agent, Contact, Decision, Message, MessageKind, Persona, Project, StyleLesson, TrackerIssue } from './types.js';
 import { OWNER, SYSTEM, TeamError, type Team } from './team.js';
@@ -10,7 +12,15 @@ export interface Channel {
   send(msg: { to: string; text: string; threadId: string | null }): Promise<{ externalId: string; threadId: string }>;
   /** What people wrote in these threads after the given message ids. A channel without it has no way to hear answers by itself. */
   replies?(threads: { threadId: string; after: string }[]): Promise<{ threadId: string; ts: string; author: string; text: string }[]>;
+  /** Puts a reaction on a message of a conversation. */
+  react?(conversation: string, ts: string, emoji: string): Promise<void>;
 }
+
+/** A review of a pull request by one person, as the code host shows it. */
+export interface Review { state: 'approved' | 'changes_requested' | 'commented'; url: string; comments: number }
+
+const run = promisify(execFile);
+const PR_URL = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)$/;
 
 export class MockChannel implements Channel {
   sent: { to: string; text: string; threadId: string; externalId: string }[] = [];
@@ -173,6 +183,59 @@ export class Gateway {
   }
 
   /** A write to the company tracker: the same door, the same approval and log. */
+  /** The latest review of a pull request by this account on GitHub. Replaced in tests. */
+  reviewOf: (prUrl: string, ghUser: string) => Promise<Review | null> = async (prUrl, ghUser) => {
+    const m = PR_URL.exec(prUrl); if (!m) throw new TeamError(`не похоже на ссылку на PR: ${prUrl}`);
+    const token = (await run('gh', ['auth', 'token', '--user', ghUser], { timeout: 15_000 }).catch(() => ({ stdout: '' }))).stdout.trim();
+    if (!token) throw new TeamError(`нет доступа к GitHub под аккаунтом ${ghUser}`);
+    const api = async <T>(p: string) => JSON.parse((await run('gh', ['api', '--paginate', p], { timeout: 60_000, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, GH_TOKEN: token } })).stdout) as T;
+    const base = `repos/${m[1]}/${m[2]}/pulls/${m[3]}/reviews`;
+    const mine = (await api<{ id: number; state: string; html_url: string; submitted_at: string; user: { login: string } | null }[]>(base))
+      .filter((r) => r.user?.login.toLowerCase() === ghUser.toLowerCase() && ['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED'].includes(r.state)).sort((a, b) => a.submitted_at.localeCompare(b.submitted_at));
+    // an approval stands until changes are asked for again; a later plain comment does not take it back
+    const last = [...mine].reverse().find((r) => r.state !== 'COMMENTED') ?? mine[mine.length - 1];
+    if (!last) return null;
+    const comments = (await api<unknown[]>(`${base}/${last.id}/comments`)).length;
+    return { state: last.state.toLowerCase() as Review['state'], url: last.html_url, comments };
+  };
+
+  /**
+   * Shows the owner's review of a pull request where the team announced it: a line in the thread and a reaction on
+   * the message, as the channel's own rules ask. The agent only points at the pull request and the message. That the
+   * owner did review it, and how, is read from the code host here, and the text is not the agent's.
+   */
+  async submitReviewMark(input: { agentId: string; prUrl: string; slackTs: string }): Promise<{ already: boolean; message: Message | null; review: Review }> {
+    const { team } = this; const agent = team.agent(input.agentId); const project = team.project(agent.projectId);
+    if (!project.reviewChannel) throw new TeamError('у проекта не задан канал ревью');
+    if (!project.ghUser) throw new TeamError('у проекта не задан аккаунт GitHub владельца');
+    const prUrl = input.prUrl.trim().replace(/[/#?].*$/, (tail) => (/^\/(files|commits|checks)?$/.test(tail) || /^[#?]/.test(tail) ? '' : tail));
+    const pr = PR_URL.exec(prUrl); if (!pr) throw new TeamError(`не похоже на ссылку на PR: ${input.prUrl}`);
+    if (!/^\d+\.\d+$/.test(input.slackTs)) throw new TeamError('slack_ts — метка времени сообщения в канале, вида 1796053320.513489');
+    const channel = this.channels.get('slack');
+    if (!channel?.replies || !channel.react) throw new TeamError('канал Slack не подключён или не умеет ставить реакции');
+    const review = await this.reviewOf(prUrl, project.ghUser);
+    if (!review) throw new TeamError(`на GitHub нет ревью владельца по ${prUrl}: отмечать нечего`);
+    const threadId = `${project.reviewChannel}:${input.slackTs}`;
+    const thread = await channel.replies([{ threadId, after: '0.000000' }]);
+    const parent = thread.find((x) => x.ts === input.slackTs);
+    if (!parent) throw new TeamError('в канале ревью нет сообщения с такой меткой времени');
+    if (!parent.text.includes(`github.com/${pr[1]}/${pr[2]}/pull/${pr[3]}`)) throw new TeamError('это сообщение в канале ревью не про этот PR');
+    const reviewId = /pullrequestreview-(\d+)/.exec(review.url)?.[0] ?? review.url;
+    const before = team.db.all<Message>('messages', "project_id = ? AND kind = 'review_mark' AND status IN ('sent','pending_approval')", project.id).some((x) => x.action?.type === 'review_mark' && x.action.reviewUrl === review.url);
+    if (before || thread.some((x) => x.text.includes(reviewId))) return { already: true, message: null, review };
+    const head = review.state === 'approved' ? 'Approved' : review.state === 'changes_requested' ? 'Changes requested' : 'Commented';
+    const text = `${head}: ${review.comments} ${review.comments === 1 ? 'comment' : 'comments'} — ${review.url}`;
+    const m: Message = {
+      id: newId('m'), projectId: project.id, direction: 'out', channel: 'slack', agentId: agent.id, personaId: null, kind: 'review_mark', threadId, decisionId: null, taskId: null,
+      draftText: text, finalText: null, status: 'pending_approval', edited: false, violations: [], externalId: null, rejectReason: null,
+      action: { type: 'review_mark', conversation: project.reviewChannel, ts: input.slackTs, emoji: review.state === 'approved' ? 'white_check_mark' : 'speech_balloon', prUrl, reviewUrl: review.url }, createdAt: now(), sentAt: null,
+    };
+    team.db.insert('messages', m);
+    team.emit({ type: 'gateway.drafted', projectId: project.id, actor: { kind: 'agent', id: agent.id }, summary: `Отметка ревью в канале: ${prUrl} — ${text}`, payload: { messageId: m.id, kind: 'review_mark' } });
+    await this.advance(m.id);
+    return { already: false, message: this.message(m.id), review };
+  }
+
   async submitTracker(input: { agentId: string; key: string; status?: string; comment?: string; taskId?: string | null }): Promise<Message> {
     const { team } = this; const agent = team.agent(input.agentId); const project = team.project(agent.projectId);
     if (!(await this.tracker.get(input.key))) throw new TeamError(`задача ${input.key} не найдена в трекере`);
@@ -291,6 +354,16 @@ export class Gateway {
     let externalId: string | null = null; let threadId = m.threadId;
     if (m.action?.type === 'tracker_update') {
       await this.tracker.update(m.action.key, { status: m.action.status, comment: m.action.comment ? sign(m.action.comment) : undefined, author: agent?.alias });
+    } else if (m.action?.type === 'review_mark') {
+      // the owner's own status in the owner's own words: no agent's name in front of it, and the text is not edited on the way
+      const channel = this.channels.get('slack');
+      if (!channel?.react) throw new TeamError('канал Slack не подключён');
+      const r = await channel.send({ to: m.action.conversation, text: m.draftText, threadId: m.threadId });
+      await channel.react(m.action.conversation, m.action.ts, m.action.emoji);
+      externalId = r.externalId;
+      team.db.update('messages', m.id, { status: 'sent', finalText: m.draftText, externalId, sentAt: now() });
+      team.emit({ type: 'gateway.sent', projectId: m.projectId, actor: agent ? { kind: 'agent', id: agent.id } : SYSTEM, summary: `Отметка ревью поставлена: ${m.action.prUrl} — ${m.draftText}`, payload: { messageId: m.id, kind: m.kind } });
+      return this.message(m.id);
     } else {
       const persona = team.persona(m.personaId!);
       const channel = this.channels.get(m.channel);
