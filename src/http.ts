@@ -181,7 +181,10 @@ export function createHttpApp(team: Team, runtime: Runtime) {
       if (rest.repoPath === null) throw new TeamError('репозитории проекта меняются списком (repos)');
       team.db.update('projects', p.id, { repos: [{ ...first!, path: rest.repoPath ?? first!.path, baseBranch: rest.baseBranch === undefined ? first!.baseBranch : rest.baseBranch }, ...others] });
     }
-    if (Object.keys(rest).length) { team.db.update('projects', p.id, rest); team.emit({ type: 'project.updated', projectId: p.id, actor: OWNER, summary: `Проект изменён: ${Object.keys(rest).join(', ')}`, payload: rest }); team.tellPm(p.id, 'owner_change', { what: `настройки проекта (${Object.keys(rest).join(', ')})` }, `own:${p.id}`); }
+    if (Object.keys(rest).length) { team.db.update('projects', p.id, rest); team.emit({ type: 'project.updated', projectId: p.id, actor: OWNER, summary: `Проект изменён: ${Object.keys(rest).join(', ')}`, payload: rest }); const TELL: Record<string, string> = { name: 'название', goal: 'цель', memory: 'память проекта', repoPath: 'репозиторий', baseBranch: 'ветка проекта', trackerProject: 'область в трекере', mergeBy: 'кто сливает', acceptance: 'кто принимает работу', pipeline: 'пайплайн исполнителя' };
+      // the PM is told about what changes the team's work; switches of the gateway and the console are not its business
+      const told = Object.keys(rest).filter((k) => TELL[k]).map((k) => `${TELL[k]}${['memory', 'goal'].includes(k) ? '' : `: ${String((rest as Record<string, unknown>)[k] ?? 'не задано')}`}`);
+      if (told.length) team.tellPm(p.id, 'owner_change', { what: `настройки проекта (${told.join('; ')})` }, `own:${p.id}`); }
     if (status && status !== p.status) team.setProjectStatus(p.id, status);
     return c.json(team.project(p.id));
   });
