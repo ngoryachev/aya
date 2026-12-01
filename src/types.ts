@@ -56,6 +56,8 @@ export interface Project {
   budgetUsd: number | null; createdAt: string;
   /** Who merges accepted work: the owner, or the tech lead when the owner delegated it. */
   mergeBy: 'owner' | 'techlead';
+  /** Who accepts finished work: people (the testers' package), or the executor's own test phase is enough. */
+  acceptance: 'people' | 'executor';
   /** What the gateway puts in front of an agent's message to a person and of its tracker comment: `[alias · role]`, `[role]` or nothing. */
   signature: 'full' | 'role' | 'none';
 }

@@ -118,6 +118,10 @@ const MIGRATIONS: string[] = [
   ALTER TABLE projects ADD COLUMN repos TEXT NOT NULL DEFAULT '[]';
   ALTER TABLE tasks ADD COLUMN repo TEXT;
   `,
+  // a project without human testers
+  `
+  ALTER TABLE projects ADD COLUMN acceptance TEXT NOT NULL DEFAULT 'people';
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */

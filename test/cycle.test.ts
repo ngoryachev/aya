@@ -692,6 +692,17 @@ describe('merging', () => {
     expect(tasks().slice(0, 2).every((t) => t.merged && t.executorStatus === 'merged')).toBe(true);
   });
 
+  it('takes the check of the executor for acceptance in a project without testers, and the lead merges at once', async () => {
+    start(); c.db.update('projects', project.id, { mergeBy: 'techlead', acceptance: 'executor' });
+    const prev = c.runner.scripts.techlead!;
+    c.runner.scripts.techlead = async (w, call, spec) => { if (w.reason === 'tasks_to_land') { for (const t of (await call('task_list', { status: 'done' })).filter((x: any) => !x.merged)) await call('task_land', { task_id: t.id }); } else await prev(w, call, spec); };
+    await c.runtime.settle();
+    await approveAll();
+    const [model] = tasks();
+    expect(model).toMatchObject({ status: 'done', merged: true });
+    expect(c.runner.calls('package_create')).toHaveLength(0);   // nobody is asked to test it by hand
+  });
+
   it('lets the owner merge work that is still with the testers', async () => {
     start(); await c.runtime.settle();
     await approveAll();

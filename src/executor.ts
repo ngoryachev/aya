@@ -158,7 +158,8 @@ export class ExecutorSync {
         }
         // a finished run that still asks something is not finished for the team
         if (st.terminal && !st.checkpoints.length) {
-          if (st.ok) { team.setTaskStatus(t.id, 'verify', SYSTEM, `исполнитель: ${st.status}`); if (t.assigneeId) team.wake(t.assigneeId, 'executor_finished', { taskId: t.id, prUrl: st.prUrl, status: st.status }, `fin:${t.id}`); }
+          // with no human testers in the project the executor's own test phase is the acceptance
+          if (st.ok) { const self = team.project(t.projectId).acceptance === 'executor'; team.setTaskStatus(t.id, self ? 'done' : 'verify', SYSTEM, `исполнитель: ${st.status}${self ? ', его проверка считается приёмкой' : ''}`); if (t.assigneeId) team.wake(t.assigneeId, 'executor_finished', { taskId: t.id, prUrl: st.prUrl, status: st.status }, `fin:${t.id}`); }
           else { team.setTaskStatus(t.id, 'blocked', SYSTEM, `исполнитель: ${st.status}`); if (t.assigneeId) team.wake(t.assigneeId, 'executor_failed', { taskId: t.id, status: st.status }, `fail:${t.id}`); }
         }
       }
