@@ -145,9 +145,12 @@ export class KnowledgeBase {
     return this.get(id);
   }
 
-  start(everyMs = 3_600_000) {
+  /** Learns when the time since the last pass is up. Counted from that pass, not from the start of the service: a restart does not put it off. */
+  start(everyMs = 3_600_000, checkMs = 60_000) {
     this.stop();
-    this.timer = setInterval(() => { void this.learn().catch((e) => { this.team.db.setSetting('learn.last_result', `ошибка: ${e instanceof Error ? e.message : String(e)}`); console.warn(`[aya] learning: ${e instanceof Error ? e.message : String(e)}`); }); }, everyMs);
+    const due = () => { const last = this.team.db.setting('learn.last_run'); return !last || Date.now() - new Date(last).getTime() >= everyMs; };
+    const pass = () => { if (!this.think || this.learning || !due()) return; void this.learn().catch((e) => { this.team.db.setSetting('learn.last_run', now()); this.team.db.setSetting('learn.last_result', `ошибка: ${e instanceof Error ? e.message : String(e)}`); console.warn(`[aya] learning: ${e instanceof Error ? e.message : String(e)}`); }); };
+    this.timer = setInterval(pass, Math.min(checkMs, everyMs));
     this.timer.unref();
   }
   stop() { if (this.timer) clearInterval(this.timer); this.timer = null; }

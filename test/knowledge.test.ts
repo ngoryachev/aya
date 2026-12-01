@@ -59,6 +59,17 @@ describe('learning from the owner', () => {
     expect((await c.team.knowledge.learn()).added).toHaveLength(1);
   });
 
+  it('learns by the clock of the last pass, so a restart of the service does not put it off', async () => {
+    const { c, answer, seen } = await taught();
+    answer([]);
+    c.team.db.setSetting('learn.last_run', new Date(Date.now() - 30 * 60_000).toISOString());
+    c.team.knowledge.start(3_600_000, 5); await new Promise((r) => setTimeout(r, 40));
+    expect(seen).toHaveLength(0);   // half an hour ago: not yet
+    c.team.db.setSetting('learn.last_run', new Date(Date.now() - 61 * 60_000).toISOString());
+    await new Promise((r) => setTimeout(r, 40)); c.team.knowledge.stop();
+    expect(seen).toHaveLength(1);   // over an hour ago: the pass ran, once
+  });
+
   it('lets the owner take a rule back with a reason, and tells the learner about it', async () => {
     const { c, pm, project, seen, answer, prompt } = await taught();
     answer([{ scope: 'all', text: 'Всегда пиши людям про сборку 26.', basis: [1] }]);
