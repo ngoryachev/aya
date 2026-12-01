@@ -154,7 +154,8 @@ export class KnowledgeBase {
 
   // ------------------------------------------------------------------ carrying the setup to another machine
   /**
-   * Everything the owner taught that is not tied to a project: no projects, agents, people, tasks or tokens.
+   * Everything the owner taught that is not tied to a project: no projects, agents, tasks or tokens, and of the people
+   * only the names that style lessons are about.
    * What a rule was learnt from stays behind too: it quotes the project's own messages.
    */
   exportSetup(): Setup {
@@ -163,7 +164,8 @@ export class KnowledgeBase {
       format: 'aya-setup', version: 1, exportedAt: now(), globalMemory: team.globalMemory(),
       roles: roles.map((r) => ({ name: r.name, memory: r.memory, prompt: r.prompt.endsWith('.md') ? null : r.prompt })),
       knowledge: this.list().reverse().map((k) => ({ scope: k.scope, role: name(k.roleId), text: k.text, status: k.status, revertReason: k.revertReason, createdAt: k.createdAt })),
-      lessons: team.gateway.lessons().filter((l) => l.scope !== 'persona').map((l) => ({ scope: l.scope as 'all' | 'role', role: l.scope === 'role' ? name(l.scopeId) : null, text: l.text, source: l.source, before: l.before, after: l.after, active: l.active })),
+      // a lesson about one person travels with the person's name and finds them by it on the other machine
+      lessons: team.gateway.lessons().map((l) => ({ scope: l.scope, role: l.scope === 'role' ? name(l.scopeId) : null, persona: l.scope === 'persona' ? team.personas().find((x) => x.id === l.scopeId)?.name ?? null : null, text: l.text, source: l.source, before: l.before, after: l.after, active: l.active })),
       autonomy: team.db.query<{ roleId: string; klass: string; level: number }>('SELECT role_id roleId, klass, level FROM autonomy').map((a) => ({ role: name(a.roleId), klass: a.klass, level: a.level })).filter((a) => a.role),
     };
   }
@@ -174,7 +176,7 @@ export class KnowledgeBase {
     if (s?.format !== 'aya-setup' || s.version !== 1) throw new TeamError('это не файл настроек aya (format: aya-setup, version: 1)');
     const roles = team.db.all<Role>('roles'); const byName = (n: string | null | undefined) => roles.find((r) => r.name === n);
     const merge = (cur: string, add: string) => { const have = new Set(cur.split('\n').map(norm)); const fresh = (add ?? '').split('\n').filter((l) => l.trim() && !have.has(norm(l))); return fresh.length ? [cur.trim(), ...fresh].filter(Boolean).join('\n') : null; };
-    const n = { globalMemory: 0, roleMemory: 0, rolePrompts: 0, knowledge: 0, lessons: 0, autonomy: 0 };
+    const n = { globalMemory: 0, roleMemory: 0, rolePrompts: 0, knowledge: 0, lessons: 0, lessonsWithoutPerson: 0, autonomy: 0 };
     const g = merge(team.globalMemory(), s.globalMemory ?? ''); if (g !== null) { team.db.setSetting('memory', g); n.globalMemory = 1; }
     for (const r of s.roles ?? []) {
       const role = byName(r.name); if (!role) continue;
@@ -192,9 +194,13 @@ export class KnowledgeBase {
     const lessons = new Set(team.gateway.lessons().map((l) => `${l.scope}:${l.scopeId ?? ''}:${norm(l.text)}`));
     for (const l of s.lessons ?? []) {
       const role = l.scope === 'role' ? byName(l.role) : null;
-      if (!l.text?.trim() || (l.scope === 'role' && !role) || (l.scope !== 'all' && l.scope !== 'role')) continue;
-      const key = `${l.scope}:${role?.id ?? ''}:${norm(l.text)}`; if (lessons.has(key)) continue;
-      team.db.insert('style_lessons', { id: newId('l'), scope: l.scope, scopeId: role?.id ?? null, text: l.text.trim(), source: l.source ?? 'rule', before: l.before ?? null, after: l.after ?? null, active: l.active !== false, createdAt: now() } satisfies StyleLesson);
+      const persona = l.scope === 'persona' ? team.personas().find((x) => x.name === l.persona) : null;
+      if (!l.text?.trim() || !['all', 'role', 'persona'].includes(l.scope)) continue;
+      // the person is not on this machine yet: the lesson has no one to apply to
+      if ((l.scope === 'role' && !role) || (l.scope === 'persona' && !persona)) { if (l.scope === 'persona') n.lessonsWithoutPerson++; continue; }
+      const scopeId = role?.id ?? persona?.id ?? null;
+      const key = `${l.scope}:${scopeId ?? ''}:${norm(l.text)}`; if (lessons.has(key)) continue;
+      team.db.insert('style_lessons', { id: newId('l'), scope: l.scope, scopeId, text: l.text.trim(), source: l.source ?? 'rule', before: l.before ?? null, after: l.after ?? null, active: l.active !== false, createdAt: now() } satisfies StyleLesson);
       lessons.add(key); n.lessons++;
     }
     for (const a of s.autonomy ?? []) { const role = byName(a.role); if (role && [1, 2, 3].includes(a.level)) { team.db.run('INSERT INTO autonomy (role_id, klass, level) VALUES (?,?,?) ON CONFLICT(role_id, klass) DO UPDATE SET level = excluded.level', role.id, a.klass, a.level); n.autonomy++; } }
@@ -207,6 +213,6 @@ export interface Setup {
   format: 'aya-setup'; version: 1; exportedAt: string; globalMemory: string;
   roles: { name: string; memory: string; prompt: string | null }[];
   knowledge: { scope: 'all' | 'role'; role: string | null; text: string; status: 'active' | 'reverted'; revertReason: string | null; createdAt: string }[];
-  lessons: { scope: 'all' | 'role'; role: string | null; text: string; source: StyleLesson['source']; before: string | null; after: string | null; active: boolean }[];
+  lessons: { scope: StyleLesson['scope']; role: string | null; persona?: string | null; text: string; source: StyleLesson['source']; before: string | null; after: string | null; active: boolean }[];
   autonomy: { role: string | null; klass: string; level: number }[];
 }

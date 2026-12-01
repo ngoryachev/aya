@@ -82,13 +82,18 @@ describe('learning from the owner', () => {
     c.team.setGlobalMemory('Людям пишем коротко.');
     c.team.db.update('roles', lead.roleId, { memory: 'Память техлида.', prompt: 'Ты техлид. Делай по-моему.' });
     c.team.gateway.addLesson({ scope: 'all', text: 'Обращайся по имени.' });
+    c.team.gateway.addLesson({ scope: 'persona', scopeId: c.team.personas().find((p) => p.name === 'Анна')!.id, text: 'С Анной на «ты».' });
     c.team.decisions.setLevel(lead.roleId, 'infra', 2);
     const file = JSON.parse(JSON.stringify(c.team.knowledge.exportSetup()));
     expect(JSON.stringify(file)).not.toContain('Демо');
 
     const other = makeTeam();
     const n = other.team.knowledge.importSetup(file);
-    expect(n).toMatchObject({ globalMemory: 1, roleMemory: 1, rolePrompts: 1, knowledge: 2, lessons: 1, autonomy: 1 });
+    expect(n).toMatchObject({ globalMemory: 1, roleMemory: 1, rolePrompts: 1, knowledge: 2, lessons: 1, lessonsWithoutPerson: 1, autonomy: 1 });
+    // the lesson about a person lands once that person is known here
+    const anna = createPersona(other.team, { name: 'Анна' });
+    expect(other.team.knowledge.importSetup(file)).toMatchObject({ lessons: 1, lessonsWithoutPerson: 0 });
+    expect(other.team.gateway.lessons().find((l) => l.scope === 'persona')).toMatchObject({ scopeId: anna.id, text: 'С Анной на «ты».' });
     const role = other.team.db.one<{ id: string; memory: string; prompt: string }>('roles', "name = 'techlead'")!;
     expect(role).toMatchObject({ memory: 'Память техлида.', prompt: 'Ты техлид. Делай по-моему.' });
     expect(other.team.globalMemory()).toBe('Людям пишем коротко.');
@@ -96,7 +101,7 @@ describe('learning from the owner', () => {
     expect(other.team.knowledge.rules('all')).toBe('');   // the reverted rule arrives reverted
     expect(other.team.decisions.level(role.id, 'infra')).toBe(2);
     // loading the same file again adds nothing
-    expect(Object.values(other.team.knowledge.importSetup(file)).filter((v, i) => v && i !== 5)).toEqual([]);
+    expect(other.team.knowledge.importSetup(file)).toMatchObject({ globalMemory: 0, roleMemory: 0, rolePrompts: 0, knowledge: 0, lessons: 0, lessonsWithoutPerson: 0 });
     expect(() => other.team.knowledge.importSetup({ format: 'other' } as never)).toThrow(/aya-setup/);
   });
 });
