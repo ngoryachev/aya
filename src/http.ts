@@ -66,6 +66,18 @@ export function createHttpApp(team: Team, runtime: Runtime) {
   app.get('/api/health', (c) => c.json({ ok: true, name: 'aya' }));
 
   // ------------------------------------------------------------------ everything the UI shows, in one read
+  const { db } = team;
+  const assignmentsOf = (agents: Agent[]) => db.query<{ id: string; agentId: string; payload: string; status: string; createdAt: string; startedAt: string | null }>(`SELECT id, agent_id agentId, payload, status, created_at createdAt, started_at startedAt FROM wakeups WHERE reason = 'owner_note' AND agent_id IN (${agents.map(() => '?').join(',') || "''"}) ORDER BY created_at DESC LIMIT 200`, ...agents.map((a) => a.id)).map((w) => {
+    const p = JSON.parse(w.payload) as { text?: string; taskId?: string | null };
+    const run = w.startedAt ? db.one<AgentRun>('agent_runs', 'agent_id = ? AND started_at >= ? ORDER BY started_at', w.agentId, w.startedAt) : undefined;
+    return { id: w.id, agentId: w.agentId, text: p.text ?? '', taskId: p.taskId ?? null, createdAt: w.createdAt, status: w.status === 'queued' ? 'queued' : !run || run.status === 'running' ? 'running' : run.status, answer: run && run.status !== 'running' ? run.summary : '', error: run?.error ?? null, answeredAt: run?.endedAt ?? null, costUsd: run?.costUsd ?? 0 };
+  });
+  /** The owner's assignments of every project in one list: what a page outside the console shows. */
+  app.get('/api/assignments', (c) => {
+    const projects = db.all<Project>('projects'); const all = db.all<Agent>('agents');
+    return c.json({ exportedAt: new Date().toISOString(), assignments: assignmentsOf(all).map((x) => { const a = all.find((y) => y.id === x.agentId)!; return { ...x, agent: a.alias, role: team.role(a.roleId).title, project: projects.find((p) => p.id === a.projectId)?.name ?? '' }; }) });
+  });
+
   app.get('/api/state', (c) => {
     const { db } = team;
     // every project shows its repositories as the team sees them, the single one of an older project included
@@ -99,11 +111,7 @@ export function createHttpApp(team: Team, runtime: Runtime) {
       messages: team.gateway.messages(projectId), contacts: team.gateway.contacts().filter((x) => agents.some((a) => a.id === x.agentId)),
       checkpoints: team.exec.checkpoints(projectId), packages: db.all<Package>('packages', 'project_id = ? ORDER BY created_at DESC', projectId),
       // what the owner asked the agents for, each with the answer of the turn that took it
-      assignments: db.query<{ id: string; agentId: string; payload: string; status: string; createdAt: string; startedAt: string | null }>(`SELECT id, agent_id agentId, payload, status, created_at createdAt, started_at startedAt FROM wakeups WHERE reason = 'owner_note' AND agent_id IN (${agents.map(() => '?').join(',') || "''"}) ORDER BY created_at DESC LIMIT 60`, ...agents.map((a) => a.id)).map((w) => {
-        const p = JSON.parse(w.payload) as { text?: string; taskId?: string | null };
-        const run = w.startedAt ? db.one<AgentRun>('agent_runs', 'agent_id = ? AND started_at >= ? ORDER BY started_at', w.agentId, w.startedAt) : undefined;
-        return { id: w.id, agentId: w.agentId, text: p.text ?? '', taskId: p.taskId ?? null, createdAt: w.createdAt, status: w.status === 'queued' ? 'queued' : !run || run.status === 'running' ? 'running' : run.status, answer: run && run.status !== 'running' ? run.summary : '', error: run?.error ?? null, answeredAt: run?.endedAt ?? null, costUsd: run?.costUsd ?? 0 };
-      }),
+      assignments: assignmentsOf(agents),
       schedules: team.schedules.list(projectId).map((s) => ({ ...s, when: team.schedules.describe(s) })),
       autonomy: team.decisions.stats(projectId), autonomyLevels: db.query('SELECT role_id roleId, klass, level FROM autonomy'), messageStats: team.gateway.stats(projectId),
     });
