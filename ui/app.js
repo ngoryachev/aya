@@ -77,7 +77,7 @@ function attention() {
 }
 
 // ------------------------------------------------------------------ shell
-const PAGES = [['overview', 'Обзор'], ['decisions', 'Решения'], ['messages', 'Сообщения'], ['tasks', 'Задачи'], ['team', 'Команда'], ['style', 'Стиль общения'], ['autonomy', 'Автономия'], ['knowledge', 'Знания'], ['feed', 'Лента'], ['world', 'Внешний мир']];
+const PAGES = [['overview', 'Обзор'], ['inbox', 'Поручения'], ['decisions', 'Решения'], ['messages', 'Сообщения'], ['tasks', 'Задачи'], ['team', 'Команда'], ['style', 'Стиль общения'], ['autonomy', 'Автономия'], ['knowledge', 'Знания'], ['feed', 'Лента'], ['world', 'Внешний мир']];
 
 function render() {
   const att = attention();
@@ -217,6 +217,19 @@ const VIEWS = {
         classes.map((k) => { const s = st(r.id, k);
           return h('tr', {}, h('td', {}, S.classes[k]), h('td', {}, s?.classified ?? 0), h('td', {}, s?.classified ? `${s.matched} из ${s.classified}` : '—'), h('td', {}, s?.resolved ? `${s.recommended} из ${s.resolved}` : '—'), h('td', {}, s?.overridden ?? 0),
             h('td', {}, h('select', { onchange: (e) => act('POST', '/autonomy', { roleId: r.id, klass: k, level: Number(e.target.value) }, 'Ступень изменена') }, [1, 2, 3].map((n) => h('option', { value: n, selected: lvl(r.id, k) === n }, n))))); })))),
+    ];
+  },
+
+  inbox() {
+    const L = { queued: ['в очереди', ''], running: ['в работе', 'acc'], done: ['отвечено', 'ok'], failed: ['сбой', 'bad'], aborted: ['прервано', 'warn'] };
+    return [h('h1', {}, 'Поручения'),
+      h('p', { class: 'muted' }, 'Всё, что ты написал агентам этого проекта, и ответ на каждое поручение целиком. Ответ — это итог хода, который взял поручение. Если из поручения выросла задача, её дальнейший путь виден на странице «Задачи», а решения, которые ждут тебя, — на «Решениях».'),
+      S.assignments.length ? S.assignments.map((x) => { const a = S.agents.find((y) => y.id === x.agentId); const [label, chip] = L[x.status] || [x.status, ''];
+        return h('div', { class: `card ${x.status === 'done' ? '' : 'attn'}` }, h('div', { class: 'row' }, h('b', {}, a ? a.alias : x.agentId), a ? h('span', { class: 'chip' }, role(a.roleId).title) : null, h('span', { class: `chip ${chip}` }, label), h('span', { class: 'grow' }),
+            h('span', { class: 'muted small' }, `${new Date(x.createdAt).toLocaleString('ru')}${x.answeredAt ? ` → ${time(x.answeredAt)}` : ''}${x.costUsd ? ` · $${x.costUsd.toFixed(2)}` : ''}`)),
+          h('div', { class: 'quote small pre' }, x.text),
+          x.error ? h('div', { class: 'chip bad' }, x.error.slice(0, 300)) : null,
+          x.answer ? h('div', { class: 'pre', style: 'margin-top:8px' }, x.answer) : null); }) : empty('Поручений пока не было. Написать агенту можно на странице «Команда».'),
     ];
   },
 
