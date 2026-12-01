@@ -159,6 +159,25 @@ export class SlackConnector implements Reader {
   }
 
   /** What was written in these threads after the given moments. One session reads them all; only these threads may be read. */
+  /** Whether a conversation already has a message with this phrase. One search, with exactly this conversation and phrase. */
+  async mentions(conversation: string, phrase: string): Promise<boolean> {
+    if (!/^[CDG][A-Z0-9]{6,}$/.test(conversation) || !phrase.trim() || /["\n]/.test(phrase)) throw new Error('поиск: неверный канал или фраза');
+    const SEARCH = `${SLACK}slack_search_public_and_private`; const filters = `in:<#${conversation}>`; const keyword = `"${phrase}"`;
+    const gate: CanUseTool = async (toolName, input) => {
+      const kw = input.keywords as unknown;
+      const same = toolName === SEARCH && input.filters === filters && Array.isArray(kw) && kw.length === 1 && kw[0] === keyword;
+      return same ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: 'Разрешён slack_search_public_and_private только с filters и keywords ровно как в задании.' };
+    };
+    const r = await session({
+      system: 'Ты служебная утилита поиска. Сделай ровно один вызов slack_search_public_and_private с параметрами из задания. Другие инструменты не вызывай. После вызова ответь одним словом: готово.',
+      prompt: `Параметры вызова в JSON:\n${JSON.stringify({ filters, keywords: [keyword], natural_language_query: '', response_format: 'concise', include_context: false, limit: 5 })}`,
+      allowed: [], disallowed: WRITE, canUseTool: gate, maxTurns: 4, timeoutMs: 120_000, model: this.opts.model,
+    });
+    const call = r.calls.find((c) => c.tool === 'slack_search_public_and_private' && !c.isError);
+    if (!call) throw new Error(r.error ?? 'Slack не ответил на поиск');
+    return call.output.includes(phrase);
+  }
+
   /** Puts one reaction on one message. The call runs only with exactly this conversation, message and emoji. */
   async react(conversation: string, ts: string, emoji: string): Promise<void> {
     if (!/^[CDG][A-Z0-9]{6,}$/.test(conversation) || !/^\d+\.\d+$/.test(ts) || !/^[a-z0-9_+-]+$/.test(emoji)) throw new Error('реакция: неверный канал, сообщение или имя эмодзи');

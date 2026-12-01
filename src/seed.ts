@@ -53,7 +53,7 @@ export function createProject(team: Team, input: ProjectInput): Project {
   ensureBasics(team);
   const p: Project = {
     id: newId('prj'), name: input.name.trim(), goal: input.goal, repoPath: input.repoPath ?? null, executor: input.executor ?? 'sdlc', pipeline: input.pipeline ?? null,
-    trackerProject: input.trackerProject ?? null, baseBranch: input.baseBranch?.trim() || null, ghUser: input.ghUser?.trim() || null, policy: { denyPatterns: [], maxChars: 4000, allowCode: false }, status: 'active', memory: '', budgetUsd: input.budgetUsd ?? null, createdAt: now(), mergeBy: input.mergeBy ?? 'owner', signature: 'full', repos: [], acceptance: 'people', mergeMethod: 'rebase', reviewChannel: null,
+    trackerProject: input.trackerProject ?? null, baseBranch: input.baseBranch?.trim() || null, ghUser: input.ghUser?.trim() || null, policy: { denyPatterns: [], maxChars: 4000, allowCode: false }, status: 'active', memory: '', budgetUsd: input.budgetUsd ?? null, createdAt: now(), mergeBy: input.mergeBy ?? 'owner', signature: 'full', repos: [], acceptance: 'people', mergeMethod: 'rebase', reviewChannel: null, reviewers: null, announceSince: null,
   };
   if (!p.name) throw new TeamError('у проекта должно быть название');
   team.db.insert('projects', p);
