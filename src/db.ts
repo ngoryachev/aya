@@ -113,12 +113,17 @@ const MIGRATIONS: string[] = [
     id TEXT PRIMARY KEY, scope TEXT NOT NULL, role_id TEXT, text TEXT NOT NULL, basis TEXT NOT NULL DEFAULT '', project_id TEXT, source TEXT NOT NULL DEFAULT 'learned',
     status TEXT NOT NULL DEFAULT 'active', revert_reason TEXT, created_at TEXT NOT NULL, reverted_at TEXT);
   `,
+  // a project with several repositories
+  `
+  ALTER TABLE projects ADD COLUMN repos TEXT NOT NULL DEFAULT '[]';
+  ALTER TABLE tasks ADD COLUMN repo TEXT;
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */
 const JSON_COLS: Record<string, string[]> = {
   personas: ['classes_required', 'classes_advisory', 'substitute_classes'],
-  roles: ['tools', 'can_decide'], projects: ['policy'], tasks: ['intake'],
+  roles: ['tools', 'can_decide'], projects: ['policy', 'repos'], tasks: ['intake'],
   decisions: ['options', 'proposed_decider', 'decider', 'reinforcement'],
   messages: ['violations', 'action'], checkpoints: ['payload', 'allowed', 'response'],
   packages: ['task_ids'], wakeups: ['payload'], tracker_issues: ['comments'], events: ['payload'], schedules: ['days'],

@@ -105,20 +105,22 @@ export class ExecutorSync {
   }
 
   /** Hand a task to the executor. Only after the intake check has passed. */
-  async start(taskId: string, agentId: string, prompt: string, pipeline?: string | null): Promise<Task> {
+  async start(taskId: string, agentId: string, prompt: string, pipeline?: string | null, repoName?: string | null): Promise<Task> {
     const { team } = this; const t = team.task(taskId); const p = team.project(t.projectId);
     if (!t.intake?.ready) throw new TeamError('сначала входной контроль: вызови task_intake и закрой пробелы, потом запускай исполнителя');
     // a run that failed or was aborted may be started again; a live one may not
     const dead = ['failed', 'aborted', 'closed'].includes(t.executorStatus ?? '');
     if (t.executorRef && !dead) throw new TeamError(`задача уже у исполнителя (${t.executorRef})`);
     if (!team.isReady(t) && !(dead && (t.status === 'blocked' || t.status === 'in_progress'))) throw new TeamError('задача заблокирована зависимостями или уже не открыта');
-    if (!p.repoPath) throw new TeamError('у проекта не задан репозиторий');
+    const repo = team.repoFor(p, repoName ?? t.repo); const many = team.repos(p).length > 1;
     const base = team.stackBase(t);
     if (base === undefined) throw new TeamError('задача зависит от нескольких незавершённых задач, которые не выстроены в цепочку: подожди, пока хотя бы одна из них будет слита');
     if (base && !base.branch) throw new TeamError(`у задачи-зависимости «${base.title}» ещё не известна ветка: повтори позже`);
-    const { ref } = await this.forProject(p.id).start({ repoPath: p.repoPath, title: t.title, prompt, pipeline: pipeline ?? p.pipeline, baseBranch: base?.branch ?? p.baseBranch ?? null, baseRemote: base ? null : p.baseBranch ? 'origin' : null });
-    team.db.update('tasks', t.id, { executorRef: ref, executorStatus: 'created', baseTaskId: base?.id ?? null, staleBase: false, branch: null, updatedAt: now() });
-    if (base) team.emit({ type: 'executor.stacked', projectId: p.id, actor: SYSTEM, taskId: t.id, summary: `«${t.title}» стартует от ветки задачи «${base.title}» (${base.branch})`, payload: { baseTaskId: base.id, baseBranch: base.branch } });
+    // work stacks on the branch of the task it depends on only inside one repository
+    const stack = base && (!many || base.repo === repo.name) ? base : null;
+    const { ref } = await this.forProject(p.id).start({ repoPath: repo.path, title: t.title, prompt, pipeline: pipeline ?? p.pipeline, baseBranch: stack?.branch ?? repo.baseBranch ?? null, baseRemote: stack ? null : repo.baseBranch ? 'origin' : null });
+    team.db.update('tasks', t.id, { executorRef: ref, executorStatus: 'created', repo: many ? repo.name : t.repo, baseTaskId: stack?.id ?? null, staleBase: false, branch: null, updatedAt: now() });
+    if (stack) team.emit({ type: 'executor.stacked', projectId: p.id, actor: SYSTEM, taskId: t.id, summary: `«${t.title}» стартует от ветки задачи «${stack.title}» (${stack.branch})`, payload: { baseTaskId: stack.id, baseBranch: stack.branch } });
     team.emit({ type: 'executor.started', projectId: p.id, actor: { kind: 'agent', id: agentId }, taskId: t.id, summary: `«${t.title}» ${dead ? 'заново ' : ''}передана исполнителю (${p.executor}: ${ref})`, payload: { ref, pipeline: pipeline ?? p.pipeline } });
     team.setTaskStatus(t.id, 'in_progress', { kind: 'agent', id: agentId });
     return team.task(t.id);

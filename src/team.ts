@@ -1,5 +1,7 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { Db, newId, now } from './db.js';
-import type { Agent, Persona, Project, Role, Task, TaskStatus, TeamEvent, Wakeup, IntakeGap } from './types.js';
+import type { Agent, Persona, Project, Repo, Role, Task, TaskStatus, TeamEvent, Wakeup, IntakeGap } from './types.js';
 import { Decisions } from './decisions.js';
 import { Gateway } from './gateway.js';
 import { ExecutorSync, type Executor } from './executor.js';
@@ -151,7 +153,7 @@ export class Team {
     const t: Task = {
       id: newId('t'), projectId: p.id, parentId: input.parentId ?? null, title: input.title.trim(), description: input.description ?? '',
       status: 'open', assigneeId: null, createdBy: by.kind === 'agent' ? by.id! : by.kind, priority: input.priority ?? 0,
-      externalKey: input.externalKey ?? null, externalUrl: input.externalUrl ?? null, intake: null, executorRef: null, executorStatus: null, prUrl: null,
+      externalKey: input.externalKey ?? null, externalUrl: input.externalUrl ?? null, intake: null, executorRef: null, executorStatus: null, prUrl: null, repo: null,
       obsoleteReason: null, packageId: null, takenOver: false, branch: null, baseTaskId: null, staleBase: false, merged: false, createdAt: now(), updatedAt: now(),
     };
     if (!t.title) throw new TeamError('у задачи должен быть заголовок');
@@ -317,6 +319,36 @@ appendMemory(scope: 'agent' | 'project' | 'role', id: string, text: string, by: 
   setGlobalMemory(text: string) {
     this.db.setSetting('memory', text);
     this.emit({ type: 'memory.edited', actor: OWNER, summary: 'Владелец поправил общую память' });
+  }
+
+  // ------------------------------------------------------------------ repositories
+  /** The repositories of a project. One set up before a project could have several is a list of one. */
+  repos(p: Project): Repo[] {
+    if (p.repos?.length) return p.repos;
+    return p.repoPath ? [{ name: path.basename(p.repoPath).replace(/[^A-Za-z0-9._-]/g, '-') || 'repo', path: p.repoPath, baseBranch: p.baseBranch }] : [];
+  }
+  /** The repository a piece of code work goes to: the only one, or the one named. */
+  repoFor(p: Project, name?: string | null): Repo {
+    const repos = this.repos(p);
+    if (!repos.length) throw new TeamError('у проекта не задан репозиторий');
+    if (repos.length === 1 && !name) return repos[0]!;
+    const r = repos.find((x) => x.name === name);
+    if (!r) throw new TeamError(`${name ? `в проекте нет репозитория «${name}»` : 'в проекте несколько репозиториев'}: укажи repo, один из: ${repos.map((x) => x.name).join(', ')}`);
+    return r;
+  }
+  setRepos(projectId: string, input: { name: string; path: string; baseBranch?: string | null }[]): Project {
+    const p = this.project(projectId); const seen = new Set<string>();
+    const repos: Repo[] = input.map((r) => {
+      const name = r.name.trim(); const dir = r.path.trim();
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)) throw new TeamError(`имя репозитория «${name}»: латинские буквы, цифры, точка, дефис и подчёркивание`);
+      if (seen.has(name)) throw new TeamError(`репозиторий «${name}» назван дважды`);
+      if (!fs.existsSync(path.join(dir, '.git'))) throw new TeamError(`в каталоге ${dir} нет репозитория git`);
+      seen.add(name);
+      return { name, path: dir, baseBranch: r.baseBranch?.trim() || null };
+    });
+    this.db.update('projects', p.id, { repos, repoPath: repos[0]?.path ?? null, baseBranch: repos[0]?.baseBranch ?? null });
+    this.emit({ type: 'project.updated', projectId: p.id, actor: OWNER, summary: `Репозитории проекта: ${repos.map((r) => `${r.name}${r.baseBranch ? ` (${r.baseBranch})` : ''}`).join(', ') || 'нет'}`, payload: { repos } });
+    return this.project(p.id);
   }
 
   // ------------------------------------------------------------------ pause / resume

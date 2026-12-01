@@ -48,6 +48,8 @@ export interface Project {
   trackerProject: string | null;
   /** The branch the work starts from and is merged into, when it is not the repository's main one. */
   baseBranch: string | null;
+  /** All repositories of the project. `repoPath` and `baseBranch` repeat the first one. Empty for a project set up with one repository before there could be several. */
+  repos: Repo[];
   /** The GitHub account the team pushes and opens pull requests with (a login `gh` is signed in to). */
   ghUser: string | null;
   policy: ContentPolicy; status: 'active' | 'paused'; memory: string;
@@ -60,6 +62,16 @@ export interface Project {
 
 export const TASK_STATUSES = ['open', 'in_progress', 'blocked', 'verify', 'done', 'cancelled', 'obsolete'] as const;
 export type TaskStatus = typeof TASK_STATUSES[number];
+/** One repository of a project: the team keeps its own clone of it and gives every agent a working copy. */
+export interface Repo {
+  /** Short name the team calls it by; also the directory of an agent's working copy when the project has several. */
+  name: string;
+  /** Local clone the team's own clone is made from. */
+  path: string;
+  /** The branch work starts from and is merged into; the repository's main one when not set. */
+  baseBranch: string | null;
+}
+
 export interface IntakeGap { what: string; resolution: 'self' | 'human'; note?: string }
 export interface Task {
   id: string; projectId: string; parentId: string | null; title: string; description: string;
@@ -67,6 +79,8 @@ export interface Task {
   externalKey: string | null; externalUrl: string | null;
   intake: { ready: boolean; gaps: IntakeGap[]; at: string } | null;
   executorRef: string | null; executorStatus: string | null; prUrl: string | null;
+  /** The repository the task's code work goes to, by name; null while the project has one. */
+  repo: string | null;
   obsoleteReason: string | null; packageId: string | null; takenOver: boolean;
   /** The executor's branch with this task's work. */
   branch: string | null;
