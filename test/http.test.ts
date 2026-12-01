@@ -89,6 +89,12 @@ describe('http', () => {
     expect(a).toMatchObject({ status: 'done', text: 'Выясни статус фиксов.' });
     expect(a.answer).toContain('owner_note');   // the fake runner answers with the reasons of its turn
     expect(team.events({ projectId: p.id }).some((e) => e.type === 'assignment.answered')).toBe(true);
+    // a pinned assignment is marked, and unpinned again
+    expect((await call('POST', `/assignments/${a.id}/pin`, { pinned: true })).status).toBe(200);
+    expect((await call('GET', '/assignments')).json.assignments.find((x: any) => x.id === a.id).pinned).toBe(true);
+    await call('POST', `/assignments/${a.id}/pin`, { pinned: false });
+    expect((await call('GET', '/assignments')).json.assignments.find((x: any) => x.id === a.id).pinned).toBe(false);
+    expect((await call('POST', '/assignments/nope/pin', { pinned: true })).status).toBe(404);
   });
 
   it('lists what waits for the owner in any project with what to decide', async () => {
