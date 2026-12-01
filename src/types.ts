@@ -151,6 +151,16 @@ export interface Knowledge {
   status: 'active' | 'reverted'; revertReason: string | null; createdAt: string; revertedAt: string | null;
 }
 
+/** Something the team could not do because it has no means for it: a missing tool, parameter or access. Not a choice for the owner but a thing to add. */
+export interface Gap {
+  id: string; projectId: string; agentId: string; taskId: string | null;
+  /** What had to be done. */
+  what: string;
+  /** What was missing to do it. */
+  needed: string;
+  status: 'open' | 'closed'; note: string | null; createdAt: string; closedAt: string | null;
+}
+
 export interface StyleLesson {
   id: string; scope: 'all' | 'role' | 'persona'; scopeId: string | null;
   text: string; source: 'edit' | 'rule' | 'reject'; before: string | null; after: string | null;

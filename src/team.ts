@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Db, newId, now } from './db.js';
-import type { Agent, Persona, Project, Repo, Role, Task, TaskStatus, TeamEvent, Wakeup, IntakeGap } from './types.js';
+import type { Agent, Gap, Persona, Project, Repo, Role, Task, TaskStatus, TeamEvent, Wakeup, IntakeGap } from './types.js';
 import { Decisions } from './decisions.js';
 import { Gateway } from './gateway.js';
 import { ExecutorSync, type Executor } from './executor.js';
@@ -324,6 +324,34 @@ appendMemory(scope: 'agent' | 'project' | 'role', id: string, text: string, by: 
   setGlobalMemory(text: string) {
     this.db.setSetting('memory', text);
     this.emit({ type: 'memory.edited', actor: OWNER, summary: 'Владелец поправил общую память' });
+  }
+
+  // ------------------------------------------------------------------ what the team has no means for
+  gaps(projectId?: string, status?: Gap['status']): Gap[] {
+    const where: string[] = []; const params: string[] = [];
+    if (projectId) { where.push('project_id = ?'); params.push(projectId); }
+    if (status) { where.push('status = ?'); params.push(status); }
+    return this.db.all<Gap>('gaps', `${where.join(' AND ') || '1=1'} ORDER BY created_at DESC`, ...params);
+  }
+  /** One open record per task: what a second agent has to add goes into the one that is there. */
+  reportGap(agentId: string, input: { what: string; needed: string; taskId?: string | null }): { gap: Gap; added: boolean } {
+    const a = this.agent(agentId); if (input.taskId) this.task(input.taskId);
+    const same = input.taskId ? this.db.one<Gap>('gaps', "task_id = ? AND status = 'open'", input.taskId) : undefined;
+    if (same) return { gap: same, added: false };
+    const g: Gap = { id: newId('g'), projectId: a.projectId, agentId: a.id, taskId: input.taskId ?? null, what: input.what.trim(), needed: input.needed.trim(), status: 'open', note: null, createdAt: now(), closedAt: null };
+    this.db.insert('gaps', g);
+    this.emit({ type: 'gap.reported', projectId: g.projectId, actor: { kind: 'agent', id: a.id }, taskId: g.taskId, summary: `${a.alias}: команде нечем сделать — ${g.what.slice(0, 140)}. Не хватает: ${g.needed.slice(0, 140)}`, payload: { gapId: g.id } });
+    return { gap: g, added: true };
+  }
+  closeGap(id: string, note?: string): Gap {
+    const g = this.db.get<Gap>('gaps', id); if (!g) throw new TeamError(`запись ${id} не найдена`, 404);
+    this.db.update('gaps', g.id, { status: 'closed', note: note?.trim() || null, closedAt: now() });
+    this.emit({ type: 'gap.closed', projectId: g.projectId, actor: OWNER, taskId: g.taskId, summary: `Закрыто: ${g.what.slice(0, 140)}${note ? ` (${note.slice(0, 200)})` : ''}`, payload: { gapId: g.id } });
+    // whoever reported it, and whoever does the task, can go on
+    this.wake(g.agentId, 'gap_closed', { gapId: g.id }, `gap:${g.id}`);
+    const t = g.taskId ? this.db.get<Task>('tasks', g.taskId) : undefined;
+    if (t?.assigneeId && t.assigneeId !== g.agentId) this.wake(t.assigneeId, 'gap_closed', { gapId: g.id }, `gap:${g.id}`);
+    return this.db.get<Gap>('gaps', g.id)!;
   }
 
   // ------------------------------------------------------------------ repositories
