@@ -894,6 +894,28 @@ describe('merging', () => {
     expect(c.team.task(t.id).status).toBe('done');
   });
 
+  it('hears the executor about a pull request that is already handed in', async () => {
+    start(); await c.runtime.settle();
+    await approveAll();
+    const [t] = tasks(); expect(t!.status).toBe('verify');
+    const run = c.executor.tasks.get(t!.executorRef!)!;
+    // a reviewer commented on the pull request: the executor asks what to do with it
+    run.status = 'waiting_hil'; run.pending.push({ ref: 'h-feedback', kind: 'pr_feedback', title: 'Замечания к PR', summary: '2 new comment(s) on the PR', payload: {}, allowed: ['approve', 'skip', 'abort'] });
+    await c.team.exec.sync();
+    expect(c.team.exec.checkpoints(project.id).some((cp) => cp.executorRef === 'h-feedback')).toBe(true);
+    expect(c.team.task(t!.id).status).toBe('verify');
+    // the executor takes the comments into work, and finishes again
+    run.pending = []; run.status = 'running';
+    await c.team.exec.sync();
+    expect(c.team.task(t!.id).status).toBe('in_progress');
+    run.status = 'pr_open';
+    await c.team.exec.sync();
+    expect(c.team.task(t!.id).status).toBe('verify');
+    const wakes = c.team.db.all('wakeups', "reason = 'tasks_to_package'").length;
+    await c.team.exec.sync(); await c.team.exec.sync();
+    expect(c.team.db.all('wakeups', "reason = 'tasks_to_package'")).toHaveLength(wakes);   // a quiet open pull request wakes nobody
+  });
+
   it('lets the owner merge work that is still with the testers', async () => {
     start(); await c.runtime.settle();
     await approveAll();
