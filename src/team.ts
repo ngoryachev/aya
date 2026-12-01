@@ -226,6 +226,8 @@ export class Team {
     }
     // accepted work is merged by the tech lead when the owner delegated merging
     if (status === 'done' && (t.executorRef || t.prUrl) && !t.merged && this.project(t.projectId).mergeBy === 'techlead') { const lead = this.lead(t.projectId); if (lead) this.wake(lead.id, 'tasks_to_land', {}, 'land'); }
+    // finished work is news for the PM: someone outside may be waiting to hear about it
+    if (status === 'done') this.tellPm(t.projectId, 'task_done', { taskId: t.id, note }, `done:${t.id}`, by);
     if (status === 'blocked') { const lead = this.lead(t.projectId); if (lead && lead.id !== by.id) this.wake(lead.id, 'task_blocked', { taskId: t.id, note }, `blocked:${t.id}`); this.tellPm(t.projectId, 'task_blocked', { taskId: t.id, note }, `blocked:${t.id}`, by); }
     return this.task(t.id);
   }
