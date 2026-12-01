@@ -302,7 +302,9 @@ describe('gateway', () => {
     const mark = (ts = '100.000001', url = pr) => c.team.gateway.submitReviewMark({ agentId: lead.id, prUrl: url, slackTs: ts });
 
     await expect(mark()).rejects.toThrow(/нет ревью владельца/);                       // the agent says so, the code host does not
-    review = { state: 'approved', url: `${pr}#pullrequestreview-55`, comments: 0 };
+    review = { state: 'approved', url: `${pr}#pullrequestreview-55`, comments: 0, open: false };
+    await expect(mark()).rejects.toThrow(/уже слит или закрыт/);
+    review = { ...review, open: true };
     await expect(mark('100.000009')).rejects.toThrow(/нет сообщения/);
     await expect(mark('100.000001', 'https://github.com/acme/app/pull/8')).rejects.toThrow(/не про этот PR/);
     const first = await mark();
@@ -314,7 +316,7 @@ describe('gateway', () => {
     expect((await mark()).already).toBe(true);                                         // the same review is not marked twice
     // with the rule lifted it goes out by itself; comments get the other sign
     c.team.gateway.setApprovalRule('review_mark', '*', false);
-    review = { state: 'changes_requested', url: `${pr}#pullrequestreview-56`, comments: 3 };
+    review = { state: 'changes_requested', url: `${pr}#pullrequestreview-56`, comments: 3, open: true };
     expect((await mark()).message!.status).toBe('sent');
     expect(reactions[1]).toEqual(['C0REVIEW01', '100.000001', 'speech_balloon']);
     expect((sent[1] as any).text).toBe(`Changes requested: 3 comments — ${pr}#pullrequestreview-56`);

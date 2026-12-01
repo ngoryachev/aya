@@ -17,7 +17,7 @@ export interface Channel {
 }
 
 /** A review of a pull request by one person, as the code host shows it. */
-export interface Review { state: 'approved' | 'changes_requested' | 'commented'; url: string; comments: number }
+export interface Review { state: 'approved' | 'changes_requested' | 'commented'; url: string; comments: number; /** Whether the pull request still waits for anything: not merged and not closed. */ open: boolean }
 
 const run = promisify(execFile);
 const PR_URL = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)$/;
@@ -196,7 +196,8 @@ export class Gateway {
     const last = [...mine].reverse().find((r) => r.state !== 'COMMENTED') ?? mine[mine.length - 1];
     if (!last) return null;
     const comments = (await api<unknown[]>(`${base}/${last.id}/comments`)).length;
-    return { state: last.state.toLowerCase() as Review['state'], url: last.html_url, comments };
+    const pull = await api<{ state: string }>(`repos/${m[1]}/${m[2]}/pulls/${m[3]}`);
+    return { state: last.state.toLowerCase() as Review['state'], url: last.html_url, comments, open: pull.state === 'open' };
   };
 
   /**
@@ -215,6 +216,8 @@ export class Gateway {
     if (!channel?.replies || !channel.react) throw new TeamError('канал Slack не подключён или не умеет ставить реакции');
     const review = await this.reviewOf(prUrl, project.ghUser);
     if (!review) throw new TeamError(`на GitHub нет ревью владельца по ${prUrl}: отмечать нечего`);
+    // a mark on a finished pull request tells nobody anything and only pings the thread
+    if (!review.open) throw new TeamError(`${prUrl} уже слит или закрыт: отметка в канале не нужна`);
     const threadId = `${project.reviewChannel}:${input.slackTs}`;
     const thread = await channel.replies([{ threadId, after: '0.000000' }]);
     const parent = thread.find((x) => x.ts === input.slackTs);
