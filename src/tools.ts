@@ -299,6 +299,11 @@ export const TOOLS: ToolDef[] = [
     handler: ({ team, agent }, a) => { team.emit({ type: 'agent.report', projectId: agent.projectId, actor: { kind: 'agent', id: agent.id }, taskId: a.task_id ?? null, summary: `${agent.alias}: ${a.text.replace(/\s+/g, ' ').slice(0, 600)}`, payload: { text: a.text } }); return 'Передано владельцу.'; },
   },
   {
+    name: 'thread_reply', description: 'Ответить в треде канала, который владелец открыл для команды. Уходит от имени владельца после его одобрения, поэтому пиши так, как написал бы он сам: от первого лица, коротко, только проверенное. Только ответ в существующий тред: новых тем в канале команда не заводит. В тексте не пиши, куда и на что это ответ.',
+    schema: { channel_id: z.string().describe('Идентификатор канала, вида C0BE6GMPWDN'), thread_ts: z.string().describe('Метка времени первого сообщения треда (Message TS), вида 1796133144.738129'), text: z.string().min(2), task_id: z.string().optional() },
+    handler: async ({ team, agent }, a) => { const m = await team.gateway.submitThreadReply({ agentId: agent.id, channelId: a.channel_id, threadTs: a.thread_ts, text: a.text, taskId: a.task_id ?? null }); return m.status === 'blocked' ? { not_sent: true, blocked_by_policy: m.violations } : { status: m.status, message_id: m.id }; },
+  },
+  {
     name: 'gap_report', description: 'Записать, что работу нечем сделать: у команды нет нужного инструмента, параметра или доступа. Это не выбор для владельца, а то, что нужно добавить команде. Вызывай вместо decision_propose, когда любой вариант сводится к «владелец делает это руками». По одной задаче хватает одной записи.',
     schema: { what: z.string().min(10).describe('Что нужно было сделать'), needed: z.string().min(10).describe('Чего для этого не хватило: какого инструмента, параметра, доступа'), task_id: z.string().optional() },
     handler: ({ team, agent }, a) => { const r = team.reportGap(agent.id, { what: a.what, needed: a.needed, taskId: a.task_id ?? null }); return r.added ? { gap_id: r.gap.id, next: 'Записано, владелец это увидит. Если задача из-за этого стоит, переведи её в blocked с короткой причиной и заверши ход. Когда пробел закроют, тебя разбудят.' } : { gap_id: r.gap.id, next: `По этой задаче пробел уже записан: «${r.gap.what}». Вторую запись не делай.` }; },
@@ -331,7 +336,7 @@ export const TOOLS: ToolDef[] = [
   },
 ];
 
-const COMMON = ['gap_report', 'owner_report', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
+const COMMON = ['gap_report', 'owner_report', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
   pm: [...COMMON, 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],

@@ -63,6 +63,8 @@ export interface Project {
   acceptance: 'people' | 'executor';
   /** The chat channel where the team announces pull requests for review; the owner's reviews are marked there. */
   reviewChannel: string | null;
+  /** Chat channels where the team may answer in threads, with the owner's approval: channel ids, separated by commas. */
+  writeChannels: string | null;
   /** Whom to call when the owner's own pull request is announced there: chat user ids, separated by commas. */
   reviewers: string | null;
   /** The owner's pull requests created before this moment are not announced: only what came after the feature was switched on. */
@@ -134,7 +136,7 @@ export interface Decision {
 }
 
 /** `read` is a request to read the outside world (the owner's Slack): the same door as writing, its own approval rule. */
-export type MessageKind = 'decision_package' | 'question' | 'status' | 'qa_handoff' | 'tracker' | 'read' | 'review_mark' | 'review_request';
+export type MessageKind = 'decision_package' | 'question' | 'status' | 'qa_handoff' | 'tracker' | 'read' | 'review_mark' | 'review_request' | 'thread_reply';
 export type MessageStatus = 'pending_contact' | 'pending_approval' | 'sent' | 'blocked' | 'rejected' | 'received';
 export interface Message {
   id: string; projectId: string; direction: 'out' | 'in'; channel: string;
@@ -147,7 +149,9 @@ export interface Message {
     /** the owner's review of a pull request, shown in the team's review channel: a line in the thread and a reaction on the message */
     | { type: 'review_mark'; conversation: string; ts: string; emoji: string; prUrl: string; reviewUrl: string }
     /** the owner's own pull request, announced in the review channel for the reviewers */
-    | { type: 'review_request'; conversation: string; prUrl: string } | null;
+    | { type: 'review_request'; conversation: string; prUrl: string }
+    /** an answer in a thread of one of the team's chat channels, in the owner's name */
+    | { type: 'thread_reply'; conversation: string; ts: string } | null;
   createdAt: string; sentAt: string | null;
 }
 
