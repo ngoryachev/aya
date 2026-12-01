@@ -23,7 +23,7 @@ export interface RunResult { sessionId: string | null; costUsd: number; turns: n
 export interface AgentRunner {
   run(spec: RunSpec): Promise<RunResult>;
   /** One tool-less completion (the AI stand-in of a persona). */
-  brief?(system: string, prompt: string): Promise<string>;
+  brief?(system: string, prompt: string, timeoutMs?: number): Promise<string>;
 }
 
 const PROMPTS_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'prompts');
@@ -54,6 +54,7 @@ export class Runtime {
     this.maxConcurrent = opts.maxConcurrent ?? 3;
     this.maxRunsPerHour = opts.maxRunsPerHour ?? 40;
     team.onWake(() => this.pump());
+    if (runner.brief) team.knowledge.think = (system, prompt) => runner.brief!(system, prompt, 300_000);
     if (runner.brief) team.gateway.substitute = (persona, text, decision) => runner.brief!(
       `Ты временно отвечаешь за человека: ${persona.name}, ${persona.title}. Экспертиза: ${persona.expertise}. ${persona.notes}\nТебе пришёл пакет решения. Выбери один вариант. Ответь строго в формате: «Вариант <ключ>. <краткое обоснование>». Ключи вариантов: ${decision.options.map((o) => o.key).join(', ')}.`,
       text,
@@ -183,8 +184,8 @@ export class Runtime {
         project.baseBranch ? `Ветка проекта: ${project.baseBranch}. Работа начинается от неё и сливается в неё.${this.opts.workspaces ? '' : ' Файлы на диске могут быть на другой ветке: то, что ты читаешь, не обязательно совпадает с веткой проекта.'}` : '',
         project.trackerProject ? `Задачи проекта в трекере компании: ${project.trackerProject} (tracker_list показывает открытые, tracker_get — задачу целиком с комментариями)` : '',
         `Исполнитель: ${project.executor}`].filter(Boolean).join('\n'),
-      team.globalMemory() ? `# Правила владельца для всех проектов\n\n${team.globalMemory()}` : '',
-      role.memory ? `# Память роли «${role.title}» (общая для всех проектов)\n\n${role.memory}` : '',
+      ((own) => (own ? `# Правила владельца для всех проектов\n\n${own}` : ''))([team.globalMemory(), team.knowledge.rules('all')].filter(Boolean).join('\n')),
+      ((mem) => (mem ? `# Память роли «${role.title}» (общая для всех проектов)\n\n${mem}` : ''))([role.memory, team.knowledge.rules('role', role.id)].filter(Boolean).join('\n')),
       project.memory ? `# Память проекта\n\n${project.memory}` : '',
       agent.memory ? `# Твоя память\n\n${agent.memory}` : '',
       withDigest ? this.digest(agent) : '',

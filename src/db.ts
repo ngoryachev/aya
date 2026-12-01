@@ -107,6 +107,12 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE roles ADD COLUMN memory TEXT NOT NULL DEFAULT '';
   `,
+  // rules learnt from the owner's feedback
+  `
+  CREATE TABLE knowledge (
+    id TEXT PRIMARY KEY, scope TEXT NOT NULL, role_id TEXT, text TEXT NOT NULL, basis TEXT NOT NULL DEFAULT '', project_id TEXT, source TEXT NOT NULL DEFAULT 'learned',
+    status TEXT NOT NULL DEFAULT 'active', revert_reason TEXT, created_at TEXT NOT NULL, reverted_at TEXT);
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */

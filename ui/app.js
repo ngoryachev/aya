@@ -77,7 +77,7 @@ function attention() {
 }
 
 // ------------------------------------------------------------------ shell
-const PAGES = [['overview', 'Обзор'], ['decisions', 'Решения'], ['messages', 'Сообщения'], ['tasks', 'Задачи'], ['team', 'Команда'], ['style', 'Стиль общения'], ['autonomy', 'Автономия'], ['feed', 'Лента'], ['world', 'Внешний мир']];
+const PAGES = [['overview', 'Обзор'], ['decisions', 'Решения'], ['messages', 'Сообщения'], ['tasks', 'Задачи'], ['team', 'Команда'], ['style', 'Стиль общения'], ['autonomy', 'Автономия'], ['knowledge', 'Знания'], ['feed', 'Лента'], ['world', 'Внешний мир']];
 
 function render() {
   const att = attention();
@@ -213,6 +213,22 @@ const VIEWS = {
         classes.map((k) => { const s = st(r.id, k);
           return h('tr', {}, h('td', {}, S.classes[k]), h('td', {}, s?.classified ?? 0), h('td', {}, s?.classified ? `${s.matched} из ${s.classified}` : '—'), h('td', {}, s?.resolved ? `${s.recommended} из ${s.resolved}` : '—'), h('td', {}, s?.overridden ?? 0),
             h('td', {}, h('select', { onchange: (e) => act('POST', '/autonomy', { roleId: r.id, klass: k, level: Number(e.target.value) }, 'Ступень изменена') }, [1, 2, 3].map((n) => h('option', { value: n, selected: lvl(r.id, k) === n }, n))))); })))),
+    ];
+  },
+
+  knowledge() {
+    const L = S.learning; const active = S.knowledge.filter((k) => k.status === 'active'); const reverted = S.knowledge.filter((k) => k.status === 'reverted');
+    const file = h('input', { type: 'file', accept: 'application/json,.json' });
+    const exportSetup = async () => { const data = await api('GET', '/setup/export'); const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })), download: `aya-setup-${new Date().toISOString().slice(0, 10)}.json` }); document.body.append(a); a.click(); a.remove(); };
+    const importSetup = async () => { const f = file.files[0]; if (!f) return toast('Выбери файл настроек'); let data; try { data = JSON.parse(await f.text()); } catch { return toast('Это не JSON'); } const n = await api('POST', '/setup/import', data); toast(`Перенесено: ${Object.entries(n).filter(([, v]) => v).map(([k, v]) => `${k} ${v}`).join(', ') || 'нового не было'}`); await load(true); };
+    return [h('h1', {}, 'Знания'),
+      h('p', { class: 'muted' }, 'Раз в час aya читает твою новую обратную связь во всех проектах: отклонённые и поправленные сообщения, заметки агентам, изменённые решения. То, что не зависит от проекта, она записывает сюда сама: для всех агентов или для одной роли. Одобрять не нужно. Если выучено не то, отмени и назови причину: причина учитывается при следующем разборе.'),
+      h('div', { class: 'card row' }, h('span', { class: 'grow small muted' }, L.lastRunAt ? `Последний разбор: ${new Date(L.lastRunAt).toLocaleString('ru')} — ${L.lastResult || ''}` : 'Разбора ещё не было.'),
+        h('button', { disabled: !L.canLearn, onclick: async () => { toast('Разбираю обратную связь…'); const r = await api('POST', '/knowledge/learn', {}); toast(`Прочитано замечаний: ${r.read}, записано правил: ${r.added}`); await load(true); } }, 'Разобрать сейчас')),
+      ...section('Выучено', active.length, active.length ? active.map(knowledgeCard) : empty('Пока ничего не выучено.')),
+      ...section('Отменено тобой', reverted.length, reverted.length ? reverted.map(knowledgeCard) : empty('Нет.')),
+      ...section('Перенос на другую машину', null, h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'В файл попадает то, чему ты научил команду и что не привязано к проекту: общая память, память и тексты ролей, выученные правила, уроки стиля (кроме уроков для отдельных людей), ступени автономии. Проекты, агенты, люди, задачи и токены в файл не попадают, как и то, на чём основано каждое правило: там цитаты из переписки проекта. При загрузке добавляется то, чего здесь ещё нет; твои тексты ролей и ступени автономии берутся из файла.'),
+        h('div', { class: 'row' }, h('button', { onclick: exportSetup }, 'Скачать настройки'), h('span', { class: 'grow' }), file, h('button', { onclick: importSetup }, 'Загрузить настройки')))),
     ];
   },
 
@@ -352,6 +368,17 @@ function roleCard(r) {
     h('details', {}, h('summary', {}, 'Текст роли'), h('p', { class: 'muted small' }, r.customPrompt ? 'Это твой текст. Встроенный текст роли обновляется вместе с aya, твой остаётся как есть.' : 'Это встроенный текст, он обновляется вместе с aya. Если сохранишь правку, роль останется на твоём тексте и обновления встроенного до неё не дойдут. Для отдельного правила удобнее память роли.'), prompt,
       h('div', { class: 'row', style: 'margin-top:6px' }, h('button', { onclick: () => prompt.value.trim() && act('PATCH', `/roles/${r.id}`, { prompt: prompt.value }, 'Текст роли сохранён') }, 'Сохранить'),
         r.customPrompt && r.builtin ? h('button', { onclick: () => confirm(`Вернуть роли «${r.title}» встроенный текст? Твой текст будет потерян.`) && act('PATCH', `/roles/${r.id}`, { resetPrompt: true }, 'Возвращён встроенный текст') }, 'Вернуть встроенный') : null)));
+}
+
+function knowledgeCard(k) {
+  const r = k.roleId ? role(k.roleId) : null; const p = k.projectId ? S.projects.find((x) => x.id === k.projectId) : null;
+  const reason = h('select', {}, h('option', { value: '' }, 'Причина отмены…'), Object.entries(S.revertReasons).map(([v, t]) => h('option', { value: v }, t)));
+  return h('div', { class: 'card' }, h('div', { class: 'row top' }, h('div', { class: 'grow' }, k.text), h('span', { class: `chip ${k.scope === 'all' ? 'acc' : ''}` }, k.scope === 'all' ? 'для всех' : `роль: ${r ? r.title : '—'}`)),
+    h('div', { class: 'small muted', style: 'margin-top:4px' }, `${new Date(k.createdAt).toLocaleString('ru')}${p ? ` · из проекта «${p.name}»` : ''}${k.source === 'import' ? ' · перенесено из файла' : ''}${k.status === 'reverted' ? ` · отменено: ${S.revertReasons[k.revertReason] || k.revertReason || ''}` : ''}`),
+    k.basis ? h('details', {}, h('summary', {}, 'На чём основано'), h('div', { class: 'pre small' }, k.basis)) : null,
+    h('div', { class: 'row', style: 'margin-top:8px' }, k.status === 'active'
+      ? [reason, h('button', { onclick: () => (reason.value ? act('POST', `/knowledge/${k.id}/revert`, { reason: reason.value }, 'Отменено') : toast('Выбери причину')) }, 'Отменить')]
+      : h('button', { onclick: () => act('POST', `/knowledge/${k.id}/restore`, {}, 'Возвращено') }, 'Вернуть')));
 }
 
 function scheduleCard(s) {

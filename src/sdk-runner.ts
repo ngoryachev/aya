@@ -82,9 +82,9 @@ export class SdkRunner implements AgentRunner {
     return result;
   }
 
-  async brief(system: string, prompt: string): Promise<string> {
+  async brief(system: string, prompt: string, timeoutMs = 60_000): Promise<string> {
     const abortController = new AbortController();
-    const timer = setTimeout(() => abortController.abort(), 60_000);
+    const timer = setTimeout(() => abortController.abort(), timeoutMs);
     try {
       const q = query({ prompt, options: { systemPrompt: system, maxTurns: 1, permissionMode: 'dontAsk', disallowedTools: [...BLOCKED, 'Read', 'Glob', 'Grep'], settingSources: [], strictMcpConfig: true, tools: [], abortController, env: cleanEnv() } });
       for await (const m of q) if (m.type === 'result') return m.subtype === 'success' ? m.result : '';
