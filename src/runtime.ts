@@ -148,6 +148,11 @@ export class Runtime {
     const fresh = team.db.get<Agent>('agents', agent.id);
     team.db.update('agents', agent.id, { status: fresh?.status === 'paused' ? 'paused' : 'idle', sessionId: result.sessionId ?? agent.sessionId });
     team.db.update('agent_runs', run.id, { status: aborted ? 'aborted' : result.error ? 'failed' : 'done', sessionId: result.sessionId, costUsd: result.costUsd, turns: result.turns, summary: result.text.slice(0, 30_000), error: result.error ?? null, endedAt: now() });
+    // a scheduled check that did something (told someone, wrote something down, asked, created) found something: its schedule speeds up
+    if (!aborted && !result.error) {
+      const did = team.db.query<{ n: number }>("SELECT COUNT(*) n FROM events WHERE type = 'agent.tool' AND actor_id = ? AND ts >= ? AND (" + ACTIVE_TOOLS.map(() => 'payload LIKE ?').join(' OR ') + ')', agent.id, run.startedAt, ...ACTIVE_TOOLS.map((t) => `%"tool":"${t}"%`))[0]!.n > 0;
+      for (const w of wakeups) if (w.reason === 'schedule' && w.payload.scheduleId) team.schedules.ran(String(w.payload.scheduleId), did);
+    }
     // an interrupted turn keeps its work queued, so nothing the agent was told is lost
     for (const w of wakeups) team.db.update('wakeups', w.id, aborted ? { status: 'queued', startedAt: null } : { status: result.error ? 'failed' : 'done', error: result.error ?? null, endedAt: now() });
     if (aborted) team.emit({ type: 'agent.run_aborted', projectId: project.id, actor: SYSTEM, summary: `Ход ${agent.alias} прерван`, payload: { runId: run.id } });
@@ -249,6 +254,9 @@ export class Runtime {
     }
   }
 }
+
+/** Tools whose call in a scheduled check means the check found something worth acting on. */
+const ACTIVE_TOOLS = ['owner_report', 'message_send', 'thread_reply', 'agent_message', 'memory_append', 'task_create', 'task_update', 'decision_propose', 'tracker_update', 'review_mark', 'review_request', 'gap_report', 'package_result', 'task_accept'];
 
 export const REASON_TITLES: Record<string, string> = {
   project_started: 'старт проекта', external_issue: 'задача из трекера', tasks_to_assign: 'назначение задач', task_assigned: 'новая задача', task_blocked: 'задача заблокирована',

@@ -216,6 +216,24 @@ describe('memory', () => {
 });
 
 describe('schedules', () => {
+  it('checks often while something is going on and backs off when it gets quiet', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!; let news = false;
+    c.runner.scripts.pm = async (w, call) => { if (w.reason === 'schedule' && news) await call('owner_report', { text: 'В канале новое сообщение, оно касается сабмита.' }); };
+    const t0 = new Date(2026, 11, 1, 12, 0);
+    const s = c.team.schedules.create({ agentId: pm.id, title: 'Канал', text: 'Проверь канал', everyMinutes: 30, minMinutes: 1 }, t0);
+    expect(() => c.team.schedules.create({ agentId: pm.id, title: 'x', text: 'y', everyMinutes: 30, minMinutes: 30 })).toThrow(/меньше самого интервала/);
+    const pace = () => c.team.schedules.get(s.id).paceMinutes;
+    const check = async (at: Date) => { expect(c.team.schedules.tick(at)).toBe(1); await c.runtime.settle(); };
+    expect(pace()).toBe(30);
+    await check(new Date(t0.getTime() + 30 * 60_000)); expect(pace()).toBe(30);       // quiet: stays slow
+    news = true; await check(new Date(Date.now() + 31 * 60_000)); expect(pace()).toBe(1);   // found something: a minute
+    expect(new Date(c.team.schedules.get(s.id).nextRunAt).getTime() - Date.now()).toBeLessThan(61_000);
+    news = false;
+    for (const want of [2, 4, 8, 16, 30, 30]) { await check(new Date(Date.now() + 40 * 60_000)); expect(pace()).toBe(want); }
+    expect(c.team.schedules.describe(c.team.schedules.get(s.id))).toBe('от 1 до 30 мин, сейчас через 30');
+  });
+
   it('wake an agent with the assignment of the owner when due, once per slot, and wait while paused', async () => {
     start(); await c.runtime.settle();
     const pm = c.team.pm(project.id)!;

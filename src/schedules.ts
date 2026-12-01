@@ -7,13 +7,13 @@ import type { Schedule } from './types.js';
  * events: when a schedule is due, its agent is woken with the assignment the owner wrote. Times are local to the
  * machine the service runs on.
  */
-export interface ScheduleInput { agentId: string; title: string; text: string; at?: string | null; days?: number[] | null; everyMinutes?: number | null }
+export interface ScheduleInput { agentId: string; title: string; text: string; at?: string | null; days?: number[] | null; everyMinutes?: number | null; minMinutes?: number | null }
 
 const HHMM = /^([01]?\d|2[0-3]):([0-5]\d)$/;
 
 /** The first moment after `from` that fits: every N minutes, or at HH:MM on the given days of the week (1 Monday … 7 Sunday). */
-export function nextRun(s: { at: string | null; days: number[] | null; everyMinutes: number | null }, from: Date): Date {
-  if (s.everyMinutes) return new Date(from.getTime() + s.everyMinutes * 60_000);
+export function nextRun(s: { at: string | null; days: number[] | null; everyMinutes: number | null; minMinutes?: number | null; paceMinutes?: number | null }, from: Date): Date {
+  if (s.everyMinutes) return new Date(from.getTime() + (s.minMinutes ? Math.min(s.paceMinutes ?? s.everyMinutes, s.everyMinutes) : s.everyMinutes) * 60_000);
   const m = HHMM.exec(s.at ?? ''); if (!m) throw new TeamError('у расписания нет ни времени, ни интервала');
   for (let d = 0; d <= 7; d++) {
     const t = new Date(from.getFullYear(), from.getMonth(), from.getDate() + d, Number(m[1]), Number(m[2]), 0, 0);
@@ -30,7 +30,8 @@ export class Schedules {
   list(projectId?: string): Schedule[] { return projectId ? this.team.db.all<Schedule>('schedules', 'project_id = ? ORDER BY created_at', projectId) : this.team.db.all<Schedule>('schedules', '1=1 ORDER BY created_at'); }
   get(id: string): Schedule { const s = this.team.db.get<Schedule>('schedules', id); if (!s) throw new TeamError(`расписание ${id} не найдено`, 404); return s; }
 
-  private check(s: { at: string | null; days: number[] | null; everyMinutes: number | null }) {
+  private check(s: { at: string | null; days: number[] | null; everyMinutes: number | null; minMinutes?: number | null }) {
+    if (s.minMinutes != null && (!s.everyMinutes || !Number.isInteger(s.minMinutes) || s.minMinutes < 1 || s.minMinutes >= s.everyMinutes)) throw new TeamError('частые проверки при активности задаются для расписания с интервалом: целое число минут, меньше самого интервала');
     if (!!s.at === !!s.everyMinutes) throw new TeamError('задай одно из двух: время суток (at, «ЧЧ:ММ») или интервал в минутах (everyMinutes)');
     if (s.at && !HHMM.test(s.at)) throw new TeamError('время задаётся как «ЧЧ:ММ»');
     if (s.everyMinutes && (!Number.isInteger(s.everyMinutes) || s.everyMinutes < 5)) throw new TeamError('интервал — целое число минут, не меньше 5');
@@ -39,7 +40,7 @@ export class Schedules {
 
   create(input: ScheduleInput, at = new Date()): Schedule {
     const agent = this.team.agent(input.agentId);
-    const spec = { at: input.at?.trim() || null, days: input.days?.length ? [...new Set(input.days)].sort() : null, everyMinutes: input.everyMinutes ?? null };
+    const spec = { at: input.at?.trim() || null, days: input.days?.length ? [...new Set(input.days)].sort() : null, everyMinutes: input.everyMinutes ?? null, minMinutes: input.minMinutes ?? null, paceMinutes: input.minMinutes ? input.everyMinutes ?? null : null };
     this.check(spec);
     if (!input.title.trim() || !input.text.trim()) throw new TeamError('у расписания должны быть название и поручение');
     const s: Schedule = { id: newId('sch'), projectId: agent.projectId, agentId: agent.id, title: input.title.trim(), text: input.text.trim(), ...spec, enabled: true, lastRunAt: null, nextRunAt: nextRun(spec, at).toISOString(), createdAt: now() };
@@ -48,15 +49,18 @@ export class Schedules {
     return s;
   }
 
-  update(id: string, patch: Partial<Pick<Schedule, 'title' | 'text' | 'at' | 'days' | 'everyMinutes' | 'enabled'>>, at = new Date()): Schedule {
+  update(id: string, patch: Partial<Pick<Schedule, 'title' | 'text' | 'at' | 'days' | 'everyMinutes' | 'minMinutes' | 'enabled'>>, at = new Date()): Schedule {
     const s = this.get(id);
     const next = { ...s, ...patch, days: patch.days === undefined ? s.days : patch.days?.length ? [...new Set(patch.days)].sort() : null };
     // naming one kind of timing switches the schedule to it
     if (patch.at && patch.everyMinutes === undefined) next.everyMinutes = null;
     if (patch.everyMinutes && patch.at === undefined) next.at = null;
     this.check(next);
-    const retimed = patch.at !== undefined || patch.days !== undefined || patch.everyMinutes !== undefined || (patch.enabled === true && !s.enabled);
-    this.team.db.update('schedules', id, { title: next.title.trim(), text: next.text.trim(), at: next.at, days: next.days, everyMinutes: next.everyMinutes, enabled: next.enabled, ...(retimed ? { nextRunAt: nextRun(next, at).toISOString() } : {}) });
+    if (!next.everyMinutes) next.minMinutes = null;
+    // a newly set pace starts at the slow end: it speeds up when a check finds something
+    next.paceMinutes = next.minMinutes ? Math.min(Math.max(s.paceMinutes ?? next.everyMinutes!, next.minMinutes), next.everyMinutes!) : null;
+    const retimed = patch.at !== undefined || patch.days !== undefined || patch.everyMinutes !== undefined || patch.minMinutes !== undefined || (patch.enabled === true && !s.enabled);
+    this.team.db.update('schedules', id, { title: next.title.trim(), text: next.text.trim(), at: next.at, days: next.days, everyMinutes: next.everyMinutes, minMinutes: next.minMinutes, paceMinutes: next.paceMinutes, enabled: next.enabled, ...(retimed ? { nextRunAt: nextRun(next, at).toISOString() } : {}) });
     this.team.emit({ type: 'schedule.updated', projectId: s.projectId, actor: OWNER, summary: `Расписание «${next.title}» ${patch.enabled === false ? 'остановлено' : patch.enabled === true && !s.enabled ? 'включено' : 'изменено'}`, payload: { scheduleId: id } });
     return this.get(id);
   }
@@ -67,10 +71,23 @@ export class Schedules {
     this.team.emit({ type: 'schedule.removed', projectId: s.projectId, actor: OWNER, summary: `Расписание «${s.title}» удалено`, payload: { scheduleId: id } });
   }
 
-  describe(s: Pick<Schedule, 'at' | 'days' | 'everyMinutes'>): string {
+  describe(s: Pick<Schedule, 'at' | 'days' | 'everyMinutes'> & Partial<Pick<Schedule, 'minMinutes' | 'paceMinutes'>>): string {
+    if (s.everyMinutes && s.minMinutes) return `от ${s.minMinutes} до ${s.everyMinutes} мин, сейчас через ${s.paceMinutes ?? s.everyMinutes}`;
     if (s.everyMinutes) return `каждые ${s.everyMinutes} мин`;
     const names = ['пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс'];
     return `${s.days?.length ? s.days.map((d) => names[d - 1]).join(', ') : 'каждый день'} в ${s.at}`;
+  }
+
+  /**
+   * The check has run: was anything going on? After a find the next check comes soon; after each quiet one the pause
+   * doubles, up to the schedule's own interval. Counted from the end of the check, which may take minutes itself.
+   */
+  ran(id: string, active: boolean, at = new Date()) {
+    const s = this.team.db.get<Schedule>('schedules', id);
+    if (!s?.minMinutes || !s.everyMinutes) return;
+    const pace = active ? s.minMinutes : Math.min((s.paceMinutes ?? s.everyMinutes) * 2, s.everyMinutes);
+    this.team.db.update('schedules', s.id, { paceMinutes: pace, ...(s.enabled ? { nextRunAt: new Date(at.getTime() + pace * 60_000).toISOString() } : {}) });
+    if (pace !== s.paceMinutes) this.team.emit({ type: 'schedule.paced', projectId: s.projectId, actor: SYSTEM, summary: `«${s.title}»: ${active ? 'есть движение' : 'тихо'}, следующая проверка через ${pace} мин`, payload: { scheduleId: s.id, pace, active } });
   }
 
   /**
