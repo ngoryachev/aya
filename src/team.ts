@@ -216,7 +216,7 @@ export class Team {
     if (status === 'verify') { const pm = this.pm(t.projectId); if (pm) this.wake(pm.id, 'tasks_to_package', {}, 'package'); }
     // accepted work is merged by the tech lead when the owner delegated merging
     if (status === 'done' && t.executorRef && !t.merged && this.project(t.projectId).mergeBy === 'techlead') { const lead = this.lead(t.projectId); if (lead) this.wake(lead.id, 'tasks_to_land', {}, 'land'); }
-    if (status === 'blocked') { const lead = this.lead(t.projectId); if (lead && lead.id !== by.id) this.wake(lead.id, 'task_blocked', { taskId: t.id, note }, `blocked:${t.id}`); }
+    if (status === 'blocked') { const lead = this.lead(t.projectId); if (lead && lead.id !== by.id) this.wake(lead.id, 'task_blocked', { taskId: t.id, note }, `blocked:${t.id}`); this.tellPm(t.projectId, 'task_blocked', { taskId: t.id, note }, `blocked:${t.id}`, by); }
     return this.task(t.id);
   }
 
@@ -260,6 +260,12 @@ export class Team {
   }
 
   /** The owner takes a task away from the team. */
+  /** Something the PM has to know about happened in the project. Not told about what the PM did itself. */
+  tellPm(projectId: string, reason: string, payload: Record<string, unknown>, dedupeKey: string, by?: Actor) {
+    const pm = this.pm(projectId);
+    if (pm && !(by?.kind === 'agent' && by.id === pm.id)) this.wake(pm.id, reason, payload, dedupeKey);
+  }
+
   takeOver(taskId: string): Task {
     const t = this.task(taskId);
     this.db.update('tasks', t.id, { takenOver: true, assigneeId: null, updatedAt: now() });

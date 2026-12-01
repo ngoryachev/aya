@@ -60,7 +60,7 @@ describe('http', () => {
     expect((await call('GET', '/state')).json.lessons).toHaveLength(1);
     expect((await call('POST', '/sim/reply', { messageId: m.id, text: 'Нет, CSV хватит' })).status).toBe(200);
     await runtime.settle();
-    expect(seen).toEqual(['external_issue', 'message_reply']);
+    expect(seen).toEqual(['external_issue', 'message_sent', 'message_reply']);
   });
 
   it('pauses an agent and holds its work', async () => {

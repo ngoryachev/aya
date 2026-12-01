@@ -124,7 +124,7 @@ export function createHttpApp(team: Team, runtime: Runtime) {
     const p = team.project(c.req.param('id'));
     if (b.repoPath && !fs.existsSync(b.repoPath)) throw new TeamError(`каталог ${b.repoPath} не найден`);
     const { status, ...rest } = b;
-    if (Object.keys(rest).length) { team.db.update('projects', p.id, rest); team.emit({ type: 'project.updated', projectId: p.id, actor: OWNER, summary: `Проект изменён: ${Object.keys(rest).join(', ')}`, payload: rest }); }
+    if (Object.keys(rest).length) { team.db.update('projects', p.id, rest); team.emit({ type: 'project.updated', projectId: p.id, actor: OWNER, summary: `Проект изменён: ${Object.keys(rest).join(', ')}`, payload: rest }); team.tellPm(p.id, 'owner_change', { what: `настройки проекта (${Object.keys(rest).join(', ')})` }, `own:${p.id}`); }
     if (status && status !== p.status) team.setProjectStatus(p.id, status);
     return c.json(team.project(p.id));
   });
@@ -166,6 +166,8 @@ export function createHttpApp(team: Team, runtime: Runtime) {
     if (b.assigneeId) team.assignTask(t.id, b.assigneeId, OWNER);
     if (b.status === 'obsolete') team.markObsolete(t.id, b.note ?? 'решение владельца', OWNER);
     else if (b.status) team.setTaskStatus(t.id, b.status, OWNER, b.note);
+    const what = [b.takeOver ? 'забрал себе' : '', b.status ? `статус: ${b.status}` : '', b.assigneeId ? 'исполнитель' : '', b.priority !== undefined ? 'приоритет' : '', b.title !== undefined || b.description !== undefined ? 'постановка' : ''].filter(Boolean);
+    if (what.length) team.tellPm(t.projectId, 'owner_change', { what: `задачу ${t.id} «${t.title}» (${what.join(', ')})` }, `own:${t.id}`);
     return c.json(team.task(t.id));
   });
 

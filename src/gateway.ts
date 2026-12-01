@@ -137,7 +137,10 @@ export class Gateway {
     this.team.db.run('INSERT INTO contacts (agent_id, persona_id, status, created_at) VALUES (?,?,?,?) ON CONFLICT(agent_id, persona_id) DO UPDATE SET status = excluded.status', agentId, personaId, status, now());
     if (status !== 'pending') this.team.emit({ type: 'gateway.contact', projectId: a.projectId, actor: OWNER, summary: `Контакт ${a.alias} → ${p.name}: ${status === 'approved' ? 'утверждён' : 'отклонён'}`, payload: { agentId, personaId, status } });
     // messages that were waiting for this decision
-    for (const m of this.team.db.all<Message>('messages', "agent_id = ? AND persona_id = ? AND status = 'pending_contact'", agentId, personaId)) {
+    const waiting = this.team.db.all<Message>('messages', "agent_id = ? AND persona_id = ? AND status = 'pending_contact'", agentId, personaId);
+    // the agent asked and learns the answer; a refusal reaches it with its rejected messages
+    if (status === 'approved' && waiting.length) this.team.wake(agentId, 'contact_approved', { personaId }, `contact:${agentId}:${personaId}`);
+    for (const m of waiting) {
       if (status === 'approved') void this.advance(m.id);
       else if (status === 'denied') this.reject(m.id, `Владелец не утвердил контакт с ${p.name}.`);
     }
@@ -259,7 +262,10 @@ export class Gateway {
     }
     this.team.db.update('messages', m.id, { edited });
     this.team.emit({ type: 'gateway.approved', projectId: m.projectId, actor: OWNER, decisionId: m.decisionId, taskId: m.taskId, summary: edited ? 'Владелец поправил и одобрил сообщение' : 'Владелец одобрил сообщение без правок', payload: { messageId: m.id, edited } });
-    return this.deliver(m.id, text);
+    const sent = await this.deliver(m.id, text);
+    // it left after the agent's turn was over: the agent goes on from here (a read wakes it with what was read)
+    if (m.agentId && m.kind !== 'read' && sent.status === 'sent') this.team.wake(m.agentId, 'message_sent', { messageId: m.id });
+    return sent;
   }
 
   reject(id: string, reason: string, lessonScope?: StyleLesson['scope']): Message {

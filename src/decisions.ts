@@ -132,6 +132,8 @@ export class Decisions {
 
   /** A decision about a task matters to whoever does the task, not only to whoever asked. */
   private tellAssignee(d: Decision, reason: string) {
+    const pm = this.team.pm(d.projectId); const assignee = d.taskId ? this.team.db.get<{ assigneeId: string | null }>('tasks', d.taskId)?.assigneeId : null;
+    if (pm && pm.id !== d.agentId && pm.id !== assignee) this.team.wake(pm.id, 'decision_made', { decisionId: d.id }, `made:${d.id}:${d.chosen}`);
     if (!d.taskId) return;
     const t = this.team.db.get<{ assigneeId: string | null }>('tasks', d.taskId);
     if (t?.assigneeId && t.assigneeId !== d.agentId) this.team.wake(t.assigneeId, reason, { decisionId: d.id }, `res:${d.id}:${reason}`);

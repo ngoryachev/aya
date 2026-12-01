@@ -108,6 +108,9 @@ describe('the whole cycle', () => {
     const [toApprove] = pending('pending_approval');
     const sent = await c.team.gateway.approve(toApprove!.id);
     expect(sent.finalText).toBe('[Майя · ПМ] Готов пакет, PR по ссылке.');
+    // the author is told that the approved message went out, and before that, that the contact was approved
+    const woke = (reason: string) => c.team.db.all<{ reason: string }>('wakeups', 'agent_id = ? AND reason = ?', sent.agentId!, reason).length;
+    expect(woke('contact_approved')).toBe(1); expect(woke('message_sent')).toBe(1);
 
     // the testers answer; the PM records the result and the task is done
     c.team.gateway.receive({ threadId: sent.threadId!, text: 'Проверили, всё хорошо' });
