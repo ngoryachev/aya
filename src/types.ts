@@ -52,6 +52,8 @@ export interface Project {
   budgetUsd: number | null; createdAt: string;
   /** Who merges accepted work: the owner, or the tech lead when the owner delegated it. */
   mergeBy: 'owner' | 'techlead';
+  /** What the gateway puts in front of an agent's message to a person and of its tracker comment: `[alias · role]`, `[role]` or nothing. */
+  signature: 'full' | 'role' | 'none';
 }
 
 export const TASK_STATUSES = ['open', 'in_progress', 'blocked', 'verify', 'done', 'cancelled', 'obsolete'] as const;

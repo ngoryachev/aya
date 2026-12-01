@@ -99,6 +99,10 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE projects ADD COLUMN gh_user TEXT;
   `,
+  // how the gateway signs an agent's words for people outside
+  `
+  ALTER TABLE projects ADD COLUMN signature TEXT NOT NULL DEFAULT 'full';
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */
