@@ -75,7 +75,14 @@ export function createHttpApp(team: Team, runtime: Runtime) {
   /** The owner's assignments of every project in one list: what a page outside the console shows. */
   app.get('/api/assignments', (c) => {
     const projects = db.all<Project>('projects'); const all = db.all<Agent>('agents');
-    return c.json({ exportedAt: new Date().toISOString(), assignments: assignmentsOf(all).map((x) => { const a = all.find((y) => y.id === x.agentId)!; return { ...x, agent: a.alias, role: team.role(a.roleId).title, project: projects.find((p) => p.id === a.projectId)?.name ?? '' }; }) });
+    const name = (id: string) => projects.find((p) => p.id === id)?.name ?? '';
+    // what stands still until the owner acts, in any project
+    const waiting = [
+      ...projects.flatMap((p) => team.decisions.list(p.id).filter((d) => d.status === 'candidate' || (d.status === 'awaiting' && d.decider?.kind === 'owner')).map((d) => ({ projectId: p.id, project: p.name, kind: 'decision' as const, page: 'decisions', title: d.title, at: d.createdAt }))),
+      ...projects.flatMap((p) => team.gateway.messages(p.id, 'pending_approval').map((m) => ({ projectId: p.id, project: p.name, kind: 'message' as const, page: 'messages', title: m.draftText.replace(/\s+/g, ' ').slice(0, 200), at: m.createdAt }))),
+      ...team.gateway.contacts().filter((x) => x.status === 'pending').map((x) => { const a = all.find((y) => y.id === x.agentId); return a ? { projectId: a.projectId, project: name(a.projectId), kind: 'contact' as const, page: 'messages', title: `${a.alias} → ${team.persona(x.personaId).name}`, at: x.createdAt } : null; }).filter((x): x is NonNullable<typeof x> => !!x),
+    ];
+    return c.json({ exportedAt: new Date().toISOString(), waiting, assignments: assignmentsOf(all).map((x) => { const a = all.find((y) => y.id === x.agentId)!; return { ...x, agent: a.alias, role: team.role(a.roleId).title, projectId: a.projectId, project: name(a.projectId) }; }) });
   });
 
   app.get('/api/state', (c) => {
