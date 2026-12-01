@@ -48,6 +48,7 @@ export class OwnerNotifier {
       case 'task.status': return p.to === 'blocked' ? { text: `Задача заблокирована: ${e.summary}`, page: 'tasks' } : null;
       case 'runtime.budget_exhausted': case 'runtime.rate_limited': case 'agent.run_failed': return { text: e.summary, page: 'team' };
       case 'package.result': case 'task.merged': return { text: e.summary, page: 'tasks' };
+      case 'assignment.answered': return { text: e.summary, page: 'inbox' };
       default: return null;
     }
   }

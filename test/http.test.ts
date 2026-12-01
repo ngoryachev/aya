@@ -77,6 +77,20 @@ describe('http', () => {
     expect(seen).toEqual(['external_issue', 'message_sent', 'message_reply']);
   });
 
+  it('keeps the assignments of the owner with the answer each got', async () => {
+    const { call, team, runtime } = setup();
+    const p = (await call('POST', '/projects', { name: 'Демо', goal: 'цель', executor: 'fake' })).json;
+    await runtime.settle();
+    const pm = team.pm(p.id)!;
+    expect((await call('POST', `/agents/${pm.id}/note`, { text: 'Выясни статус фиксов.' })).status).toBe(200);
+    expect((await call('GET', `/state?project=${p.id}`)).json.assignments[0]).toMatchObject({ agentId: pm.id, text: 'Выясни статус фиксов.' });
+    await runtime.settle();
+    const [a] = (await call('GET', `/state?project=${p.id}`)).json.assignments;
+    expect(a).toMatchObject({ status: 'done', text: 'Выясни статус фиксов.' });
+    expect(a.answer).toContain('owner_note');   // the fake runner answers with the reasons of its turn
+    expect(team.events({ projectId: p.id }).some((e) => e.type === 'assignment.answered')).toBe(true);
+  });
+
   it('pauses an agent and holds its work', async () => {
     const { call, team, runtime, runner } = setup();
     let turns = 0; runner.scripts = { pm: async () => { turns++; } };
