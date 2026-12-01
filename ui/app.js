@@ -243,6 +243,8 @@ const VIEWS = {
       h('div', { class: 'grid' }, stat(all.length, 'поручений всего'), stat(all.filter((x) => x.status === 'done').length, 'с ответом'), stat(all.filter((x) => x.status === 'running' || x.status === 'queued').length, 'в работе'),
         stat(REQ.waiting.length, 'ждёт тебя', REQ.waiting.length > 0), stat(REQ.gaps.length, 'нечем сделать', REQ.gaps.length > 0), stat(`$${all.reduce((n, x) => n + (x.costUsd || 0), 0).toFixed(2)}`, 'стоили ответы')),
       ...(REQ.waiting.length ? section('Ждёт тебя', REQ.waiting.length, REQ.waiting.map((w) => waitingCard(w, KIND, go))) : []),
+      ...(REQ.reports.length ? section('Команда сообщает', REQ.reports.length, h('details', { open: true }, h('summary', {}, `Последнее: ${new Date(REQ.reports[0].at).toLocaleString('ru')}`),
+        REQ.reports.map((r) => h('div', { class: 'card' }, h('div', { class: 'row' }, h('span', { class: 'chip acc' }, r.project), h('b', {}, r.agent), h('span', { class: 'muted small' }, new Date(r.at).toLocaleString('ru'))), h('div', { class: 'pre', style: 'margin-top:6px' }, r.text))))) : []),
       ...(REQ.gaps.length ? section('Команде нечем это сделать', REQ.gaps.length, h('p', { class: 'muted small' }, 'Здесь не вопросы к тебе, а то, чего не хватает самой aya: инструмента, параметра или доступа. Когда это добавлено, закрой запись: агентов разбудят, и работа продолжится.'),
         REQ.gaps.map((g) => { const note = watch(h('input', { type: 'text', class: 'wide', placeholder: 'Что изменилось (агенты это прочитают)' }));
           return h('div', { class: 'card attn' }, h('div', { class: 'row' }, h('span', { class: 'chip acc' }, g.project), h('span', { class: 'muted small' }, `${g.agent} · ${new Date(g.createdAt).toLocaleString('ru')}`)),
