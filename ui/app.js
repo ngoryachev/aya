@@ -466,10 +466,10 @@ function scheduleCard(s) {
 function scheduleForm() {
   const who = h('select', {}, S.agents.map((a) => h('option', { value: a.id }, `${a.alias} · ${role(a.roleId).title}`)));
   const title = watch(h('input', { type: 'text', class: 'wide', placeholder: 'Название' })); const text = watch(h('textarea', { placeholder: 'Поручение агенту: что проверить и что делать с найденным' }));
-  const every = watch(h('input', { type: 'number', min: 5, placeholder: 'например, 30' })); const at = watch(h('input', { type: 'text', placeholder: 'ЧЧ:ММ' })); const days = watch(h('input', { type: 'text', placeholder: '1,2,3,4,5 (пусто: каждый день)' }));
+  const every = watch(h('input', { type: 'number', min: 5, placeholder: 'например, 30' })); const fast = watch(h('input', { type: 'number', min: 1, placeholder: 'например, 1' })); const at = watch(h('input', { type: 'text', placeholder: 'ЧЧ:ММ' })); const days = watch(h('input', { type: 'text', placeholder: '1,2,3,4,5 (пусто: каждый день)' }));
   return h('div', { class: 'card' }, h('div', { class: 'row' }, field('Кому', who), h('div', { class: 'grow' }, field('Название', title))), field('Поручение', text),
-    h('div', { class: 'row' }, field('Каждые N минут', every), field('или в это время', at), field('по дням недели (1 — понедельник)', days)),
-    h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: () => act('POST', '/schedules', { agentId: who.value, title: title.value, text: text.value, everyMinutes: every.value ? Number(every.value) : null, at: at.value.trim() || null, days: days.value.trim() ? days.value.split(',').map((x) => Number(x.trim())) : null }, 'Расписание создано') }, 'Создать')));
+    h('div', { class: 'row' }, field('Каждые N минут', every), field('при движении от N минут', fast), field('или в это время', at), field('по дням недели (1 — понедельник)', days)),
+    h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: () => act('POST', '/schedules', { agentId: who.value, title: title.value, text: text.value, everyMinutes: every.value ? Number(every.value) : null, minMinutes: fast.value ? Number(fast.value) : null, at: at.value.trim() || null, days: days.value.trim() ? days.value.split(',').map((x) => Number(x.trim())) : null }, 'Расписание создано') }, 'Создать')));
 }
 
 function agentForm() {

@@ -281,7 +281,7 @@ export function createHttpApp(team: Team, runtime: Runtime) {
 
   // ------------------------------------------------------------------ executor
   // ------------------------------------------------------------------ assignments by the clock
-  const scheduleBody = z.object({ agentId: z.string(), title: z.string().min(1), text: z.string().min(1), at: z.string().nullable().optional(), days: z.array(z.number().int()).nullable().optional(), everyMinutes: z.number().int().nullable().optional() });
+  const scheduleBody = z.object({ agentId: z.string(), title: z.string().min(1), text: z.string().min(1), at: z.string().nullable().optional(), days: z.array(z.number().int()).nullable().optional(), everyMinutes: z.number().int().nullable().optional(), minMinutes: z.number().int().min(1).nullable().optional() });
   app.get('/api/schedules', (c) => c.json({ schedules: team.schedules.list(c.req.query('project') || undefined) }));
   app.post('/api/schedules', async (c) => c.json(team.schedules.create(scheduleBody.parse(await c.req.json())), 201));
   app.patch('/api/schedules/:id', async (c) => c.json(team.schedules.update(c.req.param('id'), scheduleBody.omit({ agentId: true }).partial().extend({ enabled: z.boolean().optional() }).parse(await c.req.json()))));

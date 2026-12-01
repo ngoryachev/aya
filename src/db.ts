@@ -147,6 +147,11 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE projects ADD COLUMN write_channels TEXT;
   `,
+  // schedules that check more often while something is going on
+  `
+  ALTER TABLE schedules ADD COLUMN min_minutes INTEGER;
+  ALTER TABLE schedules ADD COLUMN pace_minutes INTEGER;
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */

@@ -215,6 +215,13 @@ export interface TrackerIssue {
 export interface Schedule {
   id: string; projectId: string; agentId: string; title: string; text: string;
   at: string | null; days: number[] | null; everyMinutes: number | null;
+  /**
+   * An interval that follows the activity: after a check that found something the next one comes in `minMinutes`,
+   * after each quiet one the pause doubles, up to `everyMinutes`. Null: a plain interval.
+   */
+  minMinutes: number | null;
+  /** The pause before the next check right now, for a schedule with `minMinutes`. */
+  paceMinutes: number | null;
   enabled: boolean; lastRunAt: string | null; nextRunAt: string; createdAt: string;
 }
 
