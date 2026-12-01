@@ -126,6 +126,10 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE projects ADD COLUMN merge_method TEXT NOT NULL DEFAULT 'rebase';
   `,
+  // a task that does not start from the project's branch
+  `
+  ALTER TABLE tasks ADD COLUMN work_base TEXT;
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */

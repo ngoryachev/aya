@@ -25,6 +25,8 @@ export interface Executor {
   rework(ref: string, text: string): Promise<void>;
   /** Merge the finished work into the branch it was based on. Work stacked on it is moved onto that branch. */
   land(ref: string): Promise<void>;
+  /** Stop a run for good: its work is dropped and is not continued. */
+  abort?(ref: string): Promise<void>;
   /** The page of this work in the executor's own interface, for a person to open. */
   pageUrl?(ref: string): string | null;
 }
@@ -74,6 +76,7 @@ export class SdlcExecutor implements Executor {
   async rework(ref: string, text: string) { await this.call('POST', `/tasks/${ref}/request-changes`, { text }); }
 
   async land(ref: string) { await this.call('POST', `/tasks/${ref}/land`, {}); }
+  async abort(ref: string) { await this.call('POST', `/tasks/${ref}/abort`, {}); }
 }
 
 const DECISION_LABELS: Record<string, string> = {
@@ -124,8 +127,22 @@ export class ExecutorSync {
   }
 
   /** Hand a task to the executor. Only after the intake check has passed. */
-  async start(taskId: string, agentId: string, prompt: string, pipeline?: string | null, repoName?: string | null): Promise<Task> {
-    const { team } = this; const t = team.task(taskId); const p = team.project(t.projectId);
+  async start(taskId: string, agentId: string, prompt: string, pipeline?: string | null, repoName?: string | null, opts: { workBase?: string | null; restart?: boolean } = {}): Promise<Task> {
+    const { team } = this; let t = team.task(taskId); const p = team.project(t.projectId);
+    if (opts.workBase?.trim() && opts.workBase.trim() !== t.workBase) { team.updateTask(t.id, { workBase: opts.workBase.trim() }, { kind: 'agent', id: agentId }); t = team.task(t.id); }
+    // the run went the wrong way (a wrong base, a wrong statement): it is dropped and the work starts over
+    if (opts.restart && t.executorRef && !['failed', 'aborted', 'closed', 'merged', 'pr_open'].includes(t.executorStatus ?? '')) {
+      const ex = this.forProject(p.id);
+      if (!ex.abort) throw new TeamError('этот исполнитель не умеет прерывать запуск');
+      await ex.abort(t.executorRef);
+      for (const cp of team.db.all<Checkpoint>('checkpoints', "task_id = ? AND status IN ('open','proposed')", t.id)) {
+        team.db.update('checkpoints', cp.id, { status: 'gone' });
+        if (cp.decisionId) { const d = team.decisions.get(cp.decisionId); if (d.status !== 'resolved' && d.status !== 'cancelled') team.decisions.cancel(d.id, SYSTEM, 'запуск исполнителя прерван и начат заново'); }
+      }
+      team.db.update('tasks', t.id, { executorStatus: 'aborted', updatedAt: now() });
+      team.emit({ type: 'executor.aborted', projectId: p.id, actor: { kind: 'agent', id: agentId }, taskId: t.id, summary: `Запуск исполнителя по «${t.title}» прерван, чтобы начать заново (${t.executorRef})`, payload: { ref: t.executorRef } });
+      t = team.task(t.id);
+    }
     if (!t.intake?.ready) throw new TeamError('сначала входной контроль: вызови task_intake и закрой пробелы, потом запускай исполнителя');
     // a run that failed or was aborted may be started again; a live one may not
     const dead = ['failed', 'aborted', 'closed'].includes(t.executorStatus ?? '');
@@ -137,7 +154,7 @@ export class ExecutorSync {
     if (base && !base.branch) throw new TeamError(`у задачи-зависимости «${base.title}» ещё не известна ветка: повтори позже`);
     // work stacks on the branch of the task it depends on only inside one repository
     const stack = base && (!many || base.repo === repo.name) ? base : null;
-    const { ref } = await this.forProject(p.id).start({ repoPath: repo.path, title: t.title, prompt, pipeline: pipeline ?? p.pipeline, baseBranch: stack?.branch ?? repo.baseBranch ?? null, baseRemote: stack ? null : repo.baseBranch ? 'origin' : null });
+    const { ref } = await this.forProject(p.id).start({ repoPath: repo.path, title: t.title, prompt, pipeline: pipeline ?? p.pipeline, baseBranch: stack?.branch ?? t.workBase ?? repo.baseBranch ?? null, baseRemote: stack ? null : t.workBase || repo.baseBranch ? 'origin' : null });
     team.db.update('tasks', t.id, { executorRef: ref, executorStatus: 'created', repo: many ? repo.name : t.repo, baseTaskId: stack?.id ?? null, staleBase: false, branch: null, updatedAt: now() });
     if (stack) team.emit({ type: 'executor.stacked', projectId: p.id, actor: SYSTEM, taskId: t.id, summary: `«${t.title}» стартует от ветки задачи «${stack.title}» (${stack.branch})`, payload: { baseTaskId: stack.id, baseBranch: stack.branch } });
     team.emit({ type: 'executor.started', projectId: p.id, actor: { kind: 'agent', id: agentId }, taskId: t.id, summary: `«${t.title}» ${dead ? 'заново ' : ''}передана исполнителю (${p.executor}: ${ref})`, payload: { ref, pipeline: pipeline ?? p.pipeline } });
