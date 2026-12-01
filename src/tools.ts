@@ -227,6 +227,11 @@ export const TOOLS: ToolDef[] = [
     handler: async ({ team, agent }, a) => { const m = await team.gateway.submitTracker({ agentId: agent.id, key: a.key, status: a.status, comment: a.comment, taskId: a.task_id ?? null }); return m.status === 'blocked' ? { not_sent: true, blocked_by_policy: m.violations } : { status: m.status }; },
   },
   {
+    name: 'review_request', description: 'Объявить в канале ревью PR, который открыл сам владелец, чтобы ревьюеры его увидели: сообщение в принятом в канале виде с упоминанием ревьюеров. Ты указываешь только PR. Что он владельца, открыт, не черновик, создан после включения этой возможности и ещё не объявлен, шлюз проверяет сам; текст тоже его.',
+    schema: { pr_url: z.string().describe('Ссылка на PR, вида https://github.com/<owner>/<repo>/pull/<номер>') },
+    handler: async ({ team, agent }, a) => { const r = await team.gateway.submitReviewRequest({ agentId: agent.id, prUrl: a.pr_url }); return r.already ? { already_announced: true } : { status: r.message!.status, text: r.message!.draftText }; },
+  },
+  {
     name: 'review_mark', description: 'Отметить в канале ревью, что владелец проверил PR: строка в треде и реакция на исходном сообщении по правилам канала. Ты указываешь только PR и сообщение в канале. Было ли ревью и какое, шлюз сам читает на GitHub, текст отметки тоже его. Повторно одно и то же ревью не отмечается.',
     schema: { pr_url: z.string().describe('Ссылка на PR, вида https://github.com/<owner>/<repo>/pull/<номер>'), slack_ts: z.string().describe('Метка времени сообщения в канале ревью, где этот PR объявили (Message TS), вида 1796053320.513489') },
     handler: async ({ team, agent }, a) => { const r = await team.gateway.submitReviewMark({ agentId: agent.id, prUrl: a.pr_url, slackTs: a.slack_ts }); return r.already ? { already_marked: true, review: r.review.state } : { status: r.message!.status, review: r.review.state, text: r.message!.draftText }; },
@@ -324,7 +329,7 @@ const COMMON = ['gap_report', 'team_roster', 'task_list', 'task_get', 'precedent
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
   pm: [...COMMON, 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],
-  techlead: [...COMMON, 'task_create', 'task_assign', 'task_update', 'checkpoint_get', 'checkpoint_answer', 'decision_decide', 'executor_status', 'task_land', 'task_accept', 'review_mark'],
+  techlead: [...COMMON, 'task_create', 'task_assign', 'task_update', 'checkpoint_get', 'checkpoint_answer', 'decision_decide', 'executor_status', 'task_land', 'task_accept', 'review_mark', 'review_request'],
   architect: [...COMMON, 'task_create', 'decision_decide'],
   tester: [...COMMON, 'task_accept'],
   developer: [...COMMON, 'task_create', 'task_update', 'task_intake', 'task_submit', 'executor_start', 'executor_rework', 'executor_status'],

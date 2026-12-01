@@ -322,6 +322,29 @@ describe('gateway', () => {
     expect((sent[1] as any).text).toBe(`Changes requested: 3 comments — ${pr}#pullrequestreview-56`);
   });
 
+  it('announces the pull requests of the owner in the review channel, only fresh ones and only once', async () => {
+    start(); c.db.update('projects', project.id, { reviewChannel: 'C0REVIEW01', ghUser: 'boss', reviewers: 'U0REVIEWER1', announceSince: '2026-12-01T00:00:00.000Z' });
+    const lead = c.team.lead(project.id)!; const pr = 'https://github.com/acme/app/pull/9';
+    const sent: any[] = []; let inChannel = false;
+    c.team.gateway.channels.set('slack', { name: 'slack', send: async (m) => { sent.push(m); return { externalId: '200.000001', threadId: 'C0REVIEW01:200.000001' }; }, mentions: async (conv, phrase) => { expect([conv, phrase]).toEqual(['C0REVIEW01', 'acme/app/pull/9']); return inChannel; } });
+    let info: any = { author: 'someone', open: true, draft: false, createdAt: '2026-12-01T09:00:00Z', title: 'APP-1 Fix it' };
+    c.team.gateway.pullOf = async () => info;
+    const announce = () => c.team.gateway.submitReviewRequest({ agentId: lead.id, prUrl: `${pr}/files` });
+    await expect(announce()).rejects.toThrow(/не владельцем/);
+    info = { ...info, author: 'Boss', draft: true }; await expect(announce()).rejects.toThrow(/черновик/);
+    info = { ...info, draft: false, open: false }; await expect(announce()).rejects.toThrow(/слит или закрыт/);
+    info = { ...info, open: true, createdAt: '2026-11-30T23:59:00Z' }; await expect(announce()).rejects.toThrow(/старые PR не объявляем/);
+    info = { ...info, createdAt: '2026-12-01T09:00:00Z' };
+    inChannel = true; expect((await announce()).already).toBe(true);                    // someone announced it by hand
+    inChannel = false;
+    const first = await announce();
+    expect(first.message).toMatchObject({ status: 'pending_approval', kind: 'review_request', draftText: `<@U0REVIEWER1> Ready to review: ${pr}\nAPP-1 Fix it` });
+    await c.team.gateway.approve(first.message!.id);
+    expect(sent).toEqual([{ to: 'C0REVIEW01', text: `<@U0REVIEWER1> Ready to review: ${pr}\nAPP-1 Fix it`, threadId: null }]);
+    expect((await announce()).already).toBe(true);
+    expect(sent).toHaveLength(1);
+  });
+
   it('stops secrets and code at the border', async () => {
     start(); await c.runtime.settle();
     const dev = c.team.agentByAlias(project.id, 'Даша');

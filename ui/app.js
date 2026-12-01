@@ -52,7 +52,7 @@ const date = (iso) => (iso ? new Date(iso).toLocaleString('ru', { day: '2-digit'
 const pct = (x) => (x == null ? '—' : `${Math.round(x * 100)}%`);
 const STATUS_RU = { open: 'открыта', in_progress: 'в работе', blocked: 'заблокирована', verify: 'на приёмке', done: 'готова', cancelled: 'отменена', obsolete: 'неактуальна' };
 const STATUS_CHIP = { in_progress: 'acc', blocked: 'bad', verify: 'warn', done: 'ok' };
-const KIND_RU = { decision_package: 'пакет решения', question: 'вопрос', status: 'статус', qa_handoff: 'передача тестировщикам', tracker: 'запись в трекер', read: 'чтение Slack', review_mark: 'отметка ревью в канале' };
+const KIND_RU = { decision_package: 'пакет решения', question: 'вопрос', status: 'статус', qa_handoff: 'передача тестировщикам', tracker: 'запись в трекер', read: 'чтение Slack', review_mark: 'отметка ревью в канале', review_request: 'объявление PR в канале' };
 const MSG_RU = { pending_contact: 'ждёт утверждения контакта', pending_approval: 'ждёт одобрения', sent: 'отправлено', blocked: 'остановлено политикой', rejected: 'отклонено', received: 'получено' };
 const IMPORTANCE_RU = { low: 'низкая', medium: 'средняя', high: 'высокая' };
 const SCOPE_RU = { all: 'все сообщения', role: 'роль', persona: 'адресат' };
@@ -295,7 +295,7 @@ const VIEWS = {
 
 // ------------------------------------------------------------------ cards
 function msgHead(m) {
-  const who = m.kind === 'read' ? (m.direction === 'in' ? `Slack → ${agent(m.agentId)?.alias ?? ''}` : `${agent(m.agentId)?.alias} → Slack`) : m.direction === 'in' ? `${persona(m.personaId)?.name} → ${agent(m.agentId)?.alias ?? ''}` : m.action?.type === 'review_mark' ? `${agent(m.agentId)?.alias} → канал ревью` : m.action ? `${agent(m.agentId)?.alias} → трекер ${m.action.key}` : `${agent(m.agentId)?.alias} → ${persona(m.personaId)?.name}`;
+  const who = m.kind === 'read' ? (m.direction === 'in' ? `Slack → ${agent(m.agentId)?.alias ?? ''}` : `${agent(m.agentId)?.alias} → Slack`) : m.direction === 'in' ? `${persona(m.personaId)?.name} → ${agent(m.agentId)?.alias ?? ''}` : m.action?.type === 'review_mark' || m.action?.type === 'review_request' ? `${agent(m.agentId)?.alias} → канал ревью` : m.action ? `${agent(m.agentId)?.alias} → трекер ${m.action.key}` : `${agent(m.agentId)?.alias} → ${persona(m.personaId)?.name}`;
   return h('div', { class: 'row', style: 'margin-bottom:6px' }, h('b', {}, who), h('span', { class: 'chip' }, KIND_RU[m.kind]), h('span', { class: `chip ${m.status === 'sent' || m.status === 'received' ? 'ok' : m.status === 'blocked' || m.status === 'rejected' ? 'bad' : 'warn'}` }, MSG_RU[m.status]), m.edited ? h('span', { class: 'chip acc' }, 'с твоими правками') : null, m.decisionId ? h('span', { class: 'chip' }, 'по решению') : null, h('span', { class: 'muted small' }, date(m.sentAt || m.createdAt)));
 }
 
@@ -399,8 +399,15 @@ function projectRepos(p) {
 
 function reviewChannel(p) {
   const id = watch(h('input', { type: 'text', value: p.reviewChannel || '', placeholder: 'например, C0AR331R3ED' }));
-  return h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Канал Slack, где команда объявляет PR на ревью. Когда ты проверил PR на GitHub, техлид отмечает это там: строка в треде и реакция на сообщении. Было ли ревью, aya читает на GitHub сама. Нужен идентификатор канала, а не название.'),
-    h('div', { class: 'row' }, id, h('button', { onclick: () => act('PATCH', `/projects/${p.id}`, { reviewChannel: id.value.trim() || null }, 'Сохранено') }, 'Сохранить')));
+  const who = watch(h('input', { type: 'text', class: 'wide', value: p.reviewers || '', placeholder: 'идентификаторы Slack через запятую, например U06M8H9RECQ' }));
+  const on = !!p.announceSince;
+  return h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Канал Slack, где команда объявляет PR на ревью. Нужен идентификатор канала, а не название. Что это твой PR и что ты сделал ревью, aya читает на GitHub сама; тексты шаблонные.'),
+    h('div', { class: 'row' }, field('Канал', id), h('div', { class: 'grow' }, field('Кого звать на ревью твоих PR', who)),
+      h('button', { onclick: () => act('PATCH', `/projects/${p.id}`, { reviewChannel: id.value.trim() || null, reviewers: who.value.trim() || null }, 'Сохранено') }, 'Сохранить')),
+    h('ul', { class: 'small', style: 'margin:10px 0 0;padding-left:18px' },
+      h('li', {}, 'Твои ревью: когда ты проверил открытый PR, техлид ставит на его сообщение ✅ или 💬 и строку в тред.'),
+      h('li', {}, on ? `Твои PR: объявляются в канале, если созданы после ${new Date(p.announceSince).toLocaleString('ru')}. ` : 'Твои PR в канале не объявляются. ',
+        h('button', { onclick: () => act('PATCH', `/projects/${p.id}`, { announceSince: on ? null : new Date().toISOString() }, on ? 'Выключено' : 'Включено с этого момента') }, on ? 'Выключить' : 'Включить с этого момента'))));
 }
 
 function projectMemory(p) {
