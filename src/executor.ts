@@ -188,7 +188,8 @@ export class ExecutorSync {
     if (this.busy) return; this.busy = true;
     try {
       const { team } = this;
-      for (const t of team.db.all<Task>('tasks', "executor_ref IS NOT NULL AND status = 'in_progress'")) {
+      // a task is followed while the executor may still ask about it: at work, and after that until its pull request is merged (reviewers' comments come to the executor then)
+      for (const t of team.db.all<Task>('tasks', "executor_ref IS NOT NULL AND (status = 'in_progress' OR (status IN ('verify','done') AND merged = 0))")) {
         if (team.project(t.projectId).status !== 'active') continue;
         let st: ExecutorState;
         try { st = await this.forProject(t.projectId).state(t.executorRef!); }
@@ -213,8 +214,10 @@ export class ExecutorSync {
           if (cp.decisionId) { const d = team.decisions.get(cp.decisionId); if (d.status !== 'resolved' && d.status !== 'cancelled') team.decisions.cancel(d.id, SYSTEM, 'чекпоинт закрыт вне команды'); }
           team.emit({ type: 'checkpoint.gone', projectId: t.projectId, actor: SYSTEM, taskId: t.id, summary: `Чекпоинт «${cp.title}» закрыт вне команды`, payload: { checkpointId: cp.id } });
         }
+        // the executor went back to work on a task that was already handed in (comments on the pull request): it is in progress again
+        if (t.status !== 'in_progress' && st.status === 'running') team.setTaskStatus(t.id, 'in_progress', SYSTEM, 'исполнитель дорабатывает по замечаниям к PR');
         // a finished run that still asks something is not finished for the team
-        if (st.terminal && !st.checkpoints.length) {
+        if (t.status === 'in_progress' && st.terminal && !st.checkpoints.length) {
           // with no human testers in the project the executor's own test phase is the acceptance
           if (st.ok) { const self = team.project(t.projectId).acceptance === 'executor'; team.setTaskStatus(t.id, self ? 'done' : 'verify', SYSTEM, `исполнитель: ${st.status}${self ? ', его проверка считается приёмкой' : ''}`); if (t.assigneeId) team.wake(t.assigneeId, 'executor_finished', { taskId: t.id, prUrl: st.prUrl, status: st.status }, `fin:${t.id}`); }
           else { team.setTaskStatus(t.id, 'blocked', SYSTEM, `исполнитель: ${st.status}`); if (t.assigneeId) team.wake(t.assigneeId, 'executor_failed', { taskId: t.id, status: st.status }, `fail:${t.id}`); }
