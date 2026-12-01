@@ -97,6 +97,10 @@ export function createHttpApp(team: Team, runtime: Runtime) {
         executorUrl: t ? team.exec.pageUrl(t) : null, prUrl: t?.prUrl ?? null }; })),
       ...projects.flatMap((p) => team.gateway.messages(p.id, 'pending_approval').map((m) => ({ projectId: p.id, project: p.name, kind: 'message' as const, page: 'messages', id: m.id, at: m.createdAt, title: m.draftText.replace(/\s+/g, ' ').slice(0, 200), draft: m.draftText,
         by: all.find((a) => a.id === m.agentId)?.alias ?? '', to: m.action ? `трекер ${m.action.key}` : m.kind === 'read' ? 'чтение Slack' : m.personaId ? team.persona(m.personaId).name : '' }))),
+      // finished work the owner merges himself: it goes nowhere until he does
+      ...projects.filter((p) => p.mergeBy === 'owner').flatMap((p) => team.tasks(p.id).filter((t) => (t.executorRef || t.prUrl) && !t.merged && (t.status === 'verify' || t.status === 'done')).map((t) => ({
+        projectId: p.id, project: p.name, kind: 'merge' as const, page: 'tasks', id: t.id, title: t.title, at: t.updatedAt, status: t.status, prUrl: t.prUrl, executorUrl: team.exec.pageUrl(t),
+        by: t.assigneeId ? all.find((a) => a.id === t.assigneeId)?.alias ?? '' : '', into: t.workBase ?? p.baseBranch ?? 'основная ветка', accepted: t.status === 'done' }))),
       ...team.gateway.contacts().filter((x) => x.status === 'pending').map((x) => { const a = all.find((y) => y.id === x.agentId); return a ? { projectId: a.projectId, project: name(a.projectId), kind: 'contact' as const, page: 'messages', agentId: x.agentId, personaId: x.personaId, title: `${a.alias} → ${team.persona(x.personaId).name}`, at: x.createdAt } : null; }).filter((x): x is NonNullable<typeof x> => !!x),
     ];
     return c.json({ exportedAt: new Date().toISOString(), waiting, assignments: assignmentsOf(all).map((x) => { const a = all.find((y) => y.id === x.agentId)!; return { ...x, agent: a.alias, role: team.role(a.roleId).title, projectId: a.projectId, project: name(a.projectId) }; }),

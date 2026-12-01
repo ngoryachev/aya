@@ -224,7 +224,7 @@ const VIEWS = {
   inbox() {
     if (!REQ) return [h('h1', {}, 'Поручения'), empty('Загружаю…')];
     const L = { queued: ['в очереди', ''], running: ['в работе', 'acc'], done: ['есть ответ', 'ok'], failed: ['сбой', 'bad'], aborted: ['прервано', 'warn'] };
-    const KIND = { decision: 'решение', message: 'сообщение на одобрение', contact: 'контакт на утверждение' };
+    const KIND = { decision: 'решение', message: 'сообщение на одобрение', contact: 'контакт на утверждение', merge: 'слияние' };
     const all = REQ.assignments; const shown = reqProject ? all.filter((x) => x.projectId === reqProject) : all;
     const projects = [...new Map(all.map((x) => [x.projectId, x.project])).entries()];
     const stat = (n, l, attn) => h('div', { class: `card stat ${attn ? 'attn' : ''}` }, h('div', { class: 'n' }, n), h('div', { class: 'l' }, l));
@@ -497,7 +497,7 @@ async function actHere(method, path, body, okText) { await api(method, path, bod
 
 /** One thing that waits for the owner, with what can be done about it right here. */
 function waitingCard(w, KIND, go) {
-  const head = h('div', { class: 'row' }, h('span', { class: 'chip acc' }, w.project), h('span', { class: 'chip warn' }, KIND[w.kind]), w.by ? h('span', { class: 'muted small' }, w.kind === 'message' ? `${w.by} → ${w.to}` : `предлагает ${w.by}`) : null, h('span', { class: 'grow' }),
+  const head = h('div', { class: 'row' }, h('span', { class: 'chip acc' }, w.project), h('span', { class: 'chip warn' }, KIND[w.kind]), w.by ? h('span', { class: 'muted small' }, w.kind === 'message' ? `${w.by} → ${w.to}` : w.kind === 'merge' ? `делал(а) ${w.by}` : `предлагает ${w.by}`) : null, h('span', { class: 'grow' }),
     w.executorUrl ? h('a', { href: w.executorUrl, target: '_blank', rel: 'noopener', class: 'small' }, 'Открыть в sdlc') : null, w.prUrl ? h('a', { href: w.prUrl, target: '_blank', rel: 'noopener', class: 'small' }, 'PR') : null,
     h('button', { onclick: () => go(w) }, 'Подробно'));
   if (w.kind === 'decision') {
@@ -508,6 +508,12 @@ function waitingCard(w, KIND, go) {
       h('div', { style: 'margin-top:8px;display:flex;flex-direction:column;gap:6px' }, w.options.map((o) => h('div', { class: 'row' }, h('button', { class: o.key === w.recommendation ? 'primary' : '', onclick: () => choose(o.key) }, `Выбрать ${o.key}`), h('div', { class: 'grow' }, o.label, o.key === w.recommendation ? h('span', { class: 'chip ok', style: 'margin-left:6px' }, 'рекомендация') : null, o.consequences ? h('div', { class: 'small muted' }, o.consequences) : null)))),
       h('div', { class: 'row', style: 'margin-top:8px' }, h('div', { class: 'grow' }, comment),
         w.status === 'candidate' && w.proposedDecider.kind !== 'owner' ? h('button', { title: 'Принять оценку агента: решение примет тот, кого он назвал', onclick: () => actHere('POST', `/decisions/${w.id}/classify`, { pivotal: w.proposedPivotal, decider: w.proposedDecider }, 'Передано') }, `Пусть решает ${w.proposedDeciderName} (выберет ${w.recommendation})`) : null));
+  }
+  if (w.kind === 'merge') {
+    return h('div', { class: 'card attn' }, head, h('div', { style: 'margin-top:6px' }, h('b', {}, w.title)),
+      h('div', { class: 'small muted' }, `Работа готова и ждёт слияния в ${w.into}. ${w.accepted ? 'Приёмка пройдена.' : 'Приёмка ещё не пройдена: задача на проверке.'}`),
+      h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: () => confirm(`Слить «${w.title}» в ${w.into}? Отменить слияние из aya нельзя.`) && actHere('POST', `/tasks/${w.id}/land`, {}, 'Слито') }, 'Слить'),
+        w.prUrl ? h('a', { href: w.prUrl, target: '_blank', rel: 'noopener' }, 'Посмотреть PR') : null));
   }
   if (w.kind === 'message') {
     const reason = watch(h('input', { type: 'text', class: 'wide', placeholder: 'Причина, если отклоняешь' }));
