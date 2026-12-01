@@ -122,6 +122,10 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE projects ADD COLUMN acceptance TEXT NOT NULL DEFAULT 'people';
   `,
+  // merging the pull requests developers open themselves
+  `
+  ALTER TABLE projects ADD COLUMN merge_method TEXT NOT NULL DEFAULT 'rebase';
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */

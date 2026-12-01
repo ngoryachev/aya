@@ -1,3 +1,5 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -86,10 +88,21 @@ export interface AnswerProposal extends CheckpointResponse {
 }
 
 /** Keeps team tasks in step with the executor and turns its checkpoints into decisions of the team. */
+const run = promisify(execFile);
+
 export class ExecutorSync {
   private timer: NodeJS.Timeout | null = null;
   private busy = false;
   constructor(private team: Team, public executors: Record<string, Executor>) {}
+
+  /** Merges a pull request on GitHub under the project's account. Replaced in tests. */
+  mergePr: (url: string, method: 'merge' | 'squash' | 'rebase', ghUser: string | null) => Promise<void> = async (url, method, ghUser) => {
+    if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(url)) throw new TeamError(`не похоже на ссылку на PR: ${url}`);
+    const env = { ...process.env };
+    if (ghUser) { const token = (await run('gh', ['auth', 'token', '--user', ghUser], { timeout: 15_000 }).catch(() => ({ stdout: '' }))).stdout.trim(); if (!token) throw new TeamError(`нет доступа к GitHub под аккаунтом ${ghUser}`); env.GH_TOKEN = token; }
+    try { await run('gh', ['pr', 'merge', url, `--${method}`], { timeout: 120_000, env }); }
+    catch (e) { throw new TeamError(`GitHub не слил PR: ${((e as { stderr?: string }).stderr || (e instanceof Error ? e.message : String(e))).trim().slice(0, 400)}`); }
+  };
 
   private forProject(projectId: string): Executor {
     const p = this.team.project(projectId); const e = this.executors[p.executor];
@@ -188,7 +201,8 @@ export class ExecutorSync {
    */
   async land(taskId: string, by: Actor): Promise<Task> {
     const { team } = this; const t = team.task(taskId); const p = team.project(t.projectId);
-    if (!t.executorRef) throw new TeamError('у задачи нет работы исполнителя: сливать нечего');
+    const direct = !t.executorRef && !!t.prUrl;   // a pull request the developer opened without the executor
+    if (!t.executorRef && !direct) throw new TeamError('у задачи нет ни работы исполнителя, ни открытого PR: сливать нечего');
     if (t.merged) throw new TeamError('задача уже слита');
     if (by.kind === 'agent') {
       if (p.mergeBy !== 'techlead') throw new TeamError('владелец не делегировал слияние: сливает он сам');
@@ -198,7 +212,8 @@ export class ExecutorSync {
     if (base && !base.merged && base.status !== 'obsolete' && base.status !== 'cancelled') throw new TeamError(`сначала слей задачу «${base.title}» (${base.id}): эта начата от её ветки`);
     const busy = team.db.all<Task>('tasks', "base_task_id = ? AND status = 'in_progress'", t.id);
     if (busy.length) throw new TeamError(`на ветке этой задачи ещё работает исполнитель: ${busy.map((b) => `«${b.title}»`).join(', ')}. Слей её, когда они закончат: тебя разбудят.`);
-    await this.forProject(p.id).land(t.executorRef);
+    if (direct) await this.mergePr(t.prUrl!, p.mergeMethod, p.ghUser);
+    else await this.forProject(p.id).land(t.executorRef!);
     team.db.update('tasks', t.id, { merged: true, executorStatus: 'merged', updatedAt: now() });
     team.emit({ type: 'task.merged', projectId: p.id, actor: by, taskId: t.id, summary: `«${t.title}» слита (${team.actorName(by)})`, payload: { ref: t.executorRef, branch: t.branch } });
     team.releaseDependents(t.id);   // what waited for this work to reach the main branch can start now

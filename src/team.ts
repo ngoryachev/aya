@@ -98,6 +98,7 @@ export class Team {
   }
   lead(projectId: string): Agent | undefined { return this.agentsByRole(projectId, 'techlead')[0]; }
   pm(projectId: string): Agent | undefined { return this.agentsByRole(projectId, 'pm')[0]; }
+  tester(projectId: string): Agent | undefined { return this.agentsByRole(projectId, 'tester')[0]; }
   actorName(a: Actor): string {
     if (a.kind === 'owner') return 'владелец';
     if (a.kind === 'system') return 'система';
@@ -216,11 +217,15 @@ export class Team {
       for (const d of this.db.all<Task>('tasks', 'base_task_id = ? AND stale_base = 1', t.id)) if (d.assigneeId) this.wake(d.assigneeId, 'base_changed', { taskId: d.id, baseTaskId: t.id }, `base:${d.id}`);
     }
     // work stacked on an accepted task has finished: the lead can merge what was waiting for it
-    if (status === 'verify' && this.project(t.projectId).mergeBy === 'techlead' && this.tasks(t.projectId).some((x) => x.status === 'done' && x.executorRef && !x.merged)) { const lead = this.lead(t.projectId); if (lead) this.wake(lead.id, 'tasks_to_land', {}, 'land'); }
+    if (status === 'verify' && this.project(t.projectId).mergeBy === 'techlead' && this.tasks(t.projectId).some((x) => x.status === 'done' && (x.executorRef || x.prUrl) && !x.merged)) { const lead = this.lead(t.projectId); if (lead) this.wake(lead.id, 'tasks_to_land', {}, 'land'); }
     // finished by the executor: the PM gathers such tasks into packages for the human testers
-    if (status === 'verify') { const pm = this.pm(t.projectId); if (pm) this.wake(pm.id, 'tasks_to_package', {}, 'package'); }
+    if (status === 'verify') {
+      // the team accepts its work itself: what a developer did directly goes to the tester, or to the lead when the team has none
+      if (this.project(t.projectId).acceptance === 'executor') { const who = this.tester(t.projectId) ?? this.lead(t.projectId); if (who) this.wake(who.id, 'tasks_to_test', {}, 'test'); }
+      else { const pm = this.pm(t.projectId); if (pm) this.wake(pm.id, 'tasks_to_package', {}, 'package'); }
+    }
     // accepted work is merged by the tech lead when the owner delegated merging
-    if (status === 'done' && t.executorRef && !t.merged && this.project(t.projectId).mergeBy === 'techlead') { const lead = this.lead(t.projectId); if (lead) this.wake(lead.id, 'tasks_to_land', {}, 'land'); }
+    if (status === 'done' && (t.executorRef || t.prUrl) && !t.merged && this.project(t.projectId).mergeBy === 'techlead') { const lead = this.lead(t.projectId); if (lead) this.wake(lead.id, 'tasks_to_land', {}, 'land'); }
     if (status === 'blocked') { const lead = this.lead(t.projectId); if (lead && lead.id !== by.id) this.wake(lead.id, 'task_blocked', { taskId: t.id, note }, `blocked:${t.id}`); this.tellPm(t.projectId, 'task_blocked', { taskId: t.id, note }, `blocked:${t.id}`, by); }
     return this.task(t.id);
   }

@@ -8,6 +8,7 @@ import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import { CLASS_TITLES, DECISION_CLASSES, TASK_STATUSES, type Agent, type AgentRun, type Package, type Project, type Role, type Wakeup } from './types.js';
 import { OWNER, TeamError, type Team } from './team.js';
+import { newId, now } from './db.js';
 import { MockTracker } from './gateway.js';
 import { builtinPrompt, createPersona, createProject } from './seed.js';
 import { REVERT_REASONS, type Setup } from './knowledge.js';
@@ -123,7 +124,7 @@ export function createHttpApp(team: Team, runtime: Runtime) {
     return c.json(createProject(team, b), 201);
   });
   app.patch('/api/projects/:id', async (c) => {
-    const b = z.object({ status: z.enum(['active', 'paused']).optional(), mergeBy: z.enum(['owner', 'techlead']).optional(), signature: z.enum(['full', 'role', 'none']).optional(), acceptance: z.enum(['people', 'executor']).optional(), repos: z.array(z.object({ name: z.string().min(1), path: z.string().min(1), baseBranch: z.string().nullable().optional() })).optional(), name: z.string().trim().min(1).optional(), goal: z.string().optional(), memory: z.string().optional(), repoPath: z.string().nullable().optional(), baseBranch: z.string().nullable().optional(), ghUser: z.string().nullable().optional(), budgetUsd: z.number().positive().nullable().optional(), pipeline: z.string().nullable().optional(), trackerProject: z.string().nullable().optional(), policy: z.object({ denyPatterns: z.array(z.string()), maxChars: z.number().int().positive(), allowCode: z.boolean() }).optional() }).parse(await c.req.json());
+    const b = z.object({ status: z.enum(['active', 'paused']).optional(), mergeBy: z.enum(['owner', 'techlead']).optional(), signature: z.enum(['full', 'role', 'none']).optional(), acceptance: z.enum(['people', 'executor']).optional(), mergeMethod: z.enum(['merge', 'squash', 'rebase']).optional(), repos: z.array(z.object({ name: z.string().min(1), path: z.string().min(1), baseBranch: z.string().nullable().optional() })).optional(), name: z.string().trim().min(1).optional(), goal: z.string().optional(), memory: z.string().optional(), repoPath: z.string().nullable().optional(), baseBranch: z.string().nullable().optional(), ghUser: z.string().nullable().optional(), budgetUsd: z.number().positive().nullable().optional(), pipeline: z.string().nullable().optional(), trackerProject: z.string().nullable().optional(), policy: z.object({ denyPatterns: z.array(z.string()), maxChars: z.number().int().positive(), allowCode: z.boolean() }).optional() }).parse(await c.req.json());
     const p = team.project(c.req.param('id'));
     if (b.repoPath && !fs.existsSync(b.repoPath)) throw new TeamError(`каталог ${b.repoPath} не найден`);
     const { status, repos, ...rest } = b;
@@ -152,6 +153,16 @@ export function createHttpApp(team: Team, runtime: Runtime) {
     if (status === 'paused') { team.setAgentStatus(a.id, 'paused'); runtime.interrupt(a.id); }
     if (status === 'idle' && a.status === 'paused') team.setAgentStatus(a.id, 'idle');
     return c.json(team.agent(a.id));
+  });
+  app.post('/api/agents', async (c) => {
+    const b = z.object({ projectId: z.string(), alias: z.string().trim().min(1), role: z.string(), reportsTo: z.string().nullable().optional() }).parse(await c.req.json());
+    const p = team.project(b.projectId); const role = team.db.one<Role>('roles', 'name = ?', b.role); if (!role) throw new TeamError(`роль ${b.role} не найдена`);
+    if (team.agents(p.id).some((x) => x.alias === b.alias)) throw new TeamError(`в команде уже есть ${b.alias}`);
+    if (b.reportsTo && team.agent(b.reportsTo).projectId !== p.id) throw new TeamError('начальник из другого проекта');
+    const a: Agent = { id: newId('a'), alias: b.alias, roleId: role.id, projectId: p.id, nodeId: 'local', reportsTo: b.reportsTo ?? null, model: null, status: 'idle', sessionId: null, memory: '', createdAt: now() };
+    team.db.insert('agents', a);
+    team.emit({ type: 'agent.created', projectId: p.id, actor: OWNER, summary: `${a.alias}, ${role.title}`, payload: { agentId: a.id, role: role.name } });
+    return c.json(a, 201);
   });
   app.post('/api/agents/:id/interrupt', (c) => { const a = team.agent(c.req.param('id')); runtime.interrupt(a.id); team.emit({ type: 'intervention.interrupt', projectId: a.projectId, actor: OWNER, summary: `Владелец прервал ход ${a.alias}`, payload: { agentId: a.id } }); return c.json({ ok: true }); });
   app.post('/api/agents/:id/note', async (c) => {

@@ -89,7 +89,8 @@ function render() {
     p ? h('button', { onclick: () => act('PATCH', `/projects/${p.id}`, { status: p.status === 'active' ? 'paused' : 'active' }) }, p.status === 'active' ? 'Пауза' : 'Возобновить') : null,
     h('span', { class: 'spacer' }),
     p ? h('label', { class: 'inline' }, 'Сливает:', h('select', { onchange: (e) => act('PATCH', `/projects/${p.id}`, { mergeBy: e.target.value }, 'Изменено') }, h('option', { value: 'owner', selected: p.mergeBy === 'owner' }, 'я сам'), h('option', { value: 'techlead', selected: p.mergeBy === 'techlead' }, 'техлид'))) : null,
-    p ? h('label', { class: 'inline', title: 'Кто принимает готовую работу: люди-тестировщики через пакет от ПМа, или хватает проверки самого исполнителя' }, 'Приёмка:', h('select', { onchange: (e) => act('PATCH', `/projects/${p.id}`, { acceptance: e.target.value }, 'Изменено') }, [['people', 'тестировщики'], ['executor', 'исполнитель']].map(([v, t]) => h('option', { value: v, selected: p.acceptance === v }, t)))) : null,
+    p ? h('label', { class: 'inline', title: 'Кто принимает готовую работу. Люди: ПМ передаёт пакет тестировщикам. Сама команда: работе исполнителя хватает его фазы тестов, а то, что разработчик сделал сам, проверяет агент-тестировщик' }, 'Приёмка:', h('select', { onchange: (e) => act('PATCH', `/projects/${p.id}`, { acceptance: e.target.value }, 'Изменено') }, [['people', 'люди'], ['executor', 'сама команда']].map(([v, t]) => h('option', { value: v, selected: p.acceptance === v }, t)))) : null,
+    p ? h('label', { class: 'inline', title: 'Как сливается PR, который разработчик открыл сам, без исполнителя' }, 'Способ слияния:', h('select', { onchange: (e) => act('PATCH', `/projects/${p.id}`, { mergeMethod: e.target.value }, 'Изменено') }, [['rebase', 'rebase'], ['squash', 'squash'], ['merge', 'merge']].map(([v, t]) => h('option', { value: v, selected: p.mergeMethod === v }, t)))) : null,
     p ? h('label', { class: 'inline', title: 'Что шлюз ставит перед сообщением агента человеку и перед комментарием в трекере' }, 'Подпись:', h('select', { onchange: (e) => act('PATCH', `/projects/${p.id}`, { signature: e.target.value }, 'Изменено') }, [['full', 'имя и роль'], ['role', 'только роль'], ['none', 'без подписи']].map(([v, t]) => h('option', { value: v, selected: p.signature === v }, t)))) : null,
     p ? h('button', { onclick: () => act('POST', '/sync', {}, 'Сверено с исполнителем') }, 'Сверить с исполнителем') : null,
     h('button', { onclick: () => { route = 'new'; render(); } }, 'Новый проект'),
@@ -185,6 +186,7 @@ const VIEWS = {
   team() {
     const tree = (boss, depth) => S.agents.filter((a) => (a.reportsTo || null) === boss).map((a) => [agentCard(a, depth), tree(a.id, depth + 1)]);
     return [h('h1', {}, 'Команда'), ...section('Агенты', S.agents.length, h('p', { class: 'muted small' }, 'Вложенность показывает подчинение. Наверху владелец.'), tree(null, 0)),
+      h('details', {}, h('summary', {}, 'Добавить агента'), agentForm()),
       ...section('Роли', S.roles.length, h('p', { class: 'muted small' }, 'Роль общая для всех проектов: её текст и память получает каждый агент этой роли.'), S.roles.map(roleCard)),
       ...section('Расписания', S.schedules.length, h('p', { class: 'muted small' }, 'Агент спит, пока его не разбудит событие. Расписание будит его по часам с твоим поручением. Время местное для машины, где работает сервис.'), S.schedules.map(scheduleCard), h('details', {}, h('summary', {}, 'Добавить расписание'), scheduleForm())),
       ...section('Люди', S.personas.length, S.personas.map(personaCard), h('details', {}, h('summary', {}, 'Добавить человека'), personaForm(null)))];
@@ -336,7 +338,7 @@ function taskNode(t) {
   const cps = S.checkpoints.filter((c) => c.taskId === t.id && (c.status === 'open' || c.status === 'proposed'));
   return [h('div', { class: 'card' }, h('div', { class: 'row top' }, h('div', { class: 'grow' }, h('b', {}, t.title), ' ', h('span', { class: `chip ${STATUS_CHIP[t.status] || ''}` }, STATUS_RU[t.status]), t.status === 'open' && !t.ready ? h('span', { class: 'chip', style: 'margin-left:4px' }, 'ждёт зависимости') : null,
       t.externalKey ? h('span', { class: 'chip acc', style: 'margin-left:4px' }, t.externalKey) : null, t.takenOver ? h('span', { class: 'chip warn', style: 'margin-left:4px' }, 'забрал владелец') : null, t.staleBase ? h('span', { class: 'chip bad', style: 'margin-left:4px' }, 'базовая ветка изменилась') : null, t.merged ? h('span', { class: 'chip ok', style: 'margin-left:4px' }, 'слита') : null),
-      status, assignee, t.executorRef && !t.merged && (t.status === 'verify' || t.status === 'done') ? h('button', { onclick: () => act('POST', `/tasks/${t.id}/land`, {}, 'Слито') }, 'Слить') : null,
+      status, assignee, (t.executorRef || t.prUrl) && !t.merged && (t.status === 'verify' || t.status === 'done') ? h('button', { onclick: () => act('POST', `/tasks/${t.id}/land`, {}, 'Слито') }, 'Слить') : null,
       !t.takenOver ? h('button', { onclick: () => act('PATCH', `/tasks/${t.id}`, { takeOver: true }, 'Задача у тебя') }, 'Забрать себе') : null),
     t.description ? h('details', {}, h('summary', {}, 'Описание'), h('div', { class: 'pre' }, t.description)) : null,
     h('div', { class: 'small muted', style: 'margin-top:6px' }, [
@@ -410,6 +412,13 @@ function scheduleForm() {
   return h('div', { class: 'card' }, h('div', { class: 'row' }, field('Кому', who), h('div', { class: 'grow' }, field('Название', title))), field('Поручение', text),
     h('div', { class: 'row' }, field('Каждые N минут', every), field('или в это время', at), field('по дням недели (1 — понедельник)', days)),
     h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: () => act('POST', '/schedules', { agentId: who.value, title: title.value, text: text.value, everyMinutes: every.value ? Number(every.value) : null, at: at.value.trim() || null, days: days.value.trim() ? days.value.split(',').map((x) => Number(x.trim())) : null }, 'Расписание создано') }, 'Создать')));
+}
+
+function agentForm() {
+  const alias = watch(h('input', { type: 'text', placeholder: 'Имя' })); const r = h('select', {}, S.roles.map((x) => h('option', { value: x.name }, x.title)));
+  const boss = h('select', {}, h('option', { value: '' }, 'владельцу'), S.agents.map((a) => h('option', { value: a.id }, a.alias)));
+  return h('div', { class: 'card row' }, field('Имя', alias), field('Роль', r), field('Подчиняется', boss),
+    h('button', { class: 'primary', onclick: () => alias.value.trim() && act('POST', '/agents', { projectId: S.projectId, alias: alias.value.trim(), role: r.value, reportsTo: boss.value || null }, 'Агент добавлен') }, 'Добавить'));
 }
 
 function agentCard(a, depth) {
