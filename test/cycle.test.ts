@@ -261,6 +261,20 @@ describe('style lessons', () => {
 });
 
 describe('gateway', () => {
+  it('signs outgoing messages the way the project asks: alias and role, role only, or nothing', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!;
+    c.team.gateway.setContact(pm.id, expert.id, 'approved');
+    const send = async (signature: Project['signature']) => {
+      c.db.update('projects', project.id, { signature });
+      const m = await c.team.gateway.submit({ agentId: pm.id, personaId: expert.id, kind: 'question', text: 'Привет.' });
+      return (m.status === 'sent' ? m : await c.team.gateway.approve(m.id)).finalText;
+    };
+    expect(await send('full')).toBe('[Майя · ПМ] Привет.');
+    expect(await send('role')).toBe('[ПМ] Привет.');
+    expect(await send('none')).toBe('Привет.');
+  });
+
   it('stops secrets and code at the border', async () => {
     start(); await c.runtime.settle();
     const dev = c.team.agentByAlias(project.id, 'Даша');

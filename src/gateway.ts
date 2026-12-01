@@ -279,10 +279,12 @@ export class Gateway {
     const { team } = this; const m = this.message(id);
     if (m.kind === 'read') { await this.performRead(m.id, text, true); return this.message(m.id); }
     const agent = m.agentId ? team.agent(m.agentId) : null;
-    const signed = agent ? `[${agent.alias} · ${team.role(agent.roleId).title}] ${text}` : text;
+    const mode = m.projectId ? team.project(m.projectId).signature : 'full';
+    const sign = (body: string) => (!agent || mode === 'none' ? body : `[${mode === 'role' ? '' : `${agent.alias} · `}${team.role(agent.roleId).title}] ${body}`);
+    const signed = sign(text);
     let externalId: string | null = null; let threadId = m.threadId;
     if (m.action?.type === 'tracker_update') {
-      await this.tracker.update(m.action.key, { status: m.action.status, comment: m.action.comment ? (agent ? `[${agent.alias} · ${team.role(agent.roleId).title}] ${m.action.comment}` : m.action.comment) : undefined, author: agent?.alias });
+      await this.tracker.update(m.action.key, { status: m.action.status, comment: m.action.comment ? sign(m.action.comment) : undefined, author: agent?.alias });
     } else {
       const persona = team.persona(m.personaId!);
       const channel = this.channels.get(m.channel);
