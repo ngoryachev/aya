@@ -34,7 +34,7 @@ function taskView(team: Team, t: Task) {
   return {
     id: t.id, title: t.title, status: t.status, ready: team.isReady(t), assignee: t.assigneeId ? team.agent(t.assigneeId).alias : null, priority: t.priority,
     parent: t.parentId, depends_on: team.deps(t.id), external_key: t.externalKey, executor: t.executorRef ? { ref: t.executorRef, status: t.executorStatus } : null,
-    pr_url: t.prUrl, merged: t.merged || undefined, branch: t.branch ?? undefined, stacked_on: t.baseTaskId ?? undefined, base_moved: t.staleBase || undefined, intake: t.intake, package: t.packageId, taken_over_by_owner: t.takenOver || undefined,
+    pr_url: t.prUrl, repo: t.repo ?? undefined, merged: t.merged || undefined, branch: t.branch ?? undefined, stacked_on: t.baseTaskId ?? undefined, base_moved: t.staleBase || undefined, intake: t.intake, package: t.packageId, taken_over_by_owner: t.takenOver || undefined,
   };
 }
 
@@ -172,14 +172,15 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'task_submit', description: 'Сдать задачу, которую ты сделал сам в своей рабочей копии: ветка запушена, PR открыт. Задача уходит на приёмку.',
-    schema: { task_id: z.string(), branch: z.string().min(1).describe('Запушенная ветка с работой'), pr_url: z.string().url().describe('Ссылка на открытый PR'), summary: z.string().min(10).describe('Что было не так, что изменено, как проверено, чего не проверял') },
+    schema: { task_id: z.string(), branch: z.string().min(1).describe('Запушенная ветка с работой'), pr_url: z.string().url().describe('Ссылка на открытый PR'), repo: z.string().optional().describe('Имя репозитория, если в проекте их несколько'), summary: z.string().min(10).describe('Что было не так, что изменено, как проверено, чего не проверял') },
     handler: (ctx, a) => {
       const { team, agent } = ctx; const t = team.task(a.task_id);
       if (t.takenOver) throw new TeamError('задачу забрал владелец, не трогай её');
       if (t.assigneeId !== agent.id) throw new TeamError('сдать можно только свою задачу');
       if (t.executorRef && !['failed', 'aborted', 'closed'].includes(t.executorStatus ?? '')) throw new TeamError('эта задача у исполнителя: сдаёт он');
       if (t.status !== 'in_progress' && t.status !== 'open' && t.status !== 'blocked') throw new TeamError(`задача в статусе ${t.status}: сдавать нечего`);
-      team.db.update('tasks', t.id, { branch: a.branch, prUrl: a.pr_url, executorRef: null, executorStatus: 'direct', staleBase: false });
+      const p = team.project(t.projectId); const repo = team.repos(p).length > 1 ? team.repoFor(p, a.repo ?? t.repo).name : t.repo;
+      team.db.update('tasks', t.id, { branch: a.branch, prUrl: a.pr_url, repo, executorRef: null, executorStatus: 'direct', staleBase: false });
       team.emit({ type: 'task.submitted', projectId: t.projectId, actor: actorOf(ctx), taskId: t.id, summary: `${agent.alias} сдал(а) «${t.title}»: ${a.pr_url}`, payload: { branch: a.branch, prUrl: a.pr_url, summary: a.summary } });
       team.setTaskStatus(t.id, 'verify', actorOf(ctx), 'сдано разработчиком');
       return { task_id: t.id, status: 'verify', next: 'Сдано. Заверши ход: приёмку ведут ПМ и тестировщики.' };
@@ -227,8 +228,8 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'executor_start', description: 'Передать задачу исполнителю (он пишет код, тестирует и открывает PR). Только после пройденного входного контроля. Если прошлый запуск исполнителя упал или был прерван, этот вызов запускает его заново. prompt: полная постановка для исполнителя, с учётом принятых решений.',
-    schema: { task_id: z.string(), prompt: z.string(), pipeline: z.string().optional() },
-    handler: async ({ team, agent }, a) => { const t = team.task(a.task_id); if (t.assigneeId !== agent.id) throw new TeamError('задача назначена не тебе'); return { task: taskView(team, await team.exec.start(a.task_id, agent.id, a.prompt, a.pipeline)), next: 'Исполнитель работает. Заверши ход: тебя разбудят, когда он закончит.' }; },
+    schema: { task_id: z.string(), prompt: z.string(), pipeline: z.string().optional(), repo: z.string().optional().describe('Имя репозитория, если в проекте их несколько') },
+    handler: async ({ team, agent }, a) => { const t = team.task(a.task_id); if (t.assigneeId !== agent.id) throw new TeamError('задача назначена не тебе'); return { task: taskView(team, await team.exec.start(a.task_id, agent.id, a.prompt, a.pipeline, a.repo)), next: 'Исполнитель работает. Заверши ход: тебя разбудят, когда он закончит.' }; },
   },
   {
     name: 'executor_rework', description: 'Вернуть уже сделанную задачу исполнителю на доработку, сохранив сделанное: дефекты от тестировщиков, замечания, или базовая ветка изменилась (base_moved). text: что именно исправить.',

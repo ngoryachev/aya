@@ -14,8 +14,8 @@ let tmp: string;
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.test', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.test' } }).trim();
 
 /** A remote with `main` and a long-running branch, and the local checkout of it the project points at. */
-function repo() {
-  const remote = path.join(tmp, 'remote.git'); const local = path.join(tmp, 'local');
+function repo(name = '') {
+  const remote = path.join(tmp, `remote${name}.git`); const local = path.join(tmp, `local${name}`);
   fs.mkdirSync(remote); git(remote, 'init', '--bare', '-b', 'main');
   git(tmp, 'clone', remote, local);
   fs.writeFileSync(path.join(local, 'a.txt'), 'main\n'); git(local, 'add', '.'); git(local, 'commit', '-m', 'one'); git(local, 'push', 'origin', 'HEAD:main');
@@ -28,6 +28,48 @@ beforeEach(() => { tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aya-ws-')); });
 afterEach(() => { fs.rmSync(tmp, { recursive: true, force: true }); });
 
 describe('working copies', () => {
+  it('gives an agent a copy of every repository of the project, and moves the one it already had', async () => {
+    const one = repo(); const two = repo('-two');
+    const c = makeTeam();
+    const project = createProject(c.team, { name: 'Код', goal: 'цель', repoPath: one.local, executor: 'fake', baseBranch: 'feature/mvp', start: false });
+    const ws = new Workspaces(path.join(tmp, 'home'));
+    const dev = c.team.agents(project.id).find((a) => c.team.role(a.roleId).name === 'developer')!;
+    const single = (await ws.prepare(project, dev, true, c.team.repos(project)))!;
+    expect(single.copies).toEqual([{ name: 'local', path: single.path }]);
+    fs.writeFileSync(path.join(single.path, 'wip.txt'), 'half done');
+
+    expect(() => c.team.setRepos(project.id, [{ name: 'app', path: one.local }, { name: 'app', path: two.local }])).toThrow(/дважды/);
+    expect(() => c.team.setRepos(project.id, [{ name: 'app', path: path.join(tmp, 'nowhere') }])).toThrow(/нет репозитория/);
+    const now = c.team.setRepos(project.id, [{ name: 'app', path: one.local, baseBranch: 'feature/mvp' }, { name: 'tool', path: two.local }]);
+    expect(now).toMatchObject({ repoPath: one.local, baseBranch: 'feature/mvp' });
+    const w = (await ws.prepare(now, dev, true, c.team.repos(now)))!;
+    expect(w.copies.map((x) => x.name)).toEqual(['app', 'tool']);
+    expect(w.copies.every((x) => path.dirname(x.path) === w.path)).toBe(true);
+    expect(fs.readFileSync(path.join(w.path, 'app', 'wip.txt'), 'utf8')).toBe('half done');   // unfinished work came along
+    expect(fs.existsSync(single.path)).toBe(false);
+    expect(fs.readFileSync(path.join(w.path, 'app', 'a.txt'), 'utf8')).toBe('mvp\n');
+    expect(fs.readFileSync(path.join(w.path, 'tool', 'a.txt'), 'utf8')).toBe('main\n');
+    expect(git(path.join(w.path, 'tool'), 'remote', 'get-url', 'origin')).toBe(two.remote);
+    expect(w.deny).toContain('Bash(git push origin feature/mvp)');
+    expect((await ws.prepare(now, dev, true, c.team.repos(now)))!.path).toBe(w.path);
+
+    // the prompt names the repositories, and code work has to say which one it is for
+    const text = c.runtime.systemPrompt(dev, c.team.role(dev.roleId), now);
+    expect(c.team.repoFor(now, 'tool').path).toBe(two.local);
+    expect(() => c.team.repoFor(now)).toThrow(/несколько репозиториев.*app, tool/);
+    expect(() => c.team.repoFor(now, 'other')).toThrow(/нет репозитория «other»/);
+    expect(text).not.toContain('`tool/`');   // this runtime has no working copies: the list is for those that do
+
+    // the executor gets the repository the developer named, on that repository's branch
+    const t = c.team.createTask({ projectId: now.id, title: 'Починить инструмент' }, { kind: 'owner' });
+    c.team.assignTask(t.id, dev.id, { kind: 'owner' }); c.team.recordIntake(t.id, dev.id, true, []);
+    await expect(c.team.exec.start(t.id, dev.id, 'сделай')).rejects.toThrow(/несколько репозиториев/);
+    const started = await c.team.exec.start(t.id, dev.id, 'сделай', null, 'tool');
+    expect(started.repo).toBe('tool');
+    expect(c.executor.repoPaths).toEqual([two.local]);
+    expect([...c.executor.tasks.values()][0]!.baseBranch).toBeNull();
+  });
+
   it('gives each agent its own copy on the project branch and keeps unfinished work between turns', async () => {
     const { local, remote } = repo();
     const c = makeTeam();
@@ -36,15 +78,15 @@ describe('working copies', () => {
     const [dev, other] = c.team.agents(project.id).filter((a) => c.team.role(a.roleId).name === 'developer');
     const pm = c.team.pm(project.id)!;
 
-    const w = (await ws.prepare(project, dev!, true))!;
+    const w = (await ws.prepare(project, dev!, true, c.team.repos(project)))!;
     expect(fs.readFileSync(path.join(w.path, 'a.txt'), 'utf8')).toBe('mvp\n');   // the project branch, not what the local checkout is on
     expect(w.write).toBe(true);
     expect(w.env).toEqual({ GH_TOKEN: 'token-of-someone' });
     expect(w.deny).toContain('Bash(git push origin feature/mvp)');
-    const reader = (await ws.prepare(project, pm, false))!;
+    const reader = (await ws.prepare(project, pm, false, c.team.repos(project)))!;
     expect(reader.write).toBe(false);
     expect(reader.path).not.toBe(w.path);
-    expect((await ws.prepare(project, other!, true))!.path).not.toBe(w.path);
+    expect((await ws.prepare(project, other!, true, c.team.repos(project)))!.path).not.toBe(w.path);
 
     // the copy pushes to the real remote, and the token is not stored anywhere in it
     expect(git(w.path, 'remote', 'get-url', 'origin')).toBe(remote);
@@ -53,7 +95,7 @@ describe('working copies', () => {
     // unfinished work stays; new commits on the remote arrive with the next turn's fetch
     git(w.path, 'switch', '-c', 'APP-1_fix'); fs.writeFileSync(path.join(w.path, 'wip.txt'), 'half done');
     fs.writeFileSync(path.join(local, 'b.txt'), 'new\n'); git(local, 'switch', 'feature/mvp'); git(local, 'add', '.'); git(local, 'commit', '-m', 'three'); git(local, 'push', 'origin', 'feature/mvp');
-    const again = (await ws.prepare(project, dev!, true))!;
+    const again = (await ws.prepare(project, dev!, true, c.team.repos(project)))!;
     expect(again.path).toBe(w.path);
     expect(fs.readFileSync(path.join(w.path, 'wip.txt'), 'utf8')).toBe('half done');
     expect(git(w.path, 'log', '-1', '--format=%s', 'origin/feature/mvp')).toBe('three');

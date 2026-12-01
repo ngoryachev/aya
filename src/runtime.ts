@@ -127,7 +127,7 @@ export class Runtime {
     const resume = this.sessionToResume(agent);
     let workspace: Workspace | null = null;
     if (this.opts.workspaces) {
-      try { workspace = await this.opts.workspaces.prepare(project, agent, role.name === 'developer'); }
+      try { workspace = await this.opts.workspaces.prepare(project, agent, role.name === 'developer', team.repos(project)); }
       catch (e) { team.emit({ type: 'workspace.error', projectId: project.id, actor: SYSTEM, summary: `Рабочая копия для ${agent.alias} не готова: ${(e instanceof Error ? e.message : String(e)).slice(0, 300)}` }); }
     }
     const spec: RunSpec = {
@@ -173,15 +173,18 @@ export class Runtime {
   // ------------------------------------------------------------------ prompts
   systemPrompt(agent: Agent, role: Role, project: Project, withDigest = false): string {
     const { team } = this;
-    const rolePrompt = rolePromptText(role);
+    const rolePrompt = rolePromptText(role); const repos = team.repos(project);
     const boss = agent.reportsTo ? team.agent(agent.reportsTo).alias : 'владельцу';
     return [
       readPrompt('common.md'),
       `# Кто ты\n\nТы ${agent.alias}, ${role.title} в команде проекта «${project.name}». Подчиняешься: ${boss}.\n\n${role.responsibilities}`,
       rolePrompt,
       this.opts.workspaces && project.repoPath ? readPrompt(role.name === 'developer' ? 'code-write.md' : 'code-read.md') : '',
-      [`# Проект\n\nЦель: ${project.goal || 'не задана'}`, this.opts.workspaces && project.repoPath ? 'Репозиторий: у тебя своя рабочая копия, ты в ней находишься (текущий каталог).' : `Репозиторий: ${project.repoPath ?? 'не задан'} (тебе доступно чтение: Read, Glob, Grep)`,
-        project.baseBranch ? `Ветка проекта: ${project.baseBranch}. Работа начинается от неё и сливается в неё.${this.opts.workspaces ? '' : ' Файлы на диске могут быть на другой ветке: то, что ты читаешь, не обязательно совпадает с веткой проекта.'}` : '',
+      [`# Проект\n\nЦель: ${project.goal || 'не задана'}`,
+        ...(repos.length > 1 && this.opts.workspaces
+          ? [`Репозитории проекта. У тебя своя рабочая копия каждого, они лежат в подкаталогах текущего каталога:\n${repos.map((r) => `- \`${r.name}/\` — ветка проекта: ${r.baseBranch ?? 'основная ветка репозитория'}`).join('\n')}\nРабота в репозитории начинается от его ветки проекта и сливается в неё. Задача в коде относится к одному репозиторию: называй его по имени (repo) в executor_start и task_submit.`]
+          : [this.opts.workspaces && project.repoPath ? 'Репозиторий: у тебя своя рабочая копия, ты в ней находишься (текущий каталог).' : `Репозиторий: ${project.repoPath ?? 'не задан'} (тебе доступно чтение: Read, Glob, Grep)`,
+            project.baseBranch ? `Ветка проекта: ${project.baseBranch}. Работа начинается от неё и сливается в неё.${this.opts.workspaces ? '' : ' Файлы на диске могут быть на другой ветке: то, что ты читаешь, не обязательно совпадает с веткой проекта.'}` : '']),
         project.trackerProject ? `Задачи проекта в трекере компании: ${project.trackerProject} (tracker_list показывает открытые, tracker_get — задачу целиком с комментариями)` : '',
         `Исполнитель: ${project.executor}`].filter(Boolean).join('\n'),
       ((own) => (own ? `# Правила владельца для всех проектов\n\n${own}` : ''))([team.globalMemory(), team.knowledge.rules('all')].filter(Boolean).join('\n')),

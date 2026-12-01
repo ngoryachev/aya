@@ -67,7 +67,8 @@ export function createHttpApp(team: Team, runtime: Runtime) {
   // ------------------------------------------------------------------ everything the UI shows, in one read
   app.get('/api/state', (c) => {
     const { db } = team;
-    const projects = db.all<Project>('projects', '1=1 ORDER BY created_at DESC');
+    // every project shows its repositories as the team sees them, the single one of an older project included
+    const projects = db.all<Project>('projects', '1=1 ORDER BY created_at DESC').map((p) => ({ ...p, repos: team.repos(p) }));
     const projectId = c.req.query('project') || projects[0]?.id;
     // the console shows a role's text as the agents get it, and whether the owner has replaced the built-in one
     const roles = db.all<Role>('roles').map((r) => ({ ...r, promptText: rolePromptText(r), customPrompt: !r.prompt.endsWith('.md'), builtin: !!builtinPrompt(r.name) }));
@@ -122,10 +123,17 @@ export function createHttpApp(team: Team, runtime: Runtime) {
     return c.json(createProject(team, b), 201);
   });
   app.patch('/api/projects/:id', async (c) => {
-    const b = z.object({ status: z.enum(['active', 'paused']).optional(), mergeBy: z.enum(['owner', 'techlead']).optional(), signature: z.enum(['full', 'role', 'none']).optional(), name: z.string().trim().min(1).optional(), goal: z.string().optional(), memory: z.string().optional(), repoPath: z.string().nullable().optional(), baseBranch: z.string().nullable().optional(), ghUser: z.string().nullable().optional(), budgetUsd: z.number().positive().nullable().optional(), pipeline: z.string().nullable().optional(), trackerProject: z.string().nullable().optional(), policy: z.object({ denyPatterns: z.array(z.string()), maxChars: z.number().int().positive(), allowCode: z.boolean() }).optional() }).parse(await c.req.json());
+    const b = z.object({ status: z.enum(['active', 'paused']).optional(), mergeBy: z.enum(['owner', 'techlead']).optional(), signature: z.enum(['full', 'role', 'none']).optional(), repos: z.array(z.object({ name: z.string().min(1), path: z.string().min(1), baseBranch: z.string().nullable().optional() })).optional(), name: z.string().trim().min(1).optional(), goal: z.string().optional(), memory: z.string().optional(), repoPath: z.string().nullable().optional(), baseBranch: z.string().nullable().optional(), ghUser: z.string().nullable().optional(), budgetUsd: z.number().positive().nullable().optional(), pipeline: z.string().nullable().optional(), trackerProject: z.string().nullable().optional(), policy: z.object({ denyPatterns: z.array(z.string()), maxChars: z.number().int().positive(), allowCode: z.boolean() }).optional() }).parse(await c.req.json());
     const p = team.project(c.req.param('id'));
     if (b.repoPath && !fs.existsSync(b.repoPath)) throw new TeamError(`каталог ${b.repoPath} не найден`);
-    const { status, ...rest } = b;
+    const { status, repos, ...rest } = b;
+    if (repos) { team.setRepos(p.id, repos); team.tellPm(p.id, 'owner_change', { what: `репозитории проекта: ${repos.map((r) => r.name).join(', ') || 'нет'}` }, `own:${p.id}:repos`); }
+    // the single repository of an older project is edited through its own fields; in a list it is the first entry
+    else if ((rest.repoPath !== undefined || rest.baseBranch !== undefined) && p.repos.length) {
+      const [first, ...others] = p.repos;
+      if (rest.repoPath === null) throw new TeamError('репозитории проекта меняются списком (repos)');
+      team.db.update('projects', p.id, { repos: [{ ...first!, path: rest.repoPath ?? first!.path, baseBranch: rest.baseBranch === undefined ? first!.baseBranch : rest.baseBranch }, ...others] });
+    }
     if (Object.keys(rest).length) { team.db.update('projects', p.id, rest); team.emit({ type: 'project.updated', projectId: p.id, actor: OWNER, summary: `Проект изменён: ${Object.keys(rest).join(', ')}`, payload: rest }); team.tellPm(p.id, 'owner_change', { what: `настройки проекта (${Object.keys(rest).join(', ')})` }, `own:${p.id}`); }
     if (status && status !== p.status) team.setProjectStatus(p.id, status);
     return c.json(team.project(p.id));

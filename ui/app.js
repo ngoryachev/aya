@@ -126,6 +126,7 @@ const VIEWS = {
         stat(att.decisions, 'решений ждут тебя', '#decisions'), stat(att.messages, 'сообщений и контактов на одобрение', '#messages'),
         stat(S.tasks.filter((t) => t.status === 'blocked').length, 'задач заблокировано', '#tasks'), stat(S.checkpoints.filter((c) => c.status === 'open' || c.status === 'proposed').length, 'чекпоинтов исполнителя в работе'))),
       ...section('Задачи', S.tasks.length, h('div', { class: 'row' }, Object.keys(STATUS_RU).filter((s) => byStatus[s]).map((s) => h('span', { class: `chip ${STATUS_CHIP[s] || ''}` }, `${STATUS_RU[s]}: ${byStatus[s]}`)), !S.tasks.length ? empty('ПМ ещё не завёл задачи.') : null)),
+      ...section('Репозитории', p.repos.length, projectRepos(p)),
       ...section('Память проекта', null, projectMemory(p)),
       ...section('Общая память', null, globalMemory()),
       ...section('Команда', null, h('div', { class: 'row' }, S.agents.map((a) => h('span', { class: 'chip' }, h('span', { class: `dot ${a.running ? 'working' : a.status === 'paused' ? 'paused' : ''}` }), ` ${a.alias} · ${role(a.roleId).title}${a.queued.length ? ` (в очереди ${a.queued.length})` : ''}`)))),
@@ -344,6 +345,17 @@ function taskNode(t) {
       t.baseTaskId ? `Начата от ветки задачи: ${task(t.baseTaskId)?.title ?? t.baseTaskId}` : null, cps.length ? `Чекпоинт у техлида: ${cps.map((c) => c.title).join(', ')}` : null, t.obsoleteReason ? `Неактуальна: ${t.obsoleteReason}` : null,
     ].filter(Boolean).map((line) => h('div', {}, line)), t.prUrl ? h('div', {}, h('a', { href: t.prUrl, target: '_blank' }, t.prUrl)) : null)),
   kids.length ? h('div', { class: 'tree' }, kids.map(taskNode)) : null];
+}
+
+function projectRepos(p) {
+  const save = (repos, ok) => act('PATCH', `/projects/${p.id}`, { repos: repos.map((r) => ({ name: r.name, path: r.path, baseBranch: r.baseBranch || null })) }, ok);
+  const f = { name: watch(h('input', { type: 'text', placeholder: 'например, aya' })), path: watch(h('input', { type: 'text', class: 'wide', placeholder: '/путь/к/локальному/клону' })), branch: watch(h('input', { type: 'text', placeholder: 'пусто: основная ветка' })) };
+  return h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Команда делает себе клон каждого репозитория, и каждый агент получает свою рабочую копию. Когда репозиториев несколько, задача в коде относится к одному из них, по имени.'),
+    p.repos.length ? h('table', {}, h('tr', {}, h('th', {}, 'Имя'), h('th', {}, 'Локальный клон'), h('th', {}, 'Ветка проекта'), h('th', {}, '')),
+      p.repos.map((r) => h('tr', {}, h('td', {}, h('b', {}, r.name)), h('td', { class: 'small' }, r.path), h('td', {}, r.baseBranch || 'основная'),
+        h('td', {}, h('button', { onclick: () => confirm(`Отвязать репозиторий «${r.name}» от проекта? Сам репозиторий и рабочие копии агентов останутся на диске.`) && save(p.repos.filter((x) => x.name !== r.name), 'Отвязан') }, 'Отвязать'))))) : empty('Репозиториев нет: агенты работают без кода.'),
+    h('details', {}, h('summary', {}, 'Добавить репозиторий'), h('div', { class: 'row' }, field('Имя', f.name), h('div', { class: 'grow' }, field('Локальный клон', f.path)), field('Ветка проекта', f.branch)),
+      h('button', { class: 'primary', style: 'margin-top:8px', onclick: () => save([...p.repos, { name: f.name.value.trim(), path: f.path.value.trim(), baseBranch: f.branch.value.trim() }], 'Репозиторий добавлен') }, 'Добавить')));
 }
 
 function projectMemory(p) {
