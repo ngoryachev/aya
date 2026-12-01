@@ -159,6 +159,23 @@ export class SlackConnector implements Reader {
   }
 
   /** What was written in these threads after the given moments. One session reads them all; only these threads may be read. */
+  /** Puts one reaction on one message. The call runs only with exactly this conversation, message and emoji. */
+  async react(conversation: string, ts: string, emoji: string): Promise<void> {
+    if (!/^[CDG][A-Z0-9]{6,}$/.test(conversation) || !/^\d+\.\d+$/.test(ts) || !/^[a-z0-9_+-]+$/.test(emoji)) throw new Error('реакция: неверный канал, сообщение или имя эмодзи');
+    const REACT = `${SLACK}slack_add_reaction`; let done = false;
+    const gate: CanUseTool = async (toolName, input) => {
+      if (toolName !== REACT || done || input.channel_id !== conversation || input.message_ts !== ts || input.emoji !== emoji) return { behavior: 'deny', message: 'Разрешён один вызов slack_add_reaction с параметрами ровно как в задании.' };
+      done = true;
+      return { behavior: 'allow', updatedInput: input };
+    };
+    const r = await session({
+      system: 'Ты служебная утилита. Сделай ровно один вызов slack_add_reaction с параметрами из задания. Другие инструменты не вызывай. После вызова ответь одним словом: готово.',
+      prompt: `Параметры вызова в JSON:\n${JSON.stringify({ channel_id: conversation, message_ts: ts, emoji })}`,
+      allowed: [], disallowed: WRITE.filter((t) => t !== REACT), canUseTool: gate, maxTurns: 4, timeoutMs: 120_000, model: this.opts.model,
+    });
+    if (!r.calls.some((c) => c.tool === 'slack_add_reaction' && !c.isError)) throw new Error(r.error ?? 'Slack не подтвердил реакцию');
+  }
+
   async replies(threads: { threadId: string; after: string }[]): Promise<ThreadReply[]> {
     const wanted = threads.map((t) => ({ ...t, at: splitThread(t.threadId) })).filter((t): t is { threadId: string; after: string; at: { conversation: string; ts: string } } => !!t.at);
     if (!wanted.length) return [];

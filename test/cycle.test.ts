@@ -292,6 +292,34 @@ describe('gateway', () => {
     expect(await send('none')).toBe('Привет.');
   });
 
+  it('marks the review of the owner in the review channel only when the code host confirms it', async () => {
+    start(); c.db.update('projects', project.id, { reviewChannel: 'C0REVIEW01', ghUser: 'boss' });
+    const lead = c.team.lead(project.id)!; const pr = 'https://github.com/acme/app/pull/7';
+    const thread = [{ threadId: 'C0REVIEW01:100.000001', ts: '100.000001', author: 'Dev', text: 'Ready to review: <https://github.com/acme/app/pull/7|github.com/acme/app/pull/7>' }];
+    const sent: unknown[] = []; const reactions: unknown[] = [];
+    c.team.gateway.channels.set('slack', { name: 'slack', send: async (m) => { sent.push(m); thread.push({ threadId: m.threadId!, ts: '100.000002', author: 'Owner', text: m.text }); return { externalId: '100.000002', threadId: m.threadId! }; }, replies: async () => thread, react: async (...a) => { reactions.push(a); } });
+    let review: any = null; c.team.gateway.reviewOf = async () => review;
+    const mark = (ts = '100.000001', url = pr) => c.team.gateway.submitReviewMark({ agentId: lead.id, prUrl: url, slackTs: ts });
+
+    await expect(mark()).rejects.toThrow(/нет ревью владельца/);                       // the agent says so, the code host does not
+    review = { state: 'approved', url: `${pr}#pullrequestreview-55`, comments: 0 };
+    await expect(mark('100.000009')).rejects.toThrow(/нет сообщения/);
+    await expect(mark('100.000001', 'https://github.com/acme/app/pull/8')).rejects.toThrow(/не про этот PR/);
+    const first = await mark();
+    expect(first.message).toMatchObject({ status: 'pending_approval', kind: 'review_mark', draftText: `Approved: 0 comments — ${pr}#pullrequestreview-55` });
+    expect(sent).toEqual([]);                                                          // waits for the owner by default
+    await c.team.gateway.approve(first.message!.id, { text: 'что-то своё' });
+    expect(sent).toEqual([{ to: 'C0REVIEW01', text: `Approved: 0 comments — ${pr}#pullrequestreview-55`, threadId: 'C0REVIEW01:100.000001' }]);   // the text is not the editor's
+    expect(reactions).toEqual([['C0REVIEW01', '100.000001', 'white_check_mark']]);
+    expect((await mark()).already).toBe(true);                                         // the same review is not marked twice
+    // with the rule lifted it goes out by itself; comments get the other sign
+    c.team.gateway.setApprovalRule('review_mark', '*', false);
+    review = { state: 'changes_requested', url: `${pr}#pullrequestreview-56`, comments: 3 };
+    expect((await mark()).message!.status).toBe('sent');
+    expect(reactions[1]).toEqual(['C0REVIEW01', '100.000001', 'speech_balloon']);
+    expect((sent[1] as any).text).toBe(`Changes requested: 3 comments — ${pr}#pullrequestreview-56`);
+  });
+
   it('stops secrets and code at the border', async () => {
     start(); await c.runtime.settle();
     const dev = c.team.agentByAlias(project.id, 'Даша');
