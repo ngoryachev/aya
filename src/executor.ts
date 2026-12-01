@@ -25,6 +25,8 @@ export interface Executor {
   rework(ref: string, text: string): Promise<void>;
   /** Merge the finished work into the branch it was based on. Work stacked on it is moved onto that branch. */
   land(ref: string): Promise<void>;
+  /** The page of this work in the executor's own interface, for a person to open. */
+  pageUrl?(ref: string): string | null;
 }
 
 interface SdlcTask { id: string; status: string; prUrl: string | null; branch: string | null }
@@ -32,16 +34,17 @@ interface SdlcHil { id: string; kind: string; title: string; summary: string; pa
 
 export class SdlcExecutor implements Executor {
   /** `model`: forces a model for every phase of the tasks started here (sdlc's own default applies when empty). */
-  constructor(private base: string, private token: string, private model: string | null = process.env.AYA_SDLC_MODEL || null) {}
+  constructor(private base: string, private token: string, private model: string | null = process.env.AYA_SDLC_MODEL || null, private publicUrl: string | null = null) {}
+  pageUrl(ref: string) { return `${(this.publicUrl ?? this.base).replace(/\/$/, '')}/tasks/${ref}`; }
 
   /** Reads the address and the token of the local sdlc server from its config. */
   static fromLocalConfig(home = process.env.SDLC_HOME ?? path.join(os.homedir(), '.sdlc')): SdlcExecutor {
     const file = path.join(home, 'config.yaml');
     if (!fs.existsSync(file)) throw new Error(`sdlc config not found: ${file}`);
-    const cfg = YAML.parse(fs.readFileSync(file, 'utf8')) as { server?: { host?: string; port?: number; token?: string } };
+    const cfg = YAML.parse(fs.readFileSync(file, 'utf8')) as { server?: { host?: string; port?: number; token?: string; public_url?: string } };
     const host = !cfg.server?.host || cfg.server.host === '0.0.0.0' ? '127.0.0.1' : cfg.server.host;
     if (!cfg.server?.token) throw new Error('sdlc config has no server token yet: start sdlc once');
-    return new SdlcExecutor(process.env.SDLC_SERVER ?? `http://${host}:${cfg.server.port ?? 7337}`, cfg.server.token);
+    return new SdlcExecutor(process.env.SDLC_SERVER ?? `http://${host}:${cfg.server.port ?? 7337}`, cfg.server.token, undefined, cfg.server.public_url ?? null);
   }
 
   private async call<T>(method: string, p: string, body?: unknown): Promise<T> {
@@ -103,6 +106,9 @@ export class ExecutorSync {
     try { await run('gh', ['pr', 'merge', url, `--${method}`], { timeout: 120_000, env }); }
     catch (e) { throw new TeamError(`GitHub не слил PR: ${((e as { stderr?: string }).stderr || (e instanceof Error ? e.message : String(e))).trim().slice(0, 400)}`); }
   };
+
+  /** Where the owner opens the executor's side of a task, when the executor has an interface of its own. */
+  pageUrl(t: Pick<Task, 'projectId' | 'executorRef'>): string | null { try { return t.executorRef ? this.forProject(t.projectId).pageUrl?.(t.executorRef) ?? null : null; } catch { return null; } }
 
   private forProject(projectId: string): Executor {
     const p = this.team.project(projectId); const e = this.executors[p.executor];

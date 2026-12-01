@@ -233,7 +233,8 @@ const VIEWS = {
       h('p', { class: 'muted' }, 'Всё, что ты поручил агентам во всех проектах, и что они ответили. Строка раскрывается в полный ответ. Сверху то, что стоит, пока ты не решишь.'),
       h('div', { class: 'grid' }, stat(all.length, 'поручений всего'), stat(all.filter((x) => x.status === 'done').length, 'с ответом'), stat(all.filter((x) => x.status === 'running' || x.status === 'queued').length, 'в работе'),
         stat(REQ.waiting.length, 'ждёт тебя', REQ.waiting.length > 0), stat(`$${all.reduce((n, x) => n + (x.costUsd || 0), 0).toFixed(2)}`, 'стоили ответы')),
-      ...(REQ.waiting.length ? section('Ждёт тебя', REQ.waiting.length, REQ.waiting.map((w) => h('div', { class: 'card attn row' }, h('span', { class: 'chip acc' }, w.project), h('span', { class: 'chip warn' }, KIND[w.kind]), h('span', { class: 'grow' }, w.title), h('button', { onclick: () => go(w) }, 'Открыть')))) : []),
+      ...(REQ.waiting.length ? section('Ждёт тебя', REQ.waiting.length, REQ.waiting.map((w) => waitingCard(w, KIND, go))) : []),
+      ...(REQ.atExecutor.length ? section('Сейчас у исполнителя', REQ.atExecutor.length, REQ.atExecutor.map((t) => h('div', { class: 'card row' }, h('span', { class: 'chip acc' }, t.project), h('span', { class: 'chip' }, t.executorStatus || ''), h('span', { class: 'grow' }, t.title), t.executorUrl ? h('a', { href: t.executorUrl, target: '_blank', rel: 'noopener' }, 'Открыть в sdlc') : null))) : []),
       ...section('Поручения и ответы', shown.length,
         h('div', { class: 'row' }, [['', `Все (${all.length})`], ...projects.map(([id, name]) => [id, `${name} (${all.filter((x) => x.projectId === id).length})`])].map(([id, label]) => h('button', { class: id === reqProject ? 'primary' : '', onclick: () => { reqProject = id; render(); } }, label))),
         shown.length ? shown.map((x) => { const [label, chip] = L[x.status] || [x.status, '']; const ask = x.text.replace(/^\s*(Задача от владельца|Ответ владельца|Решение владельца)[^.:]*[.:]\s*/, '');
@@ -483,6 +484,35 @@ function personaCard(p) {
 
 // ------------------------------------------------------------------ live updates
 let REQ = null; let reqProject = ''; const reqOpen = new Set();
+/** Does something from the dashboard and shows the result there: the page stays where the owner is. */
+async function actHere(method, path, body, okText) { await api(method, path, body); if (okText) toast(okText); REQ = await api('GET', '/assignments'); await load(true); }
+
+/** One thing that waits for the owner, with what can be done about it right here. */
+function waitingCard(w, KIND, go) {
+  const head = h('div', { class: 'row' }, h('span', { class: 'chip acc' }, w.project), h('span', { class: 'chip warn' }, KIND[w.kind]), w.by ? h('span', { class: 'muted small' }, w.kind === 'message' ? `${w.by} → ${w.to}` : `предлагает ${w.by}`) : null, h('span', { class: 'grow' }),
+    w.executorUrl ? h('a', { href: w.executorUrl, target: '_blank', rel: 'noopener', class: 'small' }, 'Открыть в sdlc') : null, w.prUrl ? h('a', { href: w.prUrl, target: '_blank', rel: 'noopener', class: 'small' }, 'PR') : null,
+    h('button', { onclick: () => go(w) }, 'Подробно'));
+  if (w.kind === 'decision') {
+    const comment = watch(h('input', { type: 'text', class: 'wide', placeholder: 'Комментарий к решению (необязательно)' }));
+    const choose = (key) => actHere('POST', `/decisions/${w.id}/${w.status === 'candidate' ? 'classify' : 'override'}`, w.status === 'candidate' ? { pivotal: w.proposedPivotal, decider: { kind: 'owner' }, chosen: key, comment: comment.value || undefined } : { chosen: key, comment: comment.value || undefined }, `Решено: ${key}`);
+    return h('div', { class: 'card attn' }, head, h('div', { style: 'margin-top:6px' }, h('b', {}, w.title)),
+      w.context ? h('details', {}, h('summary', {}, 'Суть вопроса'), md(w.context), w.rationale ? h('p', { class: 'small muted' }, `Обоснование рекомендации: ${w.rationale}`) : null) : null,
+      h('div', { style: 'margin-top:8px;display:flex;flex-direction:column;gap:6px' }, w.options.map((o) => h('div', { class: 'row' }, h('button', { class: o.key === w.recommendation ? 'primary' : '', onclick: () => choose(o.key) }, `Выбрать ${o.key}`), h('div', { class: 'grow' }, o.label, o.key === w.recommendation ? h('span', { class: 'chip ok', style: 'margin-left:6px' }, 'рекомендация') : null, o.consequences ? h('div', { class: 'small muted' }, o.consequences) : null)))),
+      h('div', { class: 'row', style: 'margin-top:8px' }, h('div', { class: 'grow' }, comment),
+        w.status === 'candidate' && w.proposedDecider.kind !== 'owner' ? h('button', { title: 'Принять оценку агента: решение примет тот, кого он назвал', onclick: () => actHere('POST', `/decisions/${w.id}/classify`, { pivotal: w.proposedPivotal, decider: w.proposedDecider }, 'Передано') }, `Пусть решает ${w.proposedDeciderName}`) : null));
+  }
+  if (w.kind === 'message') {
+    const reason = watch(h('input', { type: 'text', class: 'wide', placeholder: 'Причина, если отклоняешь' }));
+    return h('div', { class: 'card attn' }, head, h('div', { class: 'quote pre' }, w.draft),
+      h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: () => actHere('POST', `/messages/${w.id}/approve`, {}, 'Отправлено') }, 'Одобрить как есть'), h('div', { class: 'grow' }, reason),
+        h('button', { onclick: () => (reason.value.trim() ? actHere('POST', `/messages/${w.id}/reject`, { reason: reason.value.trim() }, 'Отклонено') : toast('Напиши причину')) }, 'Отклонить')),
+      h('p', { class: 'small muted' }, 'Поправить текст перед отправкой и сохранить урок стиля можно в «Подробно».'));
+  }
+  return h('div', { class: 'card attn' }, head, h('div', { style: 'margin-top:6px' }, `Контакт: ${w.title}`),
+    h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: () => actHere('POST', '/contacts', { agentId: w.agentId, personaId: w.personaId, status: 'approved' }, 'Контакт утверждён') }, 'Утвердить'),
+      h('button', { onclick: () => actHere('POST', '/contacts', { agentId: w.agentId, personaId: w.personaId, status: 'denied' }, 'Контакт отклонён') }, 'Отклонить')));
+}
+
 async function loadRequests() { REQ = await api('GET', '/assignments'); if (route === 'inbox') render(); }
 
 /** An agent's answer as the agent laid it out: headings, lists, tables, bold and code. Built node by node: nothing in the text is treated as markup of the page. */

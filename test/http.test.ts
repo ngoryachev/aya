@@ -91,6 +91,20 @@ describe('http', () => {
     expect(team.events({ projectId: p.id }).some((e) => e.type === 'assignment.answered')).toBe(true);
   });
 
+  it('lists what waits for the owner in any project with what to decide', async () => {
+    const { call, team, runtime } = setup();
+    const p = (await call('POST', '/projects', { name: 'Демо', goal: 'цель', executor: 'fake' })).json;
+    await runtime.settle();
+    const lead = team.lead(p.id)!;
+    const d = team.decisions.propose({ projectId: p.id, agentId: lead.id, title: 'От какой ветки делать фикс', context: 'Есть два пути.', options: [{ key: 'A', label: 'от develop' }, { key: 'B', label: 'от релизной' }], recommendation: 'A', rationale: 'не срочно', klass: 'process', reversible: true, importance: 'low', confidence: 0.8, proposedPivotal: false, proposedDecider: { kind: 'owner' } });
+    const [w] = (await call('GET', '/assignments')).json.waiting.filter((x: any) => x.id === d.id);
+    expect(w).toMatchObject({ kind: 'decision', project: 'Демо', status: 'candidate', recommendation: 'A', by: lead.alias, proposedDeciderName: 'владелец' });
+    expect(w.options.map((o: any) => o.key)).toEqual(['A', 'B']);
+    // the owner answers from the dashboard: one call, and nothing waits any more
+    expect((await call('POST', `/decisions/${d.id}/classify`, { pivotal: false, decider: { kind: 'owner' }, chosen: 'B' })).json).toMatchObject({ status: 'resolved', chosen: 'B' });
+    expect((await call('GET', '/assignments')).json.waiting.some((x: any) => x.id === d.id)).toBe(false);
+  });
+
   it('pauses an agent and holds its work', async () => {
     const { call, team, runtime, runner } = setup();
     let turns = 0; runner.scripts = { pm: async () => { turns++; } };

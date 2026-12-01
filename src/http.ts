@@ -6,7 +6,7 @@ import { Hono } from 'hono';
 import { getCookie, setCookie } from 'hono/cookie';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
-import { CLASS_TITLES, DECISION_CLASSES, TASK_STATUSES, type Agent, type AgentRun, type Package, type Project, type Role, type Wakeup } from './types.js';
+import { CLASS_TITLES, DECISION_CLASSES, TASK_STATUSES, type Agent, type AgentRun, type Package, type Project, type Role, type Task, type Wakeup } from './types.js';
 import { OWNER, TeamError, type Team } from './team.js';
 import { newId, now } from './db.js';
 import { MockTracker } from './gateway.js';
@@ -78,11 +78,18 @@ export function createHttpApp(team: Team, runtime: Runtime) {
     const name = (id: string) => projects.find((p) => p.id === id)?.name ?? '';
     // what stands still until the owner acts, in any project
     const waiting = [
-      ...projects.flatMap((p) => team.decisions.list(p.id).filter((d) => d.status === 'candidate' || (d.status === 'awaiting' && d.decider?.kind === 'owner')).map((d) => ({ projectId: p.id, project: p.name, kind: 'decision' as const, page: 'decisions', title: d.title, at: d.createdAt }))),
-      ...projects.flatMap((p) => team.gateway.messages(p.id, 'pending_approval').map((m) => ({ projectId: p.id, project: p.name, kind: 'message' as const, page: 'messages', title: m.draftText.replace(/\s+/g, ' ').slice(0, 200), at: m.createdAt }))),
-      ...team.gateway.contacts().filter((x) => x.status === 'pending').map((x) => { const a = all.find((y) => y.id === x.agentId); return a ? { projectId: a.projectId, project: name(a.projectId), kind: 'contact' as const, page: 'messages', title: `${a.alias} → ${team.persona(x.personaId).name}`, at: x.createdAt } : null; }).filter((x): x is NonNullable<typeof x> => !!x),
+      ...projects.flatMap((p) => team.decisions.list(p.id).filter((d) => d.status === 'candidate' || (d.status === 'awaiting' && d.decider?.kind === 'owner')).map((d) => { const t = d.taskId ? db.get<Task>('tasks', d.taskId) : undefined; return {
+        projectId: p.id, project: p.name, kind: 'decision' as const, page: 'decisions', id: d.id, title: d.title, at: d.createdAt, status: d.status,
+        by: all.find((a) => a.id === d.agentId)?.alias ?? '', context: d.context, rationale: d.rationale, options: d.options, recommendation: d.recommendation,
+        proposedPivotal: d.proposedPivotal, proposedDecider: d.proposedDecider, proposedDeciderName: d.proposedDecider.kind === 'self' ? all.find((a) => a.id === d.agentId)?.alias ?? 'агент' : d.proposedDecider.kind === 'agent' ? all.find((a) => a.id === d.proposedDecider.id)?.alias ?? 'агент' : d.proposedDecider.kind === 'persona' && d.proposedDecider.id ? team.persona(d.proposedDecider.id).name : 'владелец',
+        executorUrl: t ? team.exec.pageUrl(t) : null, prUrl: t?.prUrl ?? null }; })),
+      ...projects.flatMap((p) => team.gateway.messages(p.id, 'pending_approval').map((m) => ({ projectId: p.id, project: p.name, kind: 'message' as const, page: 'messages', id: m.id, at: m.createdAt, title: m.draftText.replace(/\s+/g, ' ').slice(0, 200), draft: m.draftText,
+        by: all.find((a) => a.id === m.agentId)?.alias ?? '', to: m.action ? `трекер ${m.action.key}` : m.kind === 'read' ? 'чтение Slack' : m.personaId ? team.persona(m.personaId).name : '' }))),
+      ...team.gateway.contacts().filter((x) => x.status === 'pending').map((x) => { const a = all.find((y) => y.id === x.agentId); return a ? { projectId: a.projectId, project: name(a.projectId), kind: 'contact' as const, page: 'messages', agentId: x.agentId, personaId: x.personaId, title: `${a.alias} → ${team.persona(x.personaId).name}`, at: x.createdAt } : null; }).filter((x): x is NonNullable<typeof x> => !!x),
     ];
-    return c.json({ exportedAt: new Date().toISOString(), waiting, assignments: assignmentsOf(all).map((x) => { const a = all.find((y) => y.id === x.agentId)!; return { ...x, agent: a.alias, role: team.role(a.roleId).title, projectId: a.projectId, project: name(a.projectId) }; }) });
+    return c.json({ exportedAt: new Date().toISOString(), waiting, assignments: assignmentsOf(all).map((x) => { const a = all.find((y) => y.id === x.agentId)!; return { ...x, agent: a.alias, role: team.role(a.roleId).title, projectId: a.projectId, project: name(a.projectId) }; }),
+      // work that is with the executor right now: the owner may want to look at it there
+      atExecutor: db.all<Task>('tasks', "executor_ref IS NOT NULL AND status = 'in_progress'").map((t) => ({ projectId: t.projectId, project: name(t.projectId), taskId: t.id, title: t.title, executorStatus: t.executorStatus, executorUrl: team.exec.pageUrl(t) })) });
   });
 
   app.get('/api/state', (c) => {
