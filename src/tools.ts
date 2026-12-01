@@ -243,6 +243,25 @@ export const TOOLS: ToolDef[] = [
     handler: async ({ team, agent }, a) => { const t = team.task(a.task_id); if (t.assigneeId !== agent.id) throw new TeamError('задача назначена не тебе'); return { task: taskView(team, await team.exec.start(a.task_id, agent.id, a.prompt, a.pipeline, a.repo, { workBase: a.base_branch, restart: a.restart })), next: 'Исполнитель работает. Заверши ход: тебя разбудят, когда он закончит.' }; },
   },
   {
+    name: 'task_close', description: 'Закрыть свою задачу, по которой нечего ревьюить и принимать: работа без изменений в коде и без PR (создать ветку, запустить команду, проверить что-то). Задача становится done. Для работы с изменениями в коде не годится: её сдают через task_submit.',
+    schema: { task_id: z.string(), result: z.string().min(10).describe('Что сделано и как это проверить') },
+    handler: (ctx, a) => {
+      const { team, agent } = ctx; const t = team.task(a.task_id);
+      if (t.takenOver) throw new TeamError('задачу забрал владелец, не трогай её');
+      if (t.assigneeId !== agent.id) throw new TeamError('закрыть можно только свою задачу');
+      if (t.executorRef || t.prUrl) throw new TeamError('по задаче есть работа исполнителя или PR: её сдают и принимают, а не закрывают');
+      if (!['open', 'in_progress', 'blocked'].includes(t.status)) throw new TeamError(`задача в статусе ${t.status}`);
+      team.emit({ type: 'task.closed', projectId: t.projectId, actor: actorOf(ctx), taskId: t.id, summary: `${agent.alias} закрыл(а) «${t.title}»: ${a.result.slice(0, 200)}`, payload: { result: a.result } });
+      team.setTaskStatus(t.id, 'done', actorOf(ctx), a.result.slice(0, 300));
+      return { task_id: t.id, status: 'done' };
+    },
+  },
+  {
+    name: 'executor_stop', description: 'Остановить идущий запуск исполнителя и забрать задачу себе: сделанное им пропадает, задача остаётся у тебя в работе. Нужно, когда выяснилось, что исполнитель для этой работы не подходит и её проще сделать самому в рабочей копии.',
+    schema: { task_id: z.string(), why: z.string().min(5).describe('Почему останавливаешь') },
+    handler: async ({ team, agent }, a) => { const t = team.task(a.task_id); if (t.assigneeId !== agent.id) throw new TeamError('задача назначена не тебе'); return { task: taskView(team, await team.exec.stop(a.task_id, agent.id, a.why)), next: 'Запуск остановлен. Сделай работу сам и сдай её (task_submit), либо закрой задачу, если сдавать нечего.' }; },
+  },
+  {
     name: 'executor_rework', description: 'Вернуть уже сделанную задачу исполнителю на доработку, сохранив сделанное: дефекты от тестировщиков, замечания, или базовая ветка изменилась (base_moved). text: что именно исправить.',
     schema: { task_id: z.string(), text: z.string() },
     handler: async ({ team, agent }, a) => { const t = team.task(a.task_id); if (t.assigneeId !== agent.id) throw new TeamError('задача назначена не тебе'); return { task: taskView(team, await team.exec.rework(a.task_id, agent.id, a.text)), next: 'Исполнитель дорабатывает. Заверши ход.' }; },
@@ -343,7 +362,7 @@ export const ROLE_TOOLS: Record<string, string[]> = {
   techlead: [...COMMON, 'task_create', 'task_assign', 'task_update', 'checkpoint_get', 'checkpoint_answer', 'decision_decide', 'executor_status', 'task_land', 'task_accept', 'review_mark', 'review_request'],
   architect: [...COMMON, 'task_create', 'decision_decide'],
   tester: [...COMMON, 'task_accept'],
-  developer: [...COMMON, 'task_create', 'task_update', 'task_intake', 'task_submit', 'executor_start', 'executor_rework', 'executor_status'],
+  developer: [...COMMON, 'task_create', 'task_update', 'task_intake', 'task_submit', 'executor_start', 'executor_stop', 'executor_rework', 'executor_status', 'task_close'],
 };
 
 export function toolsFor(roleName: string, override: string[]): ToolDef[] {

@@ -860,6 +860,22 @@ describe('merging', () => {
     expect(ask(pm.id).status).toBe('candidate');
   });
 
+  it('lets a developer take a task back from the executor and close work that has no code to review', async () => {
+    start();
+    const dev = c.team.agentByAlias(project.id, 'Даша');
+    const tool = (name: string, args: unknown) => callTool(toolsFor('developer', []).find((x) => x.name === name)!, { team: c.team, agent: dev }, args);
+    const t = c.team.createTask({ projectId: project.id, title: 'Создать релизную ветку' }, { kind: 'owner' });
+    c.team.assignTask(t.id, dev.id, { kind: 'owner' }); c.team.recordIntake(t.id, dev.id, true, []);
+    const run = await c.team.exec.start(t.id, dev.id, 'создай ветку');
+    expect((await tool('task_close', { task_id: t.id, result: 'Ветка создана вручную.' })).text).toMatch(/сдают и принимают/);
+    expect((await tool('executor_stop', { task_id: t.id, why: 'Тут нечего программировать.' })).isError).toBe(false);
+    expect(c.executor.aborted).toEqual([run.executorRef]);
+    await c.team.exec.sync();
+    expect(c.team.task(t.id)).toMatchObject({ status: 'in_progress', executorRef: null });
+    expect((await tool('task_close', { task_id: t.id, result: 'Ветка release/X создана от abc123, проверить: git ls-remote.' })).isError).toBe(false);
+    expect(c.team.task(t.id).status).toBe('done');
+  });
+
   it('lets the owner merge work that is still with the testers', async () => {
     start(); await c.runtime.settle();
     await approveAll();
