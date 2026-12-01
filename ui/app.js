@@ -36,6 +36,7 @@ const projectQuery = () => (S && S.projectId ? `?project=${S.projectId}` : '');
 async function load(force) {
   const chosen = localStorage.getItem('aya.project');
   S = await api('GET', `/state${chosen ? `?project=${chosen}` : ''}`);
+  if (route === 'inbox') REQ = await api('GET', '/assignments');
   if (force || !dirty) render();
   else if (!$('#stale')) $('#top').append(h('button', { id: 'stale', class: 'primary', onclick: () => { dirty = false; load(true); } }, 'Есть обновления: показать'));
 }
@@ -100,7 +101,7 @@ function render() {
   page.replaceChildren(...[view()].flat(Infinity).filter(Boolean));
 }
 
-window.addEventListener('hashchange', () => { route = location.hash.slice(1) || 'overview'; dirty = false; render(); if (route === 'feed') loadFeed(); });
+window.addEventListener('hashchange', () => { route = location.hash.slice(1) || 'overview'; dirty = false; render(); if (route === 'feed') loadFeed(); if (route === 'inbox') loadRequests(); });
 
 // ------------------------------------------------------------------ pages
 function newProject() {
@@ -221,15 +222,27 @@ const VIEWS = {
   },
 
   inbox() {
-    const L = { queued: ['в очереди', ''], running: ['в работе', 'acc'], done: ['отвечено', 'ok'], failed: ['сбой', 'bad'], aborted: ['прервано', 'warn'] };
+    if (!REQ) return [h('h1', {}, 'Поручения'), empty('Загружаю…')];
+    const L = { queued: ['в очереди', ''], running: ['в работе', 'acc'], done: ['есть ответ', 'ok'], failed: ['сбой', 'bad'], aborted: ['прервано', 'warn'] };
+    const KIND = { decision: 'решение', message: 'сообщение на одобрение', contact: 'контакт на утверждение' };
+    const all = REQ.assignments; const shown = reqProject ? all.filter((x) => x.projectId === reqProject) : all;
+    const projects = [...new Map(all.map((x) => [x.projectId, x.project])).entries()];
+    const stat = (n, l, attn) => h('div', { class: `card stat ${attn ? 'attn' : ''}` }, h('div', { class: 'n' }, n), h('div', { class: 'l' }, l));
+    const go = (w) => { localStorage.setItem('aya.project', w.projectId); location.hash = `#${w.page}`; load(true); };
     return [h('h1', {}, 'Поручения'),
-      h('p', { class: 'muted' }, 'Всё, что ты написал агентам этого проекта, и ответ на каждое поручение целиком. Ответ — это итог хода, который взял поручение. Если из поручения выросла задача, её дальнейший путь виден на странице «Задачи», а решения, которые ждут тебя, — на «Решениях».'),
-      S.assignments.length ? S.assignments.map((x) => { const a = S.agents.find((y) => y.id === x.agentId); const [label, chip] = L[x.status] || [x.status, ''];
-        return h('div', { class: `card ${x.status === 'done' ? '' : 'attn'}` }, h('div', { class: 'row' }, h('b', {}, a ? a.alias : x.agentId), a ? h('span', { class: 'chip' }, role(a.roleId).title) : null, h('span', { class: `chip ${chip}` }, label), h('span', { class: 'grow' }),
-            h('span', { class: 'muted small' }, `${new Date(x.createdAt).toLocaleString('ru')}${x.answeredAt ? ` → ${time(x.answeredAt)}` : ''}${x.costUsd ? ` · $${x.costUsd.toFixed(2)}` : ''}`)),
-          h('div', { class: 'quote small pre' }, x.text),
-          x.error ? h('div', { class: 'chip bad' }, x.error.slice(0, 300)) : null,
-          x.answer ? h('div', { class: 'pre', style: 'margin-top:8px' }, x.answer) : null); }) : empty('Поручений пока не было. Написать агенту можно на странице «Команда».'),
+      h('p', { class: 'muted' }, 'Всё, что ты поручил агентам во всех проектах, и что они ответили. Строка раскрывается в полный ответ. Сверху то, что стоит, пока ты не решишь.'),
+      h('div', { class: 'grid' }, stat(all.length, 'поручений всего'), stat(all.filter((x) => x.status === 'done').length, 'с ответом'), stat(all.filter((x) => x.status === 'running' || x.status === 'queued').length, 'в работе'),
+        stat(REQ.waiting.length, 'ждёт тебя', REQ.waiting.length > 0), stat(`$${all.reduce((n, x) => n + (x.costUsd || 0), 0).toFixed(2)}`, 'стоили ответы')),
+      ...(REQ.waiting.length ? section('Ждёт тебя', REQ.waiting.length, REQ.waiting.map((w) => h('div', { class: 'card attn row' }, h('span', { class: 'chip acc' }, w.project), h('span', { class: 'chip warn' }, KIND[w.kind]), h('span', { class: 'grow' }, w.title), h('button', { onclick: () => go(w) }, 'Открыть')))) : []),
+      ...section('Поручения и ответы', shown.length,
+        h('div', { class: 'row' }, [['', `Все (${all.length})`], ...projects.map(([id, name]) => [id, `${name} (${all.filter((x) => x.projectId === id).length})`])].map(([id, label]) => h('button', { class: id === reqProject ? 'primary' : '', onclick: () => { reqProject = id; render(); } }, label))),
+        shown.length ? shown.map((x) => { const [label, chip] = L[x.status] || [x.status, '']; const ask = x.text.replace(/^\s*(Задача от владельца|Ответ владельца|Решение владельца)[^.:]*[.:]\s*/, '');
+          const gist = (x.answer.split('\n').map((l) => l.replace(/^[#>*\-\s]+/, '').replace(/[*`]/g, '').trim()).find((l) => l.length > 20) || '').slice(0, 220);
+          const d = h('details', { class: 'card', open: reqOpen.has(x.id) }, h('summary', { style: 'cursor:pointer' }, h('span', { class: `chip ${chip}` }, label), ' ', h('span', { class: 'chip acc' }, x.project), ' ', h('b', {}, x.agent), h('span', { class: 'muted small' }, ` ${x.role} · ${new Date(x.createdAt).toLocaleString('ru')}${x.answeredAt ? ` → ${time(x.answeredAt)}` : ''}${x.costUsd ? ` · $${x.costUsd.toFixed(2)}` : ''}`),
+              h('div', { style: 'margin-top:6px' }, ask.length > 200 ? `${ask.slice(0, 200)}…` : ask), gist ? h('div', { class: 'muted small', style: 'margin-top:4px' }, `→ ${gist}`) : null),
+            h('div', { class: 'quote small pre' }, x.text), x.error ? h('div', { class: 'chip bad' }, x.error.slice(0, 300)) : null, x.answer ? md(x.answer) : empty('Ответа ещё нет.'));
+          d.addEventListener('toggle', () => { if (d.open) reqOpen.add(x.id); else reqOpen.delete(x.id); });
+          return d; }) : empty('Поручений пока не было. Написать агенту можно на странице «Команда».')),
     ];
   },
 
@@ -469,6 +482,38 @@ function personaCard(p) {
 }
 
 // ------------------------------------------------------------------ live updates
+let REQ = null; let reqProject = ''; const reqOpen = new Set();
+async function loadRequests() { REQ = await api('GET', '/assignments'); if (route === 'inbox') render(); }
+
+/** An agent's answer as the agent laid it out: headings, lists, tables, bold and code. Built node by node: nothing in the text is treated as markup of the page. */
+function md(text) {
+  const inline = (t) => t.split(/(\*\*[^*]+\*\*|`[^`]+`|https?:\/\/[^\s)]+)/).filter(Boolean).map((p) => p.startsWith('**') && p.endsWith('**') && p.length > 4 ? h('b', {}, p.slice(2, -2)) : p.startsWith('`') && p.endsWith('`') && p.length > 2 ? h('code', {}, p.slice(1, -1)) : /^https?:\/\//.test(p) ? h('a', { href: p, target: '_blank', rel: 'noopener' }, p) : p);
+  const out = []; const lines = text.split('\n'); let i = 0;
+  const cells = (l) => l.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+  while (i < lines.length) {
+    const l = lines[i];
+    if (!l.trim()) { i++; continue; }
+    const head = /^(#{1,4})\s+(.*)$/.exec(l);
+    if (head) { out.push(h(head[1].length <= 2 ? 'h3' : 'h4', { style: 'margin:14px 0 4px' }, inline(head[2]))); i++; continue; }
+    if (l.trim().startsWith('|') && /^\s*\|?[\s:|-]+\|?\s*$/.test(lines[i + 1] || '')) {
+      const rows = []; const header = cells(l); i += 2;
+      while (i < lines.length && lines[i].trim().startsWith('|')) rows.push(cells(lines[i++]));
+      out.push(h('div', { class: 'scroll' }, h('table', {}, h('tr', {}, header.map((c) => h('th', {}, inline(c)))), rows.map((r) => h('tr', {}, r.map((c) => h('td', {}, inline(c))))))));
+      continue;
+    }
+    if (/^\s*([-*]|\d+[.)])\s+/.test(l)) {
+      const ordered = /^\s*\d/.test(l); const items = [];
+      while (i < lines.length) { const m = /^(\s*)([-*]|\d+[.)])\s+(.*)$/.exec(lines[i]); if (m) { items.push(h('li', { style: `margin-left:${Math.min(m[1].length, 8) * 8}px` }, inline(m[3]))); i++; } else if (lines[i].trim() && /^\s{2,}/.test(lines[i]) && items.length) { items[items.length - 1].append(' ', ...inline(lines[i].trim())); i++; } else break; }
+      out.push(h(ordered ? 'ol' : 'ul', { style: 'margin:4px 0 8px;padding-left:22px' }, items));
+      continue;
+    }
+    const para = [];
+    while (i < lines.length && lines[i].trim() && !/^(#{1,4})\s/.test(lines[i]) && !/^\s*([-*]|\d+[.)])\s+/.test(lines[i]) && !lines[i].trim().startsWith('|')) para.push(lines[i++].trim());
+    out.push(h('p', { style: 'margin:0 0 8px' }, inline(para.join(' '))));
+  }
+  return h('div', { style: 'margin-top:10px' }, out);
+}
+
 async function loadFeed() { feed = (await api('GET', `/events/history${projectQuery()}${projectQuery() ? '&' : '?'}limit=400`)).events; if (route === 'feed') render(); }
 
 let timer = null;
