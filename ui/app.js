@@ -126,6 +126,7 @@ const VIEWS = {
         stat(att.decisions, 'решений ждут тебя', '#decisions'), stat(att.messages, 'сообщений и контактов на одобрение', '#messages'),
         stat(S.tasks.filter((t) => t.status === 'blocked').length, 'задач заблокировано', '#tasks'), stat(S.checkpoints.filter((c) => c.status === 'open' || c.status === 'proposed').length, 'чекпоинтов исполнителя в работе'))),
       ...section('Задачи', S.tasks.length, h('div', { class: 'row' }, Object.keys(STATUS_RU).filter((s) => byStatus[s]).map((s) => h('span', { class: `chip ${STATUS_CHIP[s] || ''}` }, `${STATUS_RU[s]}: ${byStatus[s]}`)), !S.tasks.length ? empty('ПМ ещё не завёл задачи.') : null)),
+      ...section('Память проекта', null, projectMemory(p)),
       ...section('Команда', null, h('div', { class: 'row' }, S.agents.map((a) => h('span', { class: 'chip' }, h('span', { class: `dot ${a.running ? 'working' : a.status === 'paused' ? 'paused' : ''}` }), ` ${a.alias} · ${role(a.roleId).title}${a.queued.length ? ` (в очереди ${a.queued.length})` : ''}`)))),
       ...section('Метрики', null, h('div', { class: 'grid' },
         stat(pct(m.selfAssessmentMatch), 'самооценка агентов совпала с твоей'), stat(pct(m.recommendationMatch), 'рекомендаций агентов принято'),
@@ -181,6 +182,7 @@ const VIEWS = {
   team() {
     const tree = (boss, depth) => S.agents.filter((a) => (a.reportsTo || null) === boss).map((a) => [agentCard(a, depth), tree(a.id, depth + 1)]);
     return [h('h1', {}, 'Команда'), ...section('Агенты', S.agents.length, h('p', { class: 'muted small' }, 'Вложенность показывает подчинение. Наверху владелец.'), tree(null, 0)),
+      ...section('Расписания', S.schedules.length, h('p', { class: 'muted small' }, 'Агент спит, пока его не разбудит событие. Расписание будит его по часам с твоим поручением. Время местное для машины, где работает сервис.'), S.schedules.map(scheduleCard), h('details', {}, h('summary', {}, 'Добавить расписание'), scheduleForm())),
       ...section('Люди', S.personas.length, S.personas.map(personaCard), h('details', {}, h('summary', {}, 'Добавить человека'), personaForm(null)))];
   },
 
@@ -324,6 +326,30 @@ function taskNode(t) {
       t.baseTaskId ? `Начата от ветки задачи: ${task(t.baseTaskId)?.title ?? t.baseTaskId}` : null, cps.length ? `Чекпоинт у техлида: ${cps.map((c) => c.title).join(', ')}` : null, t.obsoleteReason ? `Неактуальна: ${t.obsoleteReason}` : null,
     ].filter(Boolean).map((line) => h('div', {}, line)), t.prUrl ? h('div', {}, h('a', { href: t.prUrl, target: '_blank' }, t.prUrl)) : null)),
   kids.length ? h('div', { class: 'tree' }, kids.map(taskNode)) : null];
+}
+
+function projectMemory(p) {
+  const memory = watch(h('textarea', { value: p.memory, placeholder: 'Память проекта пуста' }));
+  return h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Общие заметки команды: их видит каждый агент в начале каждого хода. Агенты дополняют их сами, ты можешь править.'), memory,
+    h('button', { style: 'margin-top:6px', onclick: () => act('PATCH', `/projects/${p.id}`, { memory: memory.value }, 'Память сохранена') }, 'Сохранить'));
+}
+
+function scheduleCard(s) {
+  const a = S.agents.find((x) => x.id === s.agentId);
+  return h('div', { class: 'card' }, h('div', { class: 'row' }, h('b', {}, s.title), h('span', { class: 'chip' }, a ? a.alias : s.agentId), h('span', { class: 'chip acc' }, s.when), !s.enabled ? h('span', { class: 'chip warn' }, 'остановлено') : null, h('span', { class: 'grow' }),
+      h('span', { class: 'muted small' }, s.enabled ? `следующий запуск: ${time(s.nextRunAt)}` : ''),
+      h('button', { onclick: () => act('PATCH', `/schedules/${s.id}`, { enabled: !s.enabled }) }, s.enabled ? 'Остановить' : 'Включить'),
+      h('button', { onclick: () => confirm(`Удалить расписание «${s.title}»?`) && act('DELETE', `/schedules/${s.id}`, undefined, 'Удалено') }, 'Удалить')),
+    h('div', { class: 'pre small', style: 'margin-top:6px' }, s.text));
+}
+
+function scheduleForm() {
+  const who = h('select', {}, S.agents.map((a) => h('option', { value: a.id }, `${a.alias} · ${role(a.roleId).title}`)));
+  const title = watch(h('input', { type: 'text', class: 'wide', placeholder: 'Название' })); const text = watch(h('textarea', { placeholder: 'Поручение агенту: что проверить и что делать с найденным' }));
+  const every = watch(h('input', { type: 'number', min: 5, placeholder: 'например, 30' })); const at = watch(h('input', { type: 'text', placeholder: 'ЧЧ:ММ' })); const days = watch(h('input', { type: 'text', placeholder: '1,2,3,4,5 (пусто: каждый день)' }));
+  return h('div', { class: 'card' }, h('div', { class: 'row' }, field('Кому', who), h('div', { class: 'grow' }, field('Название', title))), field('Поручение', text),
+    h('div', { class: 'row' }, field('Каждые N минут', every), field('или в это время', at), field('по дням недели (1 — понедельник)', days)),
+    h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: () => act('POST', '/schedules', { agentId: who.value, title: title.value, text: text.value, everyMinutes: every.value ? Number(every.value) : null, at: at.value.trim() || null, days: days.value.trim() ? days.value.split(',').map((x) => Number(x.trim())) : null }, 'Расписание создано') }, 'Создать')));
 }
 
 function agentCard(a, depth) {
