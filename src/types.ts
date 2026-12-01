@@ -88,6 +88,8 @@ export interface Task {
   executorRef: string | null; executorStatus: string | null; prUrl: string | null;
   /** The repository the task's code work goes to, by name; null while the project has one. */
   repo: string | null;
+  /** The branch this task starts from and is merged into, when it is not the project's own: a hotfix from a release branch, a fix that goes to `develop`. */
+  workBase: string | null;
   obsoleteReason: string | null; packageId: string | null; takenOver: boolean;
   /** The executor's branch with this task's work. */
   branch: string | null;

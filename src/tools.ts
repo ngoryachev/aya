@@ -34,7 +34,7 @@ function taskView(team: Team, t: Task) {
   return {
     id: t.id, title: t.title, status: t.status, ready: team.isReady(t), assignee: t.assigneeId ? team.agent(t.assigneeId).alias : null, priority: t.priority,
     parent: t.parentId, depends_on: team.deps(t.id), external_key: t.externalKey, executor: t.executorRef ? { ref: t.executorRef, status: t.executorStatus } : null,
-    pr_url: t.prUrl, repo: t.repo ?? undefined, merged: t.merged || undefined, branch: t.branch ?? undefined, stacked_on: t.baseTaskId ?? undefined, base_moved: t.staleBase || undefined, intake: t.intake, package: t.packageId, taken_over_by_owner: t.takenOver || undefined,
+    pr_url: t.prUrl, repo: t.repo ?? undefined, base_branch: t.workBase ?? undefined, merged: t.merged || undefined, branch: t.branch ?? undefined, stacked_on: t.baseTaskId ?? undefined, base_moved: t.staleBase || undefined, intake: t.intake, package: t.packageId, taken_over_by_owner: t.takenOver || undefined,
   };
 }
 
@@ -72,8 +72,8 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'task_create', description: 'Создать задачу или подзадачу. depends_on: задачи, которые должны быть сделаны раньше. Описание должно быть самодостаточным: по нему будет работать другой агент.',
-    schema: { title: z.string(), description: z.string(), parent_id: z.string().optional(), depends_on: z.array(z.string()).optional(), assignee: z.string().optional().describe('Псевдоним агента; обычно назначает техлид'), external_key: z.string().optional().describe('Ключ задачи в трекере компании, если эта задача её отражает'), priority: z.number().int().optional().describe('Больше = раньше') },
-    handler: ({ team, agent }, a) => taskView(team, team.createTask({ projectId: agent.projectId, title: a.title, description: a.description, parentId: a.parent_id, dependsOn: a.depends_on, assigneeId: a.assignee ? team.agentByAlias(agent.projectId, a.assignee).id : null, externalKey: a.external_key, priority: a.priority }, { kind: 'agent', id: agent.id })),
+    schema: { title: z.string(), description: z.string(), parent_id: z.string().optional(), depends_on: z.array(z.string()).optional(), assignee: z.string().optional().describe('Псевдоним агента; обычно назначает техлид'), external_key: z.string().optional().describe('Ключ задачи в трекере компании, если эта задача её отражает'), base_branch: z.string().optional().describe('Ветка, от которой делается работа и в которую она сливается, если это не ветка проекта: например develop или релизная ветка'), priority: z.number().int().optional().describe('Больше = раньше') },
+    handler: ({ team, agent }, a) => taskView(team, team.createTask({ projectId: agent.projectId, title: a.title, description: a.description, parentId: a.parent_id, dependsOn: a.depends_on, assigneeId: a.assignee ? team.agentByAlias(agent.projectId, a.assignee).id : null, externalKey: a.external_key, priority: a.priority, workBase: a.base_branch }, { kind: 'agent', id: agent.id })),
   },
   {
     name: 'task_assign', description: 'Назначить задачу агенту (кто и как делает, решает техлид).',
@@ -82,11 +82,11 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'task_update', description: 'Изменить задачу: статус (open, in_progress, blocked), приоритет, описание. Статусы verify и done ставит система и приёмка, obsolete — через task_mark_obsolete.',
-    schema: { task_id: z.string(), status: z.enum(['open', 'in_progress', 'blocked']).optional(), note: z.string().optional().describe('Почему меняется статус'), priority: z.number().int().optional(), description: z.string().optional(), title: z.string().optional() },
+    schema: { task_id: z.string(), status: z.enum(['open', 'in_progress', 'blocked']).optional(), note: z.string().optional().describe('Почему меняется статус'), priority: z.number().int().optional(), description: z.string().optional(), title: z.string().optional(), base_branch: z.string().optional().describe('Ветка, от которой делается работа и в которую она сливается, если это не ветка проекта') },
     handler: (ctx, a) => {
       const { team } = ctx; const t = team.task(a.task_id);
       if (t.takenOver) throw new TeamError('задачу забрал владелец, не трогай её');
-      if (a.priority !== undefined || a.description !== undefined || a.title !== undefined) team.updateTask(t.id, { priority: a.priority, description: a.description, title: a.title }, actorOf(ctx));
+      if (a.priority !== undefined || a.description !== undefined || a.title !== undefined || a.base_branch !== undefined) team.updateTask(t.id, { priority: a.priority, description: a.description, title: a.title, ...(a.base_branch !== undefined ? { workBase: a.base_branch.trim() || null } : {}) }, actorOf(ctx));
       if (a.status) team.setTaskStatus(t.id, a.status, actorOf(ctx), a.note);
       return taskView(team, team.task(t.id));
     },
@@ -228,8 +228,8 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'executor_start', description: 'Передать задачу исполнителю (он пишет код, тестирует и открывает PR). Только после пройденного входного контроля. Если прошлый запуск исполнителя упал или был прерван, этот вызов запускает его заново. prompt: полная постановка для исполнителя, с учётом принятых решений.',
-    schema: { task_id: z.string(), prompt: z.string(), pipeline: z.string().optional(), repo: z.string().optional().describe('Имя репозитория, если в проекте их несколько') },
-    handler: async ({ team, agent }, a) => { const t = team.task(a.task_id); if (t.assigneeId !== agent.id) throw new TeamError('задача назначена не тебе'); return { task: taskView(team, await team.exec.start(a.task_id, agent.id, a.prompt, a.pipeline, a.repo)), next: 'Исполнитель работает. Заверши ход: тебя разбудят, когда он закончит.' }; },
+    schema: { task_id: z.string(), prompt: z.string(), pipeline: z.string().optional(), repo: z.string().optional().describe('Имя репозитория, если в проекте их несколько'), base_branch: z.string().optional().describe('Ветка, от которой исполнитель начнёт и в которую откроет PR, если это не ветка проекта. Если у задачи она уже задана, повторять не нужно'), restart: z.boolean().optional().describe('true: прервать идущий запуск исполнителя и начать заново. Сделанное им пропадает. Нужно, когда запуск пошёл не от той ветки или с неверной постановкой') },
+    handler: async ({ team, agent }, a) => { const t = team.task(a.task_id); if (t.assigneeId !== agent.id) throw new TeamError('задача назначена не тебе'); return { task: taskView(team, await team.exec.start(a.task_id, agent.id, a.prompt, a.pipeline, a.repo, { workBase: a.base_branch, restart: a.restart })), next: 'Исполнитель работает. Заверши ход: тебя разбудят, когда он закончит.' }; },
   },
   {
     name: 'executor_rework', description: 'Вернуть уже сделанную задачу исполнителю на доработку, сохранив сделанное: дефекты от тестировщиков, замечания, или базовая ветка изменилась (base_moved). text: что именно исправить.',

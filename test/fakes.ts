@@ -19,6 +19,8 @@ export class FakeExecutor implements Executor {
     this.tasks.set(ref, { prompt: input.prompt, title: input.title, baseBranch: input.baseBranch ?? null, reworks: [], status: this.plan.length ? 'waiting_hil' : 'pr_open', prUrl: this.plan.length ? null : `https://example.test/pr/${this.n}`, pending: this.plan.map((c, i) => ({ ...c, ref: `${ref}-h${i}` })), answers: [] });
     return { ref };
   }
+  aborted: string[] = [];
+  async abort(ref: string) { this.aborted.push(ref); const t = this.tasks.get(ref)!; t.status = 'aborted'; t.pending = []; }
   async state(ref: string): Promise<ExecutorState> {
     const t = this.tasks.get(ref)!;
     const ok = t.status === 'pr_open'; const terminal = ok || t.status === 'failed' || t.status === 'aborted';

@@ -147,14 +147,14 @@ export class Team {
     return pending.find((top) => { const ids = chain(top); return pending.every((p) => ids.has(p.id)); });
   }
 
-  createTask(input: { projectId: string; title: string; description?: string; parentId?: string | null; dependsOn?: string[]; assigneeId?: string | null; externalKey?: string | null; externalUrl?: string | null; priority?: number }, by: Actor): Task {
+  createTask(input: { projectId: string; title: string; description?: string; parentId?: string | null; dependsOn?: string[]; assigneeId?: string | null; externalKey?: string | null; externalUrl?: string | null; priority?: number; workBase?: string | null }, by: Actor): Task {
     const p = this.project(input.projectId);
     if (input.parentId) this.task(input.parentId);
     for (const d of input.dependsOn ?? []) this.task(d);
     const t: Task = {
       id: newId('t'), projectId: p.id, parentId: input.parentId ?? null, title: input.title.trim(), description: input.description ?? '',
       status: 'open', assigneeId: null, createdBy: by.kind === 'agent' ? by.id! : by.kind, priority: input.priority ?? 0,
-      externalKey: input.externalKey ?? null, externalUrl: input.externalUrl ?? null, intake: null, executorRef: null, executorStatus: null, prUrl: null, repo: null,
+      externalKey: input.externalKey ?? null, externalUrl: input.externalUrl ?? null, intake: null, executorRef: null, executorStatus: null, prUrl: null, repo: null, workBase: input.workBase?.trim() || null,
       obsoleteReason: null, packageId: null, takenOver: false, branch: null, baseTaskId: null, staleBase: false, merged: false, createdAt: now(), updatedAt: now(),
     };
     if (!t.title) throw new TeamError('у задачи должен быть заголовок');
@@ -190,7 +190,7 @@ export class Team {
     return this.task(t.id);
   }
 
-  updateTask(taskId: string, patch: { title?: string; description?: string; priority?: number; externalKey?: string | null; externalUrl?: string | null; prUrl?: string | null }, by: Actor): Task {
+  updateTask(taskId: string, patch: { title?: string; description?: string; priority?: number; externalKey?: string | null; externalUrl?: string | null; prUrl?: string | null; workBase?: string | null }, by: Actor): Task {
     const t = this.task(taskId);
     this.db.update('tasks', t.id, { ...patch, updatedAt: now() });
     this.emit({ type: 'task.updated', projectId: t.projectId, actor: by, taskId: t.id, summary: `«${t.title}»: ${Object.keys(patch).join(', ')}`, payload: patch });

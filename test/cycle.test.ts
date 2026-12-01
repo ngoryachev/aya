@@ -735,6 +735,24 @@ describe('merging', () => {
     expect(merged).toEqual([['https://github.com/acme/app/pull/7', 'squash', null]]);
   });
 
+  it('starts a task from its own branch, and drops a run that went from the wrong one', async () => {
+    start(); c.db.update('projects', project.id, { baseBranch: 'feature/mvp' });
+    const dev = c.team.agentByAlias(project.id, 'Даша');
+    const t = c.team.createTask({ projectId: project.id, title: 'Фикс в develop' }, { kind: 'owner' });
+    c.team.assignTask(t.id, dev.id, { kind: 'owner' }); c.team.recordIntake(t.id, dev.id, true, []);
+    const first = await c.team.exec.start(t.id, dev.id, 'сделай');
+    expect(c.executor.tasks.get(first.executorRef!)!.baseBranch).toBe('feature/mvp');   // the project branch: not what was wanted
+    await c.team.exec.sync();
+    expect(c.team.exec.checkpoints(project.id, 'open').length + c.team.exec.checkpoints(project.id, 'proposed').length).toBeGreaterThan(0);
+    await expect(c.team.exec.start(t.id, dev.id, 'сделай', null, null, { workBase: 'develop' })).rejects.toThrow(/уже у исполнителя/);
+    const again = await c.team.exec.start(t.id, dev.id, 'сделай', null, null, { workBase: 'develop', restart: true });
+    expect(c.executor.aborted).toEqual([first.executorRef]);
+    expect(again.executorRef).not.toBe(first.executorRef);
+    expect(again.workBase).toBe('develop');
+    expect(c.executor.tasks.get(again.executorRef!)!.baseBranch).toBe('develop');
+    expect(c.team.exec.checkpoints(project.id).filter((cp) => cp.executorRef.startsWith(first.executorRef!) && cp.status !== 'gone' && cp.status !== 'answered')).toEqual([]);
+  });
+
   it('lets the owner merge work that is still with the testers', async () => {
     start(); await c.runtime.settle();
     await approveAll();

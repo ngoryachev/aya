@@ -206,7 +206,7 @@ export class Runtime {
   wakePrompt(w: Wakeup): string {
     const { team } = this; const p = w.payload as Record<string, any>;
     const agent = team.agent(w.agentId);
-    const taskLine = (t: Task) => `- ${t.id}: «${t.title}» [${t.status}${t.assigneeId ? `, ${team.agent(t.assigneeId).alias}` : ''}]`;
+    const taskLine = (t: Task) => `- ${t.id}: «${t.title}» [${t.status}${t.assigneeId ? `, ${team.agent(t.assigneeId).alias}` : ''}${t.workBase ? `, от ветки ${t.workBase}` : ''}]`;
     const decisionBlock = (d: Decision) => [
       `Решение ${d.id}: «${d.title}»`, `Контекст: ${d.context}`,
       `Варианты:\n${d.options.map((o) => `  ${o.key}: ${o.label}${o.consequences ? ` — ${o.consequences}` : ''}`).join('\n')}`,
