@@ -2,17 +2,20 @@ import { newId, now } from './db.js';
 import type { Agent, DecisionClass, Node, Persona, Project, Role } from './types.js';
 import { OWNER, TeamError, type Team } from './team.js';
 
-const ROLES: (Omit<Role, 'id' | 'tools' | 'model'>)[] = [
+const ROLES: (Omit<Role, 'id' | 'tools' | 'model' | 'memory'>)[] = [
   { name: 'pm', title: 'ПМ', prompt: 'pm.md', responsibilities: 'Отвечает за продукт: что делаем и в каком порядке. Ведёт задачи, связь с трекером компании, пакеты для тестировщиков.', canDecide: ['process'] },
   { name: 'techlead', title: 'Техлид', prompt: 'techlead.md', responsibilities: 'Решает, кто и как делает задачу. Отвечает на чекпоинты исполнителя, принимает технические решения внутри задачи.', canDecide: ['process', 'api', 'architecture'] },
   { name: 'architect', title: 'Архитектор', prompt: 'architect.md', responsibilities: 'Отвечает за решения, общие для многих задач: структура, контракты, модель данных, выбор технологий.', canDecide: ['architecture', 'api', 'data', 'infra'] },
   { name: 'developer', title: 'Разработчик', prompt: 'developer.md', responsibilities: 'Фулстек. Ведёт задачу от входного контроля до передачи исполнителю и следит за результатом.', canDecide: [] },
 ];
 
+/** The prompt file a built-in role starts with: what the owner's own text of the role is reset to. */
+export const builtinPrompt = (name: string): string | null => ROLES.find((r) => r.name === name)?.prompt ?? null;
+
 /** Built-in roles, the local node and the owner's card. Safe to call on every start. */
 export function ensureBasics(team: Team, ownerName = 'Владелец') {
   const { db } = team;
-  for (const r of ROLES) if (!db.one<Role>('roles', 'name = ?', r.name)) db.insert('roles', { id: newId('role'), ...r, tools: [], model: null } satisfies Role);
+  for (const r of ROLES) if (!db.one<Role>('roles', 'name = ?', r.name)) db.insert('roles', { id: newId('role'), ...r, tools: [], model: null, memory: '' } satisfies Role);
   if (!db.one<Node>('nodes', "kind = 'local'")) db.insert('nodes', { id: 'local', name: 'Основной узел', kind: 'local', address: null, status: 'online' } satisfies Node);
   if (!team.owner()) createPersona(team, { name: ownerName, title: 'Владелец', expertise: 'Все решения, которые не закрыты экспертами', isOwner: true });
 }

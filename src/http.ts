@@ -9,8 +9,8 @@ import { z } from 'zod';
 import { CLASS_TITLES, DECISION_CLASSES, TASK_STATUSES, type Agent, type AgentRun, type Package, type Project, type Role, type Wakeup } from './types.js';
 import { OWNER, TeamError, type Team } from './team.js';
 import { MockTracker } from './gateway.js';
-import { createPersona, createProject } from './seed.js';
-import { REASON_TITLES, type Runtime } from './runtime.js';
+import { builtinPrompt, createPersona, createProject } from './seed.js';
+import { REASON_TITLES, rolePromptText, type Runtime } from './runtime.js';
 
 const UI_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'ui');
 const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
@@ -68,8 +68,9 @@ export function createHttpApp(team: Team, runtime: Runtime) {
     const { db } = team;
     const projects = db.all<Project>('projects', '1=1 ORDER BY created_at DESC');
     const projectId = c.req.query('project') || projects[0]?.id;
-    const roles = db.all<Role>('roles');
-    const base = { projects, projectId: projectId ?? null, roles, personas: team.personas(), classes: CLASS_TITLES, taskStatuses: TASK_STATUSES, reasonTitles: REASON_TITLES, lessons: team.gateway.lessons(), approvalRules: team.gateway.approvalRules(), tracker: db.all('tracker_issues', '1=1 ORDER BY key'), nodes: db.all('nodes') };
+    // the console shows a role's text as the agents get it, and whether the owner has replaced the built-in one
+    const roles = db.all<Role>('roles').map((r) => ({ ...r, promptText: rolePromptText(r), customPrompt: !r.prompt.endsWith('.md'), builtin: !!builtinPrompt(r.name) }));
+    const base = { globalMemory: team.globalMemory(), projects, projectId: projectId ?? null, roles, personas: team.personas(), classes: CLASS_TITLES, taskStatuses: TASK_STATUSES, reasonTitles: REASON_TITLES, lessons: team.gateway.lessons(), approvalRules: team.gateway.approvalRules(), tracker: db.all('tracker_issues', '1=1 ORDER BY key'), nodes: db.all('nodes') };
     if (!projectId) return c.json(base);
     const agents = team.agents(projectId).map((a) => ({
       ...a, running: runtime.isRunning(a.id),
@@ -152,6 +153,19 @@ export function createHttpApp(team: Team, runtime: Runtime) {
   });
   app.get('/api/agents/:id/runs', (c) => c.json({ runs: team.db.all<AgentRun>('agent_runs', 'agent_id = ? ORDER BY started_at DESC LIMIT 50', c.req.param('id')) }));
   app.patch('/api/agents/:id/memory', async (c) => { const a = team.agent(c.req.param('id')); const b = z.object({ memory: z.string() }).parse(await c.req.json()); team.db.update('agents', a.id, { memory: b.memory }); team.emit({ type: 'memory.edited', projectId: a.projectId, actor: OWNER, summary: `Владелец поправил память ${a.alias}` }); return c.json({ ok: true }); });
+
+  app.put('/api/memory', async (c) => { const b = z.object({ memory: z.string() }).parse(await c.req.json()); team.setGlobalMemory(b.memory); return c.json({ ok: true }); });
+  app.patch('/api/roles/:id', async (c) => {
+    const b = z.object({ memory: z.string().optional(), prompt: z.string().trim().min(1).optional(), resetPrompt: z.boolean().optional(), responsibilities: z.string().optional() }).parse(await c.req.json());
+    const r = team.role(c.req.param('id'));
+    const builtin = builtinPrompt(r.name);
+    if (b.resetPrompt && !builtin) throw new TeamError('у этой роли нет встроенного текста');
+    // a text that ends in «.md» would be read as a file name
+    if (b.prompt && /\.md$/.test(b.prompt)) throw new TeamError('текст роли не может заканчиваться на «.md»');
+    const patch = { ...(b.memory !== undefined ? { memory: b.memory } : {}), ...(b.responsibilities !== undefined ? { responsibilities: b.responsibilities } : {}), ...(b.resetPrompt ? { prompt: builtin! } : b.prompt ? { prompt: b.prompt } : {}) };
+    if (Object.keys(patch).length) { team.db.update('roles', r.id, patch); team.emit({ type: b.memory !== undefined && Object.keys(patch).length === 1 ? 'memory.edited' : 'role.updated', actor: OWNER, summary: `Владелец изменил роль «${r.title}»: ${Object.keys(patch).map((k) => ({ memory: 'память', prompt: b.resetPrompt ? 'текст роли возвращён к встроенному' : 'текст роли', responsibilities: 'обязанности' })[k]).join(', ')}` }); }
+    return c.json(team.role(r.id));
+  });
 
   // ------------------------------------------------------------------ tasks
   app.post('/api/tasks', async (c) => {
