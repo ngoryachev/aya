@@ -67,10 +67,22 @@ export function createHttpApp(team: Team, runtime: Runtime) {
 
   // ------------------------------------------------------------------ everything the UI shows, in one read
   const { db } = team;
-  const assignmentsOf = (agents: Agent[]) => db.query<{ id: string; agentId: string; payload: string; status: string; createdAt: string; startedAt: string | null }>(`SELECT id, agent_id agentId, payload, status, created_at createdAt, started_at startedAt FROM wakeups WHERE reason = 'owner_note' AND agent_id IN (${agents.map(() => '?').join(',') || "''"}) ORDER BY created_at DESC LIMIT 200`, ...agents.map((a) => a.id)).map((w) => {
+  // assignments the owner wants to keep in sight: they stay on the page however many came after
+  const pins = (): string[] => { try { return JSON.parse(db.setting('assignments.pinned') ?? '[]') as string[]; } catch { return []; } };
+  const assignmentsOf = (agents: Agent[]) => { const pinned = pins(); const ids = agents.map((a) => a.id); const marks = (xs: string[]) => xs.map(() => '?').join(',') || "''";
+    const cols = 'id, agent_id agentId, payload, status, created_at createdAt, started_at startedAt';
+    const recent = db.query<{ id: string; agentId: string; payload: string; status: string; createdAt: string; startedAt: string | null }>(`SELECT ${cols} FROM wakeups WHERE reason = 'owner_note' AND agent_id IN (${marks(ids)}) ORDER BY created_at DESC LIMIT 200`, ...ids);
+    const kept = pinned.length ? db.query<(typeof recent)[number]>(`SELECT ${cols} FROM wakeups WHERE reason = 'owner_note' AND agent_id IN (${marks(ids)}) AND id IN (${marks(pinned)})`, ...ids, ...pinned).filter((w) => !recent.some((r) => r.id === w.id)) : [];
+    return [...recent, ...kept].map((w) => {
     const p = JSON.parse(w.payload) as { text?: string; taskId?: string | null };
     const run = w.startedAt ? db.one<AgentRun>('agent_runs', 'agent_id = ? AND started_at >= ? ORDER BY started_at', w.agentId, w.startedAt) : undefined;
-    return { id: w.id, agentId: w.agentId, text: p.text ?? '', taskId: p.taskId ?? null, createdAt: w.createdAt, status: w.status === 'queued' ? 'queued' : !run || run.status === 'running' ? 'running' : run.status, answer: run && run.status !== 'running' ? run.summary : '', error: run?.error ?? null, answeredAt: run?.endedAt ?? null, costUsd: run?.costUsd ?? 0 };
+    return { id: w.id, agentId: w.agentId, text: p.text ?? '', taskId: p.taskId ?? null, createdAt: w.createdAt, status: w.status === 'queued' ? 'queued' : !run || run.status === 'running' ? 'running' : run.status, answer: run && run.status !== 'running' ? run.summary : '', error: run?.error ?? null, answeredAt: run?.endedAt ?? null, costUsd: run?.costUsd ?? 0, pinned: pinned.includes(w.id) };
+  }); };
+  app.post('/api/assignments/:id/pin', async (c) => {
+    const b = z.object({ pinned: z.boolean() }).parse(await c.req.json()); const id = c.req.param('id');
+    if (!db.query("SELECT id FROM wakeups WHERE id = ? AND reason = 'owner_note'", id).length) throw new TeamError('поручение не найдено', 404);
+    db.setSetting('assignments.pinned', JSON.stringify(b.pinned ? [...new Set([...pins(), id])] : pins().filter((x) => x !== id)));
+    return c.json({ ok: true, pinned: b.pinned });
   });
   /** The owner's assignments of every project in one list: what a page outside the console shows. */
   app.get('/api/assignments', (c) => {

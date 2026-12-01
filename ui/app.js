@@ -229,6 +229,14 @@ const VIEWS = {
     const projects = [...new Map(all.map((x) => [x.projectId, x.project])).entries()];
     const stat = (n, l, attn) => h('div', { class: `card stat ${attn ? 'attn' : ''}` }, h('div', { class: 'n' }, n), h('div', { class: 'l' }, l));
     const go = (w) => { localStorage.setItem('aya.project', w.projectId); location.hash = `#${w.page}`; load(true); };
+    const row = (x) => { const [label, chip] = L[x.status] || [x.status, '']; const ask = x.text.replace(/^\s*(Задача от владельца|Ответ владельца|Решение владельца)[^.:]*[.:]\s*/, '');
+          const gist = (x.answer.split('\n').map((l) => l.replace(/^[#>*\-\s]+/, '').replace(/[*`]/g, '').trim()).find((l) => l.length > 20) || '').slice(0, 220);
+          const d = h('details', { class: 'card', open: reqOpen.has(x.id) }, h('summary', { style: 'cursor:pointer' }, h('button', { style: 'float:right;margin-left:8px', title: x.pinned ? 'Убрать из закреплённых' : 'Держать наверху, чтобы не уходило в историю', onclick: (e) => { e.preventDefault(); e.stopPropagation(); actHere('POST', `/assignments/${x.id}/pin`, { pinned: !x.pinned }, x.pinned ? 'Откреплено' : 'Закреплено'); } }, x.pinned ? 'Открепить' : 'Закрепить'), h('span', { class: `chip ${chip}` }, label), ' ', h('span', { class: 'chip acc' }, x.project), ' ', h('b', {}, x.agent), h('span', { class: 'muted small' }, ` ${x.role} · ${new Date(x.createdAt).toLocaleString('ru')}${x.answeredAt ? ` → ${time(x.answeredAt)}` : ''}${x.costUsd ? ` · $${x.costUsd.toFixed(2)}` : ''}`),
+              h('div', { style: 'margin-top:6px' }, ask.length > 200 ? `${ask.slice(0, 200)}…` : ask), gist ? h('div', { class: 'muted small', style: 'margin-top:4px' }, `→ ${gist}`) : null),
+            h('div', { class: 'quote small pre' }, x.text), x.error ? h('div', { class: 'chip bad' }, x.error.slice(0, 300)) : null, x.answer ? md(x.answer) : empty('Ответа ещё нет.'));
+          d.addEventListener('toggle', () => { if (d.open) reqOpen.add(x.id); else reqOpen.delete(x.id); });
+          return d; };
+    const pinned = shown.filter((x) => x.pinned);
     return [h('h1', {}, 'Поручения'),
       h('p', { class: 'muted' }, 'Всё, что ты поручил агентам во всех проектах, и что они ответили. Строка раскрывается в полный ответ. Сверху то, что стоит, пока ты не решишь.'),
       h('div', { class: 'grid' }, stat(all.length, 'поручений всего'), stat(all.filter((x) => x.status === 'done').length, 'с ответом'), stat(all.filter((x) => x.status === 'running' || x.status === 'queued').length, 'в работе'),
@@ -240,15 +248,10 @@ const VIEWS = {
             h('div', { style: 'margin-top:6px' }, h('b', {}, g.what)), h('div', { class: 'small' }, `Не хватает: ${g.needed}`), g.task ? h('div', { class: 'small muted' }, `Задача: ${g.task}`) : null,
             h('div', { class: 'row', style: 'margin-top:8px' }, h('div', { class: 'grow' }, note), h('button', { onclick: () => actHere('POST', `/gaps/${g.id}/close`, { note: note.value || undefined }, 'Закрыто, агенты разбужены') }, 'Закрыть'))); })) : []),
       ...(REQ.atExecutor.length ? section('Сейчас у исполнителя', REQ.atExecutor.length, REQ.atExecutor.map((t) => h('div', { class: 'card row' }, h('span', { class: 'chip acc' }, t.project), h('span', { class: 'chip' }, t.executorStatus || ''), h('span', { class: 'grow' }, t.title), t.executorUrl ? h('a', { href: t.executorUrl, target: '_blank', rel: 'noopener' }, 'Открыть в sdlc') : null))) : []),
-      ...section('Поручения и ответы', shown.length,
+      ...(pinned.length ? section('Закреплённые', pinned.length, pinned.map(row)) : []),
+      ...section('Поручения и ответы', shown.length - pinned.length,
         h('div', { class: 'row' }, [['', `Все (${all.length})`], ...projects.map(([id, name]) => [id, `${name} (${all.filter((x) => x.projectId === id).length})`])].map(([id, label]) => h('button', { class: id === reqProject ? 'primary' : '', onclick: () => { reqProject = id; render(); } }, label))),
-        shown.length ? shown.map((x) => { const [label, chip] = L[x.status] || [x.status, '']; const ask = x.text.replace(/^\s*(Задача от владельца|Ответ владельца|Решение владельца)[^.:]*[.:]\s*/, '');
-          const gist = (x.answer.split('\n').map((l) => l.replace(/^[#>*\-\s]+/, '').replace(/[*`]/g, '').trim()).find((l) => l.length > 20) || '').slice(0, 220);
-          const d = h('details', { class: 'card', open: reqOpen.has(x.id) }, h('summary', { style: 'cursor:pointer' }, h('span', { class: `chip ${chip}` }, label), ' ', h('span', { class: 'chip acc' }, x.project), ' ', h('b', {}, x.agent), h('span', { class: 'muted small' }, ` ${x.role} · ${new Date(x.createdAt).toLocaleString('ru')}${x.answeredAt ? ` → ${time(x.answeredAt)}` : ''}${x.costUsd ? ` · $${x.costUsd.toFixed(2)}` : ''}`),
-              h('div', { style: 'margin-top:6px' }, ask.length > 200 ? `${ask.slice(0, 200)}…` : ask), gist ? h('div', { class: 'muted small', style: 'margin-top:4px' }, `→ ${gist}`) : null),
-            h('div', { class: 'quote small pre' }, x.text), x.error ? h('div', { class: 'chip bad' }, x.error.slice(0, 300)) : null, x.answer ? md(x.answer) : empty('Ответа ещё нет.'));
-          d.addEventListener('toggle', () => { if (d.open) reqOpen.add(x.id); else reqOpen.delete(x.id); });
-          return d; }) : empty('Поручений пока не было. Написать агенту можно на странице «Команда».')),
+        shown.filter((x) => !x.pinned).length ? shown.filter((x) => !x.pinned).map(row) : empty(shown.length ? 'Остальных нет: всё закреплено.' : 'Поручений пока не было. Написать агенту можно на странице «Команда».')),
     ];
   },
 
