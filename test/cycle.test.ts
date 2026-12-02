@@ -394,8 +394,10 @@ describe('gateway', () => {
     c.db.update('projects', project.id, { reviewChannel: 'C0REVIEW01' });
     await expect(reply('C0REVIEW01', '300.000009')).rejects.toThrow(/нет треда/);
     expect(sent).toEqual([]);
-    await c.team.gateway.approve(m.id, { text: 'Да, клиент работает как задумано.' });
-    expect(sent).toEqual([{ to: 'C0PODCHAN1', text: 'Да, клиент работает как задумано.', threadId: 'C0PODCHAN1:300.000001' }]);   // the owner's edit goes out
+    // a second click while the message is on its way sends nothing twice
+    const [one, two] = await Promise.allSettled([c.team.gateway.approve(m.id, { text: 'Да, клиент работает как задумано.' }), c.team.gateway.approve(m.id, { text: 'Да, клиент работает как задумано.' })]);
+    expect(one.status).toBe('fulfilled'); expect(two).toMatchObject({ status: 'rejected' });
+    expect(sent).toEqual([{ to: 'C0PODCHAN1', text: 'Да, клиент работает как задумано.', threadId: 'C0PODCHAN1:300.000001' }]);   // the owner's edit goes out, once
   });
 
   it('stops secrets and code at the border', async () => {

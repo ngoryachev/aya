@@ -403,6 +403,7 @@ export class Gateway {
   async approve(id: string, input: { text?: string; lesson?: { scope: StyleLesson['scope']; text?: string } } = {}): Promise<Message> {
     const m = this.message(id);
     if (m.status !== 'pending_approval') throw new TeamError(`сообщение в статусе ${m.status}`, 409);
+    if (this.sending.has(m.id)) throw new TeamError('сообщение уже отправляется: дождись результата', 409);
     const text = (input.text ?? m.draftText).trim();
     const edited = text !== m.draftText.trim();
     if (input.lesson && (edited || input.lesson.text)) {
@@ -431,7 +432,14 @@ export class Gateway {
     return this.message(m.id);
   }
 
+  /** Messages on their way out: a delivery takes seconds, and a second approval in that time must not send the text again. */
+  private sending = new Set<string>();
   private async deliver(id: string, text: string): Promise<Message> {
+    if (this.sending.has(id)) throw new TeamError('сообщение уже отправляется: дождись результата', 409);
+    this.sending.add(id);
+    try { return await this.deliverOnce(id, text); } finally { this.sending.delete(id); }
+  }
+  private async deliverOnce(id: string, text: string): Promise<Message> {
     const { team } = this; const m = this.message(id);
     if (m.kind === 'read') { await this.performRead(m.id, text, true); return this.message(m.id); }
     const agent = m.agentId ? team.agent(m.agentId) : null;

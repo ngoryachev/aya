@@ -23,11 +23,18 @@ function h(tag, attrs, ...kids) {
 
 function toast(text, err) { const t = $('#toast'); t.textContent = text; t.className = err ? 'err' : ''; t.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => { t.hidden = true; }, err ? 6000 : 2200); }
 
+// An action may take seconds (a message goes out through Slack): until it is over the page takes no other action, so a second click sends nothing twice.
+let acting = 0;
 async function api(method, path, body) {
-  const r = await fetch(`/api${path}`, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) { toast(j.error || `${r.status}`, true); throw new Error(j.error || r.status); }
-  return j;
+  const action = method !== 'GET';
+  if (action && acting) { toast('Предыдущее действие ещё выполняется'); throw new Error('busy'); }
+  if (action) { acting++; document.body.classList.add('acting'); }
+  try {
+    const r = await fetch(`/api${path}`, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { toast(j.error || `${r.status}`, true); throw new Error(j.error || r.status); }
+    return j;
+  } finally { if (action) { acting--; if (!acting) document.body.classList.remove('acting'); } }
 }
 /** Run an action, then reload the state whatever the focus is. */
 async function act(method, path, body, okText) { await api(method, path, body); dirty = false; if (okText) toast(okText); await load(true); }
