@@ -238,6 +238,13 @@ describe('schedules', () => {
     expect(() => c.team.decidePerson(polina!.id, false, () => card)).toThrow(/уже решено/);
     out.length = 0; c.team.wake(pm.id, 'owner_note', { text: 'y' }); await c.runtime.settle();
     expect(out.map((r) => r.state)).toEqual(['exists', 'exists', 'declined']);
+    // without an id the name settles it, written whichever way; a relative is proposed with a note
+    expect(c.team.proposePerson(pm.id, { name: 'Frolova Polina', address: '', title: '', expertise: '', why: 'та же Полина из Telegram', source: 'чат' }).state).toBe('exists');
+    expect(c.team.proposePerson(pm.id, { name: 'Roman Pastushenko', address: '', title: '', expertise: '', why: 'отклонённый, латиницей', source: 'чат' }).state).toBe('declined');
+    const kin = c.team.proposePerson(pm.id, { name: 'Олег Фролов', address: '', title: '', expertise: '', why: 'отвечает за бэкенд покупок', source: 'чат' });
+    expect(kin.state).toBe('proposed'); expect(kin.proposal!.similarTo).toBeNull();
+    const near = c.team.proposePerson(pm.id, { name: 'Ирина Фролова', address: 'U0IRINA0001', title: '', expertise: '', why: 'ведёт контент', source: 'канал' });
+    expect(near.proposal!.similarTo).toBe('Полина Фролова');
     // only the PM has the tool
     const dev = c.team.agentByAlias(project.id, 'Даша');
     c.runner.scripts.developer = async (_w, call) => { await expect(call('person_propose', ask('Кто-то', 'U0SOMEONE01'))).rejects.toThrow(); };

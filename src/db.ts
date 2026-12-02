@@ -162,6 +162,10 @@ const MIGRATIONS: string[] = [
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL, agent_id TEXT NOT NULL, name TEXT NOT NULL, address TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
     expertise TEXT NOT NULL DEFAULT '', why TEXT NOT NULL, source TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'proposed', persona_id TEXT, created_at TEXT NOT NULL, decided_at TEXT);
   `,
+  // a proposed person who looks like somebody already known: the owner is shown whom
+  `
+  ALTER TABLE person_proposals ADD COLUMN similar_to TEXT;
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */

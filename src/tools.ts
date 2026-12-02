@@ -316,14 +316,14 @@ export const TOOLS: ToolDef[] = [
     name: 'person_propose', description: 'Предложить владельцу завести карточку человека, которого встретил в переписке и которого нет в team_roster. Предлагай только тех, кто важен для проекта: решает наши вопросы, даёт нам работу или от него зависит наш результат. Случайных участников каналов не предлагай. Карточку заводит владелец своим одобрением; права писать человеку она не даёт, контакт запрашивается отдельно. Одного человека предлагают один раз: если он уже заведён, уже предложен или владелец его отклонил, инструмент так и ответит.',
     schema: {
       name: z.string().min(2).max(80).describe('Имя и фамилия так, как их пишет сам человек'),
-      slack_id: z.string().regex(/^[UW][A-Z0-9]{6,}$/).describe('Slack id из прочитанного (вида U0123ABCD): по нему людей не путают'),
+      slack_id: z.string().regex(/^[UW][A-Z0-9]{6,}$/).optional().describe('Slack id из прочитанного (вида U0123ABCD), если человек из Slack: по нему людей не путают. Без него человека узнают по имени'),
       title: z.string().max(120).describe('Должность или роль; пусто, если из переписки не видно').default(''),
       expertise: z.string().max(300).describe('Чем занимается, за что отвечает; только то, что видно из переписки').default(''),
       why: z.string().min(10).max(300).describe('Зачем проекту эта карточка: что от этого человека зависит'),
       source: z.string().min(5).max(300).describe('Откуда это известно: канал, тред, дата'),
     },
     handler: ({ team, agent }, a) => {
-      const r = team.proposePerson(agent.id, { name: a.name, address: a.slack_id, title: a.title, expertise: a.expertise, why: a.why, source: a.source });
+      const r = team.proposePerson(agent.id, { name: a.name, address: a.slack_id ?? '', title: a.title, expertise: a.expertise, why: a.why, source: a.source });
       const note = { exists: 'Этот человек уже заведён, смотри team_roster.', pending: 'Этот человек уже предложен, владелец ещё не ответил.', declined: 'Владелец отклонил карточку этого человека: не предлагай его снова.', proposed: 'Предложение ушло владельцу. Когда он ответит, тебя разбудят.' }[r.state];
       return { state: r.state, name: r.name, note };
     },
