@@ -156,6 +156,12 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE schedules ADD COLUMN once INTEGER NOT NULL DEFAULT 0;
   `,
+  // people the PM proposes to add as cards; the owner approves or declines each
+  `
+  CREATE TABLE person_proposals (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, agent_id TEXT NOT NULL, name TEXT NOT NULL, address TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
+    expertise TEXT NOT NULL DEFAULT '', why TEXT NOT NULL, source TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'proposed', persona_id TEXT, created_at TEXT NOT NULL, decided_at TEXT);
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */

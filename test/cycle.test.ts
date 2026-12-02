@@ -216,6 +216,35 @@ describe('memory', () => {
 });
 
 describe('schedules', () => {
+  it('lets the PM propose a card for a person, the owner decides, and nobody is proposed twice', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!; const out: any[] = [];
+    const ask = (name: string, slack_id: string) => ({ name, slack_id, title: 'QA', expertise: 'Контент уроков', why: 'Решает, какие видео показывать во вкладке', source: 'канал пода, 01.12' });
+    c.runner.scripts.pm = async (w, call) => {
+      if (w.reason !== 'owner_note') return;
+      out.push(await call('person_propose', ask('Полина Фролова', 'U08LUR81FLG')));
+      out.push(await call('person_propose', ask('Polina Frolova', 'U08LUR81FLG')));   // the same person in Latin letters
+      out.push(await call('person_propose', ask('Роман Пастушенко', 'U03H1RSS4KZ')));
+    };
+    c.team.wake(pm.id, 'owner_note', { text: 'x' }); await c.runtime.settle();
+    expect(out.map((r) => r.state)).toEqual(['proposed', 'pending', 'proposed']);
+    expect(c.team.personas().some((p) => p.address === 'U08LUR81FLG')).toBe(false);   // nothing exists before the owner says so
+    const [polina, roman] = c.team.personProposals('proposed');
+    c.team.decidePerson(polina!.id, true, (p) => createPersona(c.team, { name: p.name, title: p.title, channel: 'slack', address: p.address }));
+    c.team.decidePerson(roman!.id, false, () => { throw new Error('not made'); });
+    const card = c.team.personas().find((p) => p.address === 'U08LUR81FLG')!;
+    expect(card.name).toBe('Полина Фролова');
+    expect(c.team.gateway.contact(pm.id, card.id)).toBeUndefined();   // a card is knowledge, not a permission
+    expect(() => c.team.decidePerson(polina!.id, false, () => card)).toThrow(/уже решено/);
+    out.length = 0; c.team.wake(pm.id, 'owner_note', { text: 'y' }); await c.runtime.settle();
+    expect(out.map((r) => r.state)).toEqual(['exists', 'exists', 'declined']);
+    // only the PM has the tool
+    const dev = c.team.agentByAlias(project.id, 'Даша');
+    c.runner.scripts.developer = async (_w, call) => { await expect(call('person_propose', ask('Кто-то', 'U0SOMEONE01'))).rejects.toThrow(); };
+    c.team.wake(dev.id, 'owner_note', { text: 'x' }); await c.runtime.settle();
+    expect(c.team.personProposals().some((p) => p.address === 'U0SOMEONE01')).toBe(false);
+  });
+
   it('reminds an agent once at the moment it asked for', async () => {
     start(); await c.runtime.settle();
     const pm = c.team.pm(project.id)!; const got: string[] = [];
