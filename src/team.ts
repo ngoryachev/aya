@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Db, newId, now } from './db.js';
+import { compareNames } from './names.js';
 import type { Agent, Gap, Persona, PersonProposal, Project, Repo, Role, Task, TaskStatus, TeamEvent, Wakeup, IntakeGap } from './types.js';
 import { Decisions } from './decisions.js';
 import { Gateway } from './gateway.js';
@@ -101,12 +102,13 @@ export class Team {
    */
   proposePerson(agentId: string, input: { name: string; address: string; title: string; expertise: string; why: string; source: string }): { state: 'exists' | 'pending' | 'declined' | 'proposed'; name: string; proposal?: PersonProposal } {
     const agent = this.agent(agentId);
-    const norm = (s: string) => s.toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ').trim();
-    const same = (x: { name: string; address: string }) => (!!x.address && x.address === input.address) || norm(x.name) === norm(input.name);
+    // the id in the messenger settles it when both sides have one; otherwise the name, written whichever way
+    const same = (x: { name: string; address: string }) => (input.address && x.address ? x.address === input.address : compareNames(x.name, input.name) === 'same');
     const card = this.personas().find(same); if (card) return { state: 'exists', name: card.name };
     const before = this.personProposals().filter((x) => x.status !== 'approved').find(same);
     if (before) return { state: before.status === 'declined' ? 'declined' : 'pending', name: before.name };
-    const p: PersonProposal = { id: newId('pp'), projectId: agent.projectId, agentId, name: input.name.trim(), address: input.address, title: input.title.trim(), expertise: input.expertise.trim(), why: input.why.trim(), source: input.source.trim(), status: 'proposed', personaId: null, createdAt: now(), decidedAt: null };
+    const alike = [...this.personas(), ...this.personProposals('proposed')].filter((x) => compareNames(x.name, input.name) !== 'other').map((x) => x.name);
+    const p: PersonProposal = { id: newId('pp'), projectId: agent.projectId, agentId, name: input.name.trim(), address: input.address, title: input.title.trim(), expertise: input.expertise.trim(), why: input.why.trim(), source: input.source.trim(), status: 'proposed', personaId: null, createdAt: now(), decidedAt: null, similarTo: alike.length ? [...new Set(alike)].join(', ') : null };
     this.db.insert('person_proposals', p);
     this.emit({ type: 'person.proposed', projectId: p.projectId, actor: { kind: 'agent', id: agentId }, summary: `${agent.alias} предлагает завести карточку: ${p.name}${p.title ? `, ${p.title}` : ''}. Зачем: ${p.why}`, payload: { proposalId: p.id } });
     return { state: 'proposed', name: p.name, proposal: p };

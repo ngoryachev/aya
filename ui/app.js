@@ -556,7 +556,8 @@ function waitingCard(w, KIND, go) {
     return h('div', { class: 'card attn' }, head, h('div', { style: 'margin-top:6px' }, h('b', {}, w.title)),
       w.expertise ? h('div', { class: 'small', style: 'margin-top:4px' }, w.expertise) : null,
       h('div', { class: 'small', style: 'margin-top:4px' }, `Зачем: ${w.why}`),
-      h('div', { class: 'small muted', style: 'margin-top:4px' }, `Откуда: ${w.source} · Slack ${w.address}`),
+      h('div', { class: 'small muted', style: 'margin-top:4px' }, `Откуда: ${w.source}${w.address ? ` · Slack ${w.address}` : ''}`),
+      w.similarTo ? h('div', { class: 'small', style: 'margin-top:4px' }, h('b', {}, 'Похож на уже известных: '), w.similarTo, '. Проверь, не тот ли это человек.') : null,
       h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: () => actHere('POST', `/people/${w.id}/decide`, { approve: true }, 'Карточка заведена') }, 'Завести карточку'),
         h('button', { onclick: () => actHere('POST', `/people/${w.id}/decide`, { approve: false }, 'Не заводим') }, 'Не заводить')),
       h('p', { class: 'small muted' }, 'Карточка — это знание о человеке. Писать ему агент сможет только после отдельного одобрения контакта.'));

@@ -231,6 +231,8 @@ export interface Schedule {
 export interface PersonProposal {
   id: string; projectId: string; agentId: string; name: string; address: string; title: string; expertise: string;
   why: string; source: string; status: 'proposed' | 'approved' | 'declined'; personaId: string | null; createdAt: string; decidedAt: string | null;
+  /** Names of known people this one resembles without being surely the same. */
+  similarTo: string | null;
 }
 
 export interface TeamEvent {
