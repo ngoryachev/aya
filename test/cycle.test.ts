@@ -588,6 +588,22 @@ describe('autonomy', () => {
     expect([...c.executor.tasks.values()][0]!.answers).toHaveLength(1);
   });
 
+  it('follows the project\'s own step where it has one, and the common step elsewhere', async () => {
+    start(); await c.runtime.settle();
+    const role = leadRole().id; const other = createProject(c.team, { name: 'Другой', goal: 'x', executor: 'fake', start: false });
+    c.team.decisions.setLevel(role, 'process', 2, other.id);
+    expect(c.team.decisions.level(role, 'process', other.id)).toBe(2);
+    expect(c.team.decisions.level(role, 'process', project.id)).toBe(1);   // this project still asks the owner
+    await c.team.exec.sync(); await c.runtime.settle();
+    expect(c.team.decisions.list(project.id)[0]).toMatchObject({ status: 'candidate', classifiedBy: null });
+    c.team.decisions.setLevel(role, 'process', 3);
+    c.team.decisions.setLevel(role, 'process', 1, project.id);              // stricter here than in general
+    expect(c.team.decisions.level(role, 'process', project.id)).toBe(1);
+    c.team.decisions.setLevel(role, 'process', null, project.id);           // back to the common step
+    expect(c.team.decisions.level(role, 'process', project.id)).toBe(3);
+    expect(() => c.team.decisions.setLevel(role, 'process', null)).toThrow(/общую ступень/);
+  });
+
   it('never applies to an irreversible decision', async () => {
     start(); await c.runtime.settle();
     const lead = c.team.lead(project.id)!;

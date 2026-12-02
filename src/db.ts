@@ -166,6 +166,10 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE person_proposals ADD COLUMN similar_to TEXT;
   `,
+  // a project may have its own autonomy step for a role and a class, over the common one
+  `
+  CREATE TABLE project_autonomy (project_id TEXT NOT NULL, role_id TEXT NOT NULL, klass TEXT NOT NULL, level INTEGER NOT NULL, PRIMARY KEY (project_id, role_id, klass));
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */
