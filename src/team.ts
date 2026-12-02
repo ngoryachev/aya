@@ -342,8 +342,8 @@ export class Team {
   }
 
   // ------------------------------------------------------------------ memory
-  /** A note for the turns to come. With a topic it takes the place of the earlier note on the same topic instead of piling up next to it. */
-appendMemory(scope: 'agent' | 'project' | 'role', id: string, text: string, by: Actor, topic?: string | null) {
+  /** A note for the turns to come. With a topic it takes the place of the earlier note on the same topic instead of piling up next to it. Returns the notes it replaced. */
+  appendMemory(scope: 'agent' | 'project' | 'role', id: string, text: string, by: Actor, topic?: string | null): string[] {
     const table = scope === 'agent' ? 'agents' : scope === 'role' ? 'roles' : 'projects';
     const cur = this.db.get<{ memory: string }>(table, id)?.memory ?? '';
     const tag = topic?.trim().replace(/[\[\]\n]/g, ' ').trim() || null;
@@ -353,6 +353,7 @@ appendMemory(scope: 'agent' | 'project' | 'role', id: string, text: string, by: 
     this.db.update(table, id, { memory: [...kept, line].join('\n') });
     const projectId = scope === 'project' ? id : by.kind === 'agent' && by.id ? this.agent(by.id).projectId : scope === 'agent' ? this.agent(id).projectId : undefined;
     this.emit({ type: 'memory.appended', projectId, actor: by, summary: `Память (${scope === 'agent' ? 'агент' : scope === 'role' ? `роль ${this.role(id).title}` : 'проект'}): ${text.trim().slice(0, 120)}`, payload: { scope, id } });
+    return entries.filter((e) => !kept.includes(e));
   }
 
   /** The owner's rules for every project and every role. Only the owner writes them. */

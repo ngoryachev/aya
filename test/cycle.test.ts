@@ -203,8 +203,9 @@ describe('memory', () => {
     const by = { kind: 'owner' as const };
     c.team.appendMemory('project', project.id, 'Договорились о формате id', by);
     c.team.appendMemory('project', project.id, 'Три тикета ждут проверки\nвторая строка', by, 'статус фиксов');
-    c.team.appendMemory('project', project.id, 'Другое', by, 'план');
-    c.team.appendMemory('project', project.id, 'Все тикеты приняты', by, 'Статус фиксов');
+    expect(c.team.appendMemory('project', project.id, 'Другое', by, 'план')).toEqual([]);   // nothing was there on this topic
+    const replaced = c.team.appendMemory('project', project.id, 'Все тикеты приняты', by, 'Статус фиксов');
+    expect(replaced).toHaveLength(1); expect(replaced[0]).toContain('Три тикета ждут проверки\nвторая строка');   // the caller is told what went
     const m = c.team.project(project.id).memory;
     expect(m).toContain('Договорились о формате id');
     expect(m).toContain('[план]: Другое');
