@@ -209,6 +209,15 @@ export class ExecutorSync {
         const open = new Set(st.checkpoints.map((c) => c.ref));
         for (const c of st.checkpoints) {
           if (team.db.one<Checkpoint>('checkpoints', 'executor_ref = ?', c.ref)) continue;
+          // the executor asks again about the very comments the team already decided to leave as they are: the same answer, nobody is asked twice
+          const again = c.kind === 'pr_feedback' ? this.sameFeedback(t.id, c.payload) : undefined;
+          if (again) {
+            const response = { decision: 'skip', comment: 'Эти замечания уже рассмотрены, PR не меняем.' };
+            try { await this.forProject(t.projectId).answer(c.ref, response); } catch { continue; }
+            team.db.insert('checkpoints', { id: newId('c'), projectId: t.projectId, taskId: t.id, executorRef: c.ref, kind: c.kind, title: c.title, summary: c.summary, payload: c.payload, allowed: c.allowed, status: 'answered', decisionId: again.decisionId, response, createdAt: now() } satisfies Checkpoint);
+            team.emit({ type: 'checkpoint.repeated', projectId: t.projectId, actor: SYSTEM, taskId: t.id, summary: `Исполнитель повторно спросил про уже рассмотренные замечания к PR («${t.title}»): отвечено «пропустить», как в прошлый раз`, payload: { ref: c.ref } });
+            continue;
+          }
           const cp: Checkpoint = { id: newId('c'), projectId: t.projectId, taskId: t.id, executorRef: c.ref, kind: c.kind, title: c.title, summary: c.summary, payload: c.payload, allowed: c.allowed, status: 'open', decisionId: null, response: null, createdAt: now() };
           team.db.insert('checkpoints', cp);
           team.emit({ type: 'checkpoint.opened', projectId: t.projectId, actor: SYSTEM, taskId: t.id, summary: `Чекпоинт исполнителя (${KIND_TITLES[c.kind] ?? c.kind}): «${t.title}»`, payload: { checkpointId: cp.id, kind: c.kind } });
@@ -234,6 +243,14 @@ export class ExecutorSync {
       team.decisions.escalateStale();
       team.nudgeStalled();
     } finally { this.busy = false; }
+  }
+
+  /** An earlier question about exactly these pull request comments that was answered "skip". */
+  private sameFeedback(taskId: string, payload: unknown): Checkpoint | undefined {
+    const ids = (p: unknown) => { const cs = (p as { comments?: { id?: string }[] } | null)?.comments; return Array.isArray(cs) && cs.length && cs.every((x) => x?.id) ? cs.map((x) => x.id!).sort().join('|') : null; };
+    const key = ids(payload); if (!key) return undefined;
+    return this.team.db.all<Checkpoint>('checkpoints', "task_id = ? AND kind = 'pr_feedback' AND status = 'answered'", taskId)
+      .find((cp) => (cp.response as CheckpointResponse | null)?.decision === 'skip' && ids(cp.payload) === key);
   }
 
   /** Finished work goes back to the executor with a request: defects from the testers, or a base branch that moved. */

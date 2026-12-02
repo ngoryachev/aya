@@ -914,6 +914,19 @@ describe('merging', () => {
     await c.team.exec.sync();
     expect(c.team.exec.checkpoints(project.id).some((cp) => cp.executorRef === 'h-feedback')).toBe(true);
     expect(c.team.task(t!.id).status).toBe('verify');
+    // answered "skip", the executor asks about the same comments once more: it gets the same answer and nobody is woken
+    run.pending[0]!.payload = { comments: [{ id: 'review:1' }] };
+    const first = c.team.exec.checkpoints(project.id).find((cp) => cp.executorRef === 'h-feedback')!;
+    c.team.db.update('checkpoints', first.id, { status: 'answered', payload: { comments: [{ id: 'review:1' }] }, response: { decision: 'skip' } });
+    run.pending = [{ ref: 'h-feedback-2', kind: 'pr_feedback', title: 'Замечания к PR', summary: '1 new comment(s) on the PR', payload: { comments: [{ id: 'review:1' }] }, allowed: ['approve', 'skip', 'abort'] }];
+    const asked = c.team.db.all('wakeups', "reason = 'checkpoint'").length;
+    await c.team.exec.sync();
+    expect(c.team.exec.checkpoints(project.id).find((cp) => cp.executorRef === 'h-feedback-2')).toMatchObject({ status: 'answered', response: { decision: 'skip' } });
+    expect(c.team.db.all('wakeups', "reason = 'checkpoint'")).toHaveLength(asked);
+    // a new comment is a new question
+    run.pending = [{ ref: 'h-feedback-3', kind: 'pr_feedback', title: 'Замечания к PR', summary: '1 new comment(s) on the PR', payload: { comments: [{ id: 'review:2' }] }, allowed: ['approve', 'skip', 'abort'] }];
+    await c.team.exec.sync();
+    expect(c.team.db.all('wakeups', "reason = 'checkpoint'").length).toBeGreaterThan(asked);
     // the executor takes the comments into work, and finishes again
     run.pending = []; run.status = 'running';
     await c.team.exec.sync();
