@@ -148,9 +148,10 @@ export class Runtime {
     const fresh = team.db.get<Agent>('agents', agent.id);
     team.db.update('agents', agent.id, { status: fresh?.status === 'paused' ? 'paused' : 'idle', sessionId: result.sessionId ?? agent.sessionId });
     team.db.update('agent_runs', run.id, { status: aborted ? 'aborted' : result.error ? 'failed' : 'done', sessionId: result.sessionId, costUsd: result.costUsd, turns: result.turns, summary: result.text.slice(0, 30_000), error: result.error ?? null, endedAt: now() });
+    // counted by the order of events, not by the clock: two turns may start within one millisecond
     // a scheduled check that did something (told someone, wrote something down, asked, created) found something: its schedule speeds up
     if (!aborted && !result.error) {
-      const did = team.db.query<{ n: number }>("SELECT COUNT(*) n FROM events WHERE type = 'agent.tool' AND actor_id = ? AND ts >= ? AND (" + ACTIVE_TOOLS.map(() => 'payload LIKE ?').join(' OR ') + ')', agent.id, run.startedAt, ...ACTIVE_TOOLS.map((t) => `%"tool":"${t}"%`))[0]!.n > 0;
+      const did = team.db.query<{ n: number }>("SELECT COUNT(*) n FROM events WHERE type = 'agent.tool' AND actor_id = ? AND id > (SELECT COALESCE(MAX(id), 0) FROM events WHERE type = 'agent.run_started' AND actor_id = ?) AND (" + ACTIVE_TOOLS.map(() => 'payload LIKE ?').join(' OR ') + ')', agent.id, agent.id, ...ACTIVE_TOOLS.map((t) => `%"tool":"${t}"%`))[0]!.n > 0;
       for (const w of wakeups) if (w.reason === 'schedule' && w.payload.scheduleId) team.schedules.ran(String(w.payload.scheduleId), did);
     }
     // an interrupted turn keeps its work queued, so nothing the agent was told is lost
