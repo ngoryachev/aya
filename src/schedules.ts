@@ -43,9 +43,21 @@ export class Schedules {
     const spec = { at: input.at?.trim() || null, days: input.days?.length ? [...new Set(input.days)].sort() : null, everyMinutes: input.everyMinutes ?? null, minMinutes: input.minMinutes ?? null, paceMinutes: input.minMinutes ? input.everyMinutes ?? null : null };
     this.check(spec);
     if (!input.title.trim() || !input.text.trim()) throw new TeamError('у расписания должны быть название и поручение');
-    const s: Schedule = { id: newId('sch'), projectId: agent.projectId, agentId: agent.id, title: input.title.trim(), text: input.text.trim(), ...spec, enabled: true, lastRunAt: null, nextRunAt: nextRun(spec, at).toISOString(), createdAt: now() };
+    const s: Schedule = { id: newId('sch'), projectId: agent.projectId, agentId: agent.id, title: input.title.trim(), text: input.text.trim(), ...spec, once: false, enabled: true, lastRunAt: null, nextRunAt: nextRun(spec, at).toISOString(), createdAt: now() };
     this.team.db.insert('schedules', s);
     this.team.emit({ type: 'schedule.created', projectId: s.projectId, actor: OWNER, summary: `Расписание для ${agent.alias}: «${s.title}», ${this.describe(s)}`, payload: { scheduleId: s.id } });
+    return s;
+  }
+
+  /** A reminder an agent sets for itself: one wake-up at the given moment, with the text of what to do then. */
+  remind(agentId: string, when: Date, title: string, text: string, at = new Date()): Schedule {
+    const agent = this.team.agent(agentId);
+    if (Number.isNaN(when.getTime())) throw new TeamError('время напоминания не разобрано: укажи дату и время, например 2026-12-03T09:00');
+    if (when.getTime() <= at.getTime()) throw new TeamError('время напоминания уже прошло');
+    if (!title.trim() || !text.trim()) throw new TeamError('у напоминания должны быть название и текст');
+    const s: Schedule = { id: newId('sch'), projectId: agent.projectId, agentId: agent.id, title: title.trim(), text: text.trim(), at: null, days: null, everyMinutes: null, minMinutes: null, paceMinutes: null, once: true, enabled: true, lastRunAt: null, nextRunAt: when.toISOString(), createdAt: now() };
+    this.team.db.insert('schedules', s);
+    this.team.emit({ type: 'schedule.created', projectId: s.projectId, actor: { kind: 'agent', id: agent.id }, summary: `Напоминание для ${agent.alias}: «${s.title}», ${this.describe(s)}`, payload: { scheduleId: s.id } });
     return s;
   }
 
@@ -55,7 +67,7 @@ export class Schedules {
     // naming one kind of timing switches the schedule to it
     if (patch.at && patch.everyMinutes === undefined) next.everyMinutes = null;
     if (patch.everyMinutes && patch.at === undefined) next.at = null;
-    this.check(next);
+    if (!next.once) this.check(next);
     if (!next.everyMinutes) next.minMinutes = null;
     // a newly set pace starts at the slow end: it speeds up when a check finds something
     next.paceMinutes = next.minMinutes ? Math.min(Math.max(s.paceMinutes ?? next.everyMinutes!, next.minMinutes), next.everyMinutes!) : null;
@@ -71,7 +83,8 @@ export class Schedules {
     this.team.emit({ type: 'schedule.removed', projectId: s.projectId, actor: OWNER, summary: `Расписание «${s.title}» удалено`, payload: { scheduleId: id } });
   }
 
-  describe(s: Pick<Schedule, 'at' | 'days' | 'everyMinutes'> & Partial<Pick<Schedule, 'minMinutes' | 'paceMinutes'>>): string {
+  describe(s: Pick<Schedule, 'at' | 'days' | 'everyMinutes'> & Partial<Pick<Schedule, 'minMinutes' | 'paceMinutes' | 'once' | 'nextRunAt'>>): string {
+    if (s.once && s.nextRunAt) return `один раз, ${new Date(s.nextRunAt).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}`;
     if (s.everyMinutes && s.minMinutes) return `от ${s.minMinutes} до ${s.everyMinutes} мин, сейчас через ${s.paceMinutes ?? s.everyMinutes}`;
     if (s.everyMinutes) return `каждые ${s.everyMinutes} мин`;
     const names = ['пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс'];
@@ -99,7 +112,7 @@ export class Schedules {
     for (const s of this.team.db.all<Schedule>('schedules', 'enabled = 1 AND next_run_at <= ?', at.toISOString())) {
       if (this.team.project(s.projectId).status !== 'active') continue;
       const agent = this.team.agent(s.agentId);
-      this.team.db.update('schedules', s.id, { lastRunAt: at.toISOString(), nextRunAt: nextRun(s, at).toISOString() });
+      this.team.db.update('schedules', s.id, s.once ? { lastRunAt: at.toISOString(), enabled: false } : { lastRunAt: at.toISOString(), nextRunAt: nextRun(s, at).toISOString() });
       // an agent that has not got to the previous run yet is not given the same assignment twice
       if (!this.team.wake(agent.id, 'schedule', { scheduleId: s.id, title: s.title, text: s.text }, `sch:${s.id}`)) continue;
       this.team.emit({ type: 'schedule.fired', projectId: s.projectId, actor: SYSTEM, summary: `По расписанию «${s.title}»: ${agent.alias}`, payload: { scheduleId: s.id } });

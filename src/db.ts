@@ -152,6 +152,10 @@ const MIGRATIONS: string[] = [
   ALTER TABLE schedules ADD COLUMN min_minutes INTEGER;
   ALTER TABLE schedules ADD COLUMN pace_minutes INTEGER;
   `,
+  // one-time reminders
+  `
+  ALTER TABLE schedules ADD COLUMN once INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */

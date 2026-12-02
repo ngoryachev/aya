@@ -216,6 +216,21 @@ describe('memory', () => {
 });
 
 describe('schedules', () => {
+  it('reminds an agent once at the moment it asked for', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!; const got: string[] = [];
+    c.runner.scripts.pm = async (w) => { if (w.reason === 'schedule') got.push(String(w.payload.text)); };
+    const t0 = new Date(2026, 11, 2, 16, 0); const when = new Date(2026, 11, 3, 9, 0);
+    expect(() => c.team.schedules.remind(pm.id, new Date(2026, 11, 1, 9, 0), 'Поздно', 'Напомнить владельцу', t0)).toThrow(/уже прошло/);
+    const s = c.team.schedules.remind(pm.id, when, 'Авторевью', 'Напомнить владельцу включить авторевью', t0);
+    expect(c.team.schedules.tick(new Date(2026, 11, 3, 8, 59))).toBe(0);
+    expect(c.team.schedules.tick(when)).toBe(1);
+    await c.runtime.settle();
+    expect(got).toEqual(['Напомнить владельцу включить авторевью']);
+    expect(c.team.schedules.get(s.id).enabled).toBe(false);
+    expect(c.team.schedules.tick(new Date(2026, 11, 10, 9, 0))).toBe(0);   // once
+  });
+
   it('checks often while something is going on and backs off when it gets quiet', async () => {
     start(); await c.runtime.settle();
     const pm = c.team.pm(project.id)!; let news = false;
