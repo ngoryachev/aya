@@ -390,6 +390,9 @@ describe('gateway', () => {
     await expect(reply('C0PODCHAN1', '300.000009')).rejects.toThrow(/нет треда/);
     const m = await reply('C0PODCHAN1');
     expect(m).toMatchObject({ status: 'pending_approval', kind: 'thread_reply', threadId: 'C0PODCHAN1:300.000001' });
+    // the review channel is open for thread answers without being listed
+    c.db.update('projects', project.id, { reviewChannel: 'C0REVIEW01' });
+    await expect(reply('C0REVIEW01', '300.000009')).rejects.toThrow(/нет треда/);
     expect(sent).toEqual([]);
     await c.team.gateway.approve(m.id, { text: 'Да, клиент работает как задумано.' });
     expect(sent).toEqual([{ to: 'C0PODCHAN1', text: 'Да, клиент работает как задумано.', threadId: 'C0PODCHAN1:300.000001' }]);   // the owner's edit goes out
