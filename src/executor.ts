@@ -99,6 +99,13 @@ export interface AnswerProposal extends CheckpointResponse {
 /** Keeps team tasks in step with the executor and turns its checkpoints into decisions of the team. */
 const run = promisify(execFile);
 
+/** What to say in one line about a failed update: the lines that name the failure, not the decoration around them. */
+export function whyFailed(output: string): string {
+  const lines = output.split('\n').map((l) => l.trim()).filter((l) => /[\p{L}\d]{3}/u.test(l));
+  const named = lines.filter((l) => /^(FAIL|✗|×|Error\b|error\b|!!|npm ERR|fatal:)/.test(l));
+  return [...new Set(named.length ? named : lines.slice(-2))].slice(0, 4).join(' · ').slice(0, 400) || 'причина в выводе не названа';
+}
+
 export class ExecutorSync {
   private timer: NodeJS.Timeout | null = null;
   private busy = false;
@@ -110,7 +117,7 @@ export class ExecutorSync {
   updateCommand: string | null = process.env.AYA_EXECUTOR_UPDATE?.trim() || null;
   /** Runs the update command and returns the end of what it printed. Replaced in tests. */
   runUpdate: (command: string) => Promise<{ ok: boolean; output: string }> = async (command) => {
-    const tail = (x: string) => x.replace(/\u001b\[[0-9;]*m/g, '').trim().split('\n').slice(-15).join('\n').slice(-1500);
+    const tail = (x: string) => x.replace(/\u001b\[[0-9;]*m/g, '').trim().split('\n').slice(-60).join('\n').slice(-5000);
     try { const r = await run('bash', ['-lc', command], { timeout: 30 * 60_000, maxBuffer: 64 * 1024 * 1024 }); return { ok: true, output: tail(`${r.stdout}\n${r.stderr}`) }; }
     catch (e) { const x = e as { stdout?: string; stderr?: string; message?: string }; return { ok: false, output: tail(`${x.stdout ?? ''}\n${x.stderr ?? ''}`) || String(x.message ?? e) }; }
   };
@@ -149,7 +156,7 @@ export class ExecutorSync {
     try {
       const r = await this.runUpdate(this.updateCommand);
       team.db.setSetting('executor.update_pending', '');
-      team.emit({ type: r.ok ? 'executor.updated' : 'executor.update_failed', projectId: p.projectId, actor: SYSTEM, summary: r.ok ? 'Исполнитель обновлён и перезапущен' : `Обновление исполнителя не прошло, повторять не будем: ${r.output.split('\n').slice(-2).join(' ').slice(0, 300)}`, payload: { ok: r.ok, output: r.output } });
+      team.emit({ type: r.ok ? 'executor.updated' : 'executor.update_failed', projectId: p.projectId, actor: SYSTEM, summary: r.ok ? 'Исполнитель обновлён и перезапущен' : `Обновление исполнителя не прошло, повторять не будем: ${whyFailed(r.output)}`, payload: { ok: r.ok, output: r.output } });
       if (team.db.get('agents', p.agentId)) team.wake(p.agentId, 'executor_updated', { ok: r.ok, output: r.output }, `upd:${p.at}`);
     } finally { this.updating = false; }
   }

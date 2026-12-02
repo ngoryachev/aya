@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { makeTeam, type Script } from './fakes.js';
 import { callTool, toolsFor } from '../src/tools.js';
+import { whyFailed } from '../src/executor.js';
 import { createPersona, createProject } from '../src/seed.js';
 import type { Project, Persona, Decision, Message } from '../src/types.js';
 
@@ -1086,6 +1087,9 @@ describe('updating the executor itself', () => {
     expect(ran).toHaveLength(2);
     expect(c.team.db.all('events', "type = 'executor.update_failed'")).toHaveLength(1);
     expect(c.team.exec.pendingUpdate()).toBeNull();
+    // the feed names the failure, not the decoration around it
+    expect(whyFailed('ok\n ⎯⎯⎯⎯[1/2]⎯\n FAIL  test/a.test.ts > does it\nError: Test timed out in 5000ms.\n   |   ^\n⎯⎯⎯⎯[2/2]⎯\n')).toBe('FAIL  test/a.test.ts > does it · Error: Test timed out in 5000ms.');
+    expect(whyFailed('step one\nstep two\ncould not restart')).toBe('step two · could not restart');
     // only the tech lead has it
     expect(toolsFor('developer', []).some((t) => t.name === 'executor_update')).toBe(false);
   });
