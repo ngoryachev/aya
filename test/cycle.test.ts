@@ -1058,3 +1058,35 @@ describe('sessions', () => {
     expect(resumes.at(-1)).toBeNull();
   });
 });
+
+describe('updating the executor itself', () => {
+  it('waits until the executor runs nothing, updates once and tells the agent who asked', async () => {
+    start(); await c.runtime.settle();
+    const lead = c.team.lead(project.id)!;
+    const tool = toolsFor('techlead', []).find((t) => t.name === 'executor_update')!;
+    const ask = () => callTool(tool, { team: c.team, agent: lead } as never, {});
+    // not set up on this machine: the agent is told so, nothing is queued
+    c.team.exec.updateCommand = null;
+    expect((await ask()).text).toContain('не настроено');
+    c.team.exec.updateCommand = 'update-the-executor';
+    const ran: string[] = []; let ok = true;
+    c.team.exec.runUpdate = async (cmd) => { ran.push(cmd); return { ok, output: ok ? 'restarted' : 'tests failed' }; };
+    let busy = 2; (c.executor as { running?: () => Promise<number> }).running = async () => busy;
+    expect((await ask()).isError).toBe(false);
+    expect((await ask()).text).toContain('уже запрошено');   // a second request does not queue a second update
+    await c.team.exec.sync(); await c.team.exec.sync();
+    expect(ran).toHaveLength(0);   // work in flight: not yet
+    expect(c.team.db.all('events', "type = 'executor.update_waiting'")).toHaveLength(1);   // said once
+    busy = 0; await c.team.exec.sync(); await c.team.exec.sync();
+    expect(ran).toEqual(['update-the-executor']);   // once
+    expect(c.team.db.all('events', "type = 'executor.updated'")).toHaveLength(1);
+    expect(c.team.db.all<{ payload: string }>('wakeups', "agent_id = ? AND reason = 'executor_updated'", lead.id)).toHaveLength(1);
+    // a failed update is reported and not tried again
+    ok = false; await ask(); await c.team.exec.sync(); await c.team.exec.sync();
+    expect(ran).toHaveLength(2);
+    expect(c.team.db.all('events', "type = 'executor.update_failed'")).toHaveLength(1);
+    expect(c.team.exec.pendingUpdate()).toBeNull();
+    // only the tech lead has it
+    expect(toolsFor('developer', []).some((t) => t.name === 'executor_update')).toBe(false);
+  });
+});
