@@ -605,8 +605,15 @@ describe('obsolete tasks', () => {
     const r = c.team.markObsolete(started.id, 'Больше не нужно', { kind: 'agent', id: c.team.pm(project.id)!.id });
     expect(r.applied).toBe(false);
     expect(c.team.task(started.id).status).toBe('in_progress');
+    const ref = started.executorRef!;
+    const waiting = c.team.exec.checkpoints(project.id).filter((cp) => cp.taskId === started.id && (cp.status === 'open' || cp.status === 'proposed'));
     c.team.decisions.classify(r.decisionId!, { pivotal: false, decider: { kind: 'owner' }, chosen: 'obsolete' });
     expect(c.team.task(started.id).status).toBe('obsolete');
+    // the executor stops too, and what it was asking is no longer a question to anyone
+    await new Promise((r) => setTimeout(r, 10));
+    expect(c.executor.tasks.get(ref)!.status).toBe('aborted');
+    expect(c.team.task(started.id).executorRef).toBeNull();
+    for (const cp of waiting) expect(c.team.exec.checkpoint(cp.id).status).toBe('gone');
   });
 });
 

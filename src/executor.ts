@@ -127,7 +127,15 @@ export class ExecutorSync {
   }
 
   /** Take a task back from the executor: the run is dropped for good and the task stays with its developer, to be done directly or started again. */
-  async stop(taskId: string, agentId: string, why: string): Promise<Task> {
+  /** Work on a task that is no longer needed stops at the executor too: a run left waiting for an answer would go on once somebody answers it. */
+  async release(taskId: string, why: string): Promise<void> {
+    const t = this.team.task(taskId);
+    if (!t.executorRef || t.merged || ['failed', 'aborted', 'closed', 'merged', 'pr_open', 'succeeded'].includes(t.executorStatus ?? '')) return;
+    try { await this.stop(taskId, SYSTEM, why); }
+    catch (e) { this.team.emit({ type: 'executor.error', projectId: t.projectId, actor: SYSTEM, taskId: t.id, summary: `Не удалось остановить запуск исполнителя по «${t.title}»: ${e instanceof Error ? e.message : String(e)}` }); }
+  }
+
+  async stop(taskId: string, by: string | Actor, why: string): Promise<Task> {
     const { team } = this; const t = team.task(taskId); const p = team.project(t.projectId);
     if (!t.executorRef || ['failed', 'aborted', 'closed', 'merged', 'pr_open'].includes(t.executorStatus ?? '')) throw new TeamError('у задачи нет идущего запуска исполнителя');
     const ex = this.forProject(p.id);
@@ -139,7 +147,7 @@ export class ExecutorSync {
       team.db.update('checkpoints', cp.id, { status: 'gone' });
       if (cp.decisionId) { const d = team.decisions.get(cp.decisionId); if (d.status !== 'resolved' && d.status !== 'cancelled') team.decisions.cancel(d.id, SYSTEM, 'запуск исполнителя остановлен'); }
     }
-    team.emit({ type: 'executor.aborted', projectId: p.id, actor: { kind: 'agent', id: agentId }, taskId: t.id, summary: `Запуск исполнителя по «${t.title}» остановлен (${dropped}): ${why.slice(0, 200)}`, payload: { ref: dropped, why } });
+    team.emit({ type: 'executor.aborted', projectId: p.id, actor: typeof by === 'string' ? { kind: 'agent', id: by } : by, taskId: t.id, summary: `Запуск исполнителя по «${t.title}» остановлен (${dropped}): ${why.slice(0, 200)}`, payload: { ref: dropped, why } });
     return team.task(t.id);
   }
 
