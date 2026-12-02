@@ -29,6 +29,8 @@ export interface Executor {
   abort?(ref: string): Promise<void>;
   /** The page of this work in the executor's own interface, for a person to open. */
   pageUrl?(ref: string): string | null;
+  /** How many pieces of work the executor is running right now, whoever started them. */
+  running?(): Promise<number>;
 }
 
 interface SdlcTask { id: string; status: string; prUrl: string | null; branch: string | null }
@@ -77,6 +79,7 @@ export class SdlcExecutor implements Executor {
 
   async land(ref: string) { await this.call('POST', `/tasks/${ref}/land`, {}); }
   async abort(ref: string) { await this.call('POST', `/tasks/${ref}/abort`, {}); }
+  async running() { return (await this.call<{ tasks: SdlcTask[] }>('GET', '/tasks')).tasks.filter((t) => t.status === 'running' || t.status === 'created').length; }
 }
 
 const DECISION_LABELS: Record<string, string> = {
@@ -102,6 +105,54 @@ export class ExecutorSync {
   /** Tasks whose repeated question about the same comments was already mentioned in the feed. */
   private repeated = new Set<string>();
   constructor(private team: Team, public executors: Record<string, Executor>) {}
+
+  /** The command that brings the executor itself up to date (AYA_EXECUTOR_UPDATE). Without it the update is not offered. */
+  updateCommand: string | null = process.env.AYA_EXECUTOR_UPDATE?.trim() || null;
+  /** Runs the update command and returns the end of what it printed. Replaced in tests. */
+  runUpdate: (command: string) => Promise<{ ok: boolean; output: string }> = async (command) => {
+    const tail = (x: string) => x.replace(/\u001b\[[0-9;]*m/g, '').trim().split('\n').slice(-15).join('\n').slice(-1500);
+    try { const r = await run('bash', ['-lc', command], { timeout: 30 * 60_000, maxBuffer: 64 * 1024 * 1024 }); return { ok: true, output: tail(`${r.stdout}\n${r.stderr}`) }; }
+    catch (e) { const x = e as { stdout?: string; stderr?: string; message?: string }; return { ok: false, output: tail(`${x.stdout ?? ''}\n${x.stderr ?? ''}`) || String(x.message ?? e) }; }
+  };
+  private updating = false;
+
+  /** The update an agent asked for and that waits for the executor to be idle. */
+  pendingUpdate(): { projectId: string; agentId: string; at: string; waiting?: boolean } | null { const v = this.team.db.setting('executor.update_pending'); return v ? JSON.parse(v) : null; }
+
+  /**
+   * An agent asks to bring the executor up to date after its code changed. Nothing runs here: the update starts on a
+   * later pass, once the executor runs no work at all, so nobody's task is cut in the middle.
+   */
+  requestUpdate(agentId: string): string {
+    if (!this.updateCommand) throw new TeamError('обновление исполнителя здесь не настроено: скажи об этом владельцу');
+    const a = this.team.agent(agentId);
+    if (!this.forProject(a.projectId).running) throw new TeamError('этот исполнитель не сообщает, занят ли он: обновить его отсюда нельзя');
+    if (this.updating) return 'Обновление уже идёт, результат придёт отдельным сообщением.';
+    if (this.pendingUpdate()) return 'Обновление уже запрошено и ждёт, пока исполнитель освободится. Результат придёт отдельным сообщением.';
+    this.team.db.setSetting('executor.update_pending', JSON.stringify({ projectId: a.projectId, agentId, at: now() }));
+    this.team.emit({ type: 'executor.update_requested', projectId: a.projectId, actor: { kind: 'agent', id: agentId }, summary: `${a.alias} просит обновить исполнителя: начнётся, когда у исполнителя не останется работы в ходу` });
+    return 'Запрошено. Обновление начнётся само, когда исполнитель не будет занят ни одной задачей; результат придёт тебе отдельным сообщением. Ничего больше делать не нужно, повторно не запрашивай.';
+  }
+
+  /** Runs the requested update once the executor is idle. One attempt: a failed update is reported, not repeated. */
+  private async maybeUpdate(): Promise<void> {
+    const p = this.pendingUpdate(); if (!p || this.updating || !this.updateCommand) return;
+    const { team } = this;
+    let busy: number;
+    try { busy = await this.forProject(p.projectId).running!(); } catch { return; }
+    if (busy > 0) {
+      if (!p.waiting) { team.db.setSetting('executor.update_pending', JSON.stringify({ ...p, waiting: true })); team.emit({ type: 'executor.update_waiting', projectId: p.projectId, actor: SYSTEM, summary: `Обновление исполнителя ждёт: у него в работе задач — ${busy}` }); }
+      return;
+    }
+    this.updating = true;
+    team.emit({ type: 'executor.update_started', projectId: p.projectId, actor: SYSTEM, summary: 'Исполнитель свободен: обновляем его' });
+    try {
+      const r = await this.runUpdate(this.updateCommand);
+      team.db.setSetting('executor.update_pending', '');
+      team.emit({ type: r.ok ? 'executor.updated' : 'executor.update_failed', projectId: p.projectId, actor: SYSTEM, summary: r.ok ? 'Исполнитель обновлён и перезапущен' : `Обновление исполнителя не прошло, повторять не будем: ${r.output.split('\n').slice(-2).join(' ').slice(0, 300)}`, payload: { ok: r.ok, output: r.output } });
+      if (team.db.get('agents', p.agentId)) team.wake(p.agentId, 'executor_updated', { ok: r.ok, output: r.output }, `upd:${p.at}`);
+    } finally { this.updating = false; }
+  }
 
   /** Merges a pull request on GitHub under the project's account. Replaced in tests. */
   mergePr: (url: string, method: 'merge' | 'squash' | 'rebase', ghUser: string | null) => Promise<void> = async (url, method, ghUser) => {
@@ -246,6 +297,7 @@ export class ExecutorSync {
       }
       team.decisions.escalateStale();
       team.nudgeStalled();
+      await this.maybeUpdate();
     } finally { this.busy = false; }
   }
 
