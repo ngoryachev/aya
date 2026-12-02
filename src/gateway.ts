@@ -217,7 +217,8 @@ export class Gateway {
    */
   async submitThreadReply(input: { agentId: string; channelId: string; threadTs: string; text: string; taskId?: string | null }): Promise<Message> {
     const { team } = this; const agent = team.agent(input.agentId); const project = team.project(agent.projectId);
-    const allowed = (project.writeChannels ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+    // the review channel is one the team already writes in: a thread there can be answered too
+    const allowed = [...new Set([...(project.writeChannels ?? '').split(',').map((x) => x.trim()).filter(Boolean), ...(project.reviewChannel ? [project.reviewChannel] : [])])];
     if (!allowed.includes(input.channelId)) throw new TeamError(allowed.length ? `в канал ${input.channelId} команда не пишет. Владелец открыл для ответов в тредах: ${allowed.join(', ')}` : 'владелец не открыл ни одного канала для ответов команды');
     if (!/^\d+\.\d+$/.test(input.threadTs)) throw new TeamError('thread_ts — метка времени первого сообщения треда, вида 1796133144.738129');
     if (!input.text.trim()) throw new TeamError('пустой текст');
