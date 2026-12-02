@@ -598,7 +598,16 @@ function connect() {
     if (!e.projectId || e.projectId === S?.projectId) { feed.push(e); if (feed.length > 600) feed.shift(); }
     clearTimeout(timer); timer = setTimeout(() => load(false), 350);
   });
-  es.onerror = () => { es.close(); setTimeout(connect, 2500); };
+  // the stream does not replay what was missed: after a break the state is read again
+  es.onopen = () => { if (lost) { lost = false; refresh(); } };
+  es.onerror = () => { lost = true; es.close(); setTimeout(connect, 2500); };
 }
+let lost = false;
+function refresh() { load(false).catch(() => {}); loadFeed().catch(() => {}); }
+// a phone puts a background tab to sleep and drops its stream without a word: coming back to the page reads the state again,
+// and a visible page checks once a minute in case the stream died silently
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+window.addEventListener('pageshow', (e) => { if (e.persisted) refresh(); });
+setInterval(() => { if (!document.hidden && !acting) refresh(); }, 60_000);
 
 load(true).then(() => { connect(); loadFeed(); }).catch(() => { $('#page').replaceChildren(h('div', { class: 'card' }, 'Нет доступа. Открой ссылку с токеном из журнала сервиса (вида /?t=…).')); });
