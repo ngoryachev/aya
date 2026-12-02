@@ -233,7 +233,7 @@ const VIEWS = {
   inbox() {
     if (!REQ) return [h('h1', {}, 'Поручения'), empty('Загружаю…')];
     const L = { queued: ['в очереди', ''], running: ['в работе', 'acc'], done: ['есть ответ', 'ok'], failed: ['сбой', 'bad'], aborted: ['прервано', 'warn'] };
-    const KIND = { decision: 'решение', message: 'сообщение на одобрение', contact: 'контакт на утверждение', merge: 'слияние' };
+    const KIND = { decision: 'решение', message: 'сообщение на одобрение', contact: 'контакт на утверждение', merge: 'слияние', person: 'карточка человека' };
     const all = REQ.assignments; const shown = reqProject ? all.filter((x) => x.projectId === reqProject) : all;
     const projects = [...new Map(all.map((x) => [x.projectId, x.project])).entries()];
     const stat = (n, l, attn) => h('div', { class: `card stat ${attn ? 'attn' : ''}` }, h('div', { class: 'n' }, n), h('div', { class: 'l' }, l));
@@ -551,6 +551,15 @@ function waitingCard(w, KIND, go) {
       h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: () => actHere('POST', `/messages/${w.id}/approve`, {}, 'Отправлено') }, 'Одобрить как есть'), h('div', { class: 'grow' }, reason),
         h('button', { onclick: () => (reason.value.trim() ? actHere('POST', `/messages/${w.id}/reject`, { reason: reason.value.trim() }, 'Отклонено') : toast('Напиши причину')) }, 'Отклонить')),
       h('p', { class: 'small muted' }, 'Поправить текст перед отправкой и сохранить урок стиля можно в «Подробно».'));
+  }
+  if (w.kind === 'person') {
+    return h('div', { class: 'card attn' }, head, h('div', { style: 'margin-top:6px' }, h('b', {}, w.title)),
+      w.expertise ? h('div', { class: 'small', style: 'margin-top:4px' }, w.expertise) : null,
+      h('div', { class: 'small', style: 'margin-top:4px' }, `Зачем: ${w.why}`),
+      h('div', { class: 'small muted', style: 'margin-top:4px' }, `Откуда: ${w.source} · Slack ${w.address}`),
+      h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: () => actHere('POST', `/people/${w.id}/decide`, { approve: true }, 'Карточка заведена') }, 'Завести карточку'),
+        h('button', { onclick: () => actHere('POST', `/people/${w.id}/decide`, { approve: false }, 'Не заводим') }, 'Не заводить')),
+      h('p', { class: 'small muted' }, 'Карточка — это знание о человеке. Писать ему агент сможет только после отдельного одобрения контакта.'));
   }
   return h('div', { class: 'card attn' }, head, h('div', { style: 'margin-top:6px' }, `Контакт: ${w.title}`),
     h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: () => actHere('POST', '/contacts', { agentId: w.agentId, personaId: w.personaId, status: 'approved' }, 'Контакт утверждён') }, 'Утвердить'),

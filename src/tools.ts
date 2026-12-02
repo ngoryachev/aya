@@ -313,6 +313,22 @@ export const TOOLS: ToolDef[] = [
     handler: ({ team, agent }, a) => { team.db.update('packages', a.package_id, { status: 'sent' }); team.emit({ type: 'package.sent', projectId: agent.projectId, actor: { kind: 'agent', id: agent.id }, summary: 'Пакет передан тестировщикам', payload: { packageId: a.package_id } }); return 'Отмечено.'; },
   },
   {
+    name: 'person_propose', description: 'Предложить владельцу завести карточку человека, которого встретил в переписке и которого нет в team_roster. Предлагай только тех, кто важен для проекта: решает наши вопросы, даёт нам работу или от него зависит наш результат. Случайных участников каналов не предлагай. Карточку заводит владелец своим одобрением; права писать человеку она не даёт, контакт запрашивается отдельно. Одного человека предлагают один раз: если он уже заведён, уже предложен или владелец его отклонил, инструмент так и ответит.',
+    schema: {
+      name: z.string().min(2).max(80).describe('Имя и фамилия так, как их пишет сам человек'),
+      slack_id: z.string().regex(/^[UW][A-Z0-9]{6,}$/).describe('Slack id из прочитанного (вида U0123ABCD): по нему людей не путают'),
+      title: z.string().max(120).describe('Должность или роль; пусто, если из переписки не видно').default(''),
+      expertise: z.string().max(300).describe('Чем занимается, за что отвечает; только то, что видно из переписки').default(''),
+      why: z.string().min(10).max(300).describe('Зачем проекту эта карточка: что от этого человека зависит'),
+      source: z.string().min(5).max(300).describe('Откуда это известно: канал, тред, дата'),
+    },
+    handler: ({ team, agent }, a) => {
+      const r = team.proposePerson(agent.id, { name: a.name, address: a.slack_id, title: a.title, expertise: a.expertise, why: a.why, source: a.source });
+      const note = { exists: 'Этот человек уже заведён, смотри team_roster.', pending: 'Этот человек уже предложен, владелец ещё не ответил.', declined: 'Владелец отклонил карточку этого человека: не предлагай его снова.', proposed: 'Предложение ушло владельцу. Когда он ответит, тебя разбудят.' }[r.state];
+      return { state: r.state, name: r.name, note };
+    },
+  },
+  {
     name: 'remind_me', description: 'Поставить себе напоминание на время: в указанный момент тебя разбудят с этим текстом, один раз. Для всего, что надо сделать не сейчас, а к сроку («напомни владельцу утром 3-го», «проверь завтра в 10»). Не полагайся на память: без напоминания ты проснёшься только по другому поводу.',
     schema: { when: z.string().describe('Дата и время по местному времени сервера, например 2026-12-03T09:00'), title: z.string().min(3).max(80), text: z.string().min(10).max(1500).describe('Что сделать в этот момент: так, чтобы было понятно без контекста') },
     handler: ({ team, agent }, a) => { const s = team.schedules.remind(agent.id, new Date(a.when), a.title, a.text); return { reminder: s.id, at: s.nextRunAt }; },
@@ -363,7 +379,7 @@ export const TOOLS: ToolDef[] = [
 const COMMON = ['gap_report', 'owner_report', 'remind_me', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
-  pm: [...COMMON, 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],
+  pm: [...COMMON, 'person_propose', 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],
   techlead: [...COMMON, 'task_create', 'task_assign', 'task_update', 'checkpoint_get', 'checkpoint_answer', 'decision_decide', 'executor_status', 'task_land', 'task_accept', 'review_mark', 'review_request'],
   architect: [...COMMON, 'task_create', 'decision_decide'],
   tester: [...COMMON, 'task_accept'],

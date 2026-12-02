@@ -45,6 +45,7 @@ export class OwnerNotifier {
       case 'decision.escalated': case 'decision.reply_unparsed': return { text: e.summary, page: 'decisions' };
       case 'gateway.approval_needed': { const m = this.team.gateway.message(p.messageId); const who = m.agentId ? this.team.agent(m.agentId).alias : ''; if (m.kind === 'read') return { text: `Запрос на чтение Slack ждёт одобрения: ${who}`, page: 'messages' }; const to = m.personaId ? this.team.persona(m.personaId).name : m.action?.type === 'tracker_update' ? `трекер ${m.action.key}` : m.action ? 'канал ревью' : ''; return { text: `Сообщение ждёт одобрения: ${who} → ${to}`, page: 'messages' }; }
       case 'gateway.contact_requested': return { text: e.summary, page: 'messages' };
+      case 'person.proposed': return { text: e.summary, page: 'inbox' };
       case 'task.status': return p.to === 'blocked' ? { text: `Задача заблокирована: ${e.summary}`, page: 'tasks' } : null;
       case 'runtime.budget_exhausted': case 'runtime.rate_limited': case 'agent.run_failed': return { text: e.summary, page: 'team' };
       case 'package.result': case 'task.merged': return { text: e.summary, page: 'tasks' };

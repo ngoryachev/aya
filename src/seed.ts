@@ -1,6 +1,6 @@
 import { newId, now } from './db.js';
 import type { Agent, DecisionClass, Node, Persona, Project, Role } from './types.js';
-import { OWNER, TeamError, type Team } from './team.js';
+import { OWNER, TeamError, type Actor, type Team } from './team.js';
 
 const ROLES: (Omit<Role, 'id' | 'tools' | 'model' | 'memory'>)[] = [
   { name: 'pm', title: 'ПМ', prompt: 'pm.md', responsibilities: 'Отвечает за продукт: что делаем и в каком порядке. Ведёт задачи, связь с трекером компании, пакеты для тестировщиков.', canDecide: ['process'] },
@@ -21,7 +21,7 @@ export function ensureBasics(team: Team, ownerName = 'Владелец') {
   if (!team.owner()) createPersona(team, { name: ownerName, title: 'Владелец', expertise: 'Все решения, которые не закрыты экспертами', isOwner: true });
 }
 
-export function createPersona(team: Team, input: Partial<Persona> & { name: string }): Persona {
+export function createPersona(team: Team, input: Partial<Persona> & { name: string }, by: Actor = OWNER): Persona {
   const p: Persona = {
     id: newId('per'), name: input.name.trim(), title: input.title ?? '', expertise: input.expertise ?? '', channel: input.channel ?? 'mock', address: input.address ?? '',
     timezone: input.timezone ?? null, responseHours: input.responseHours ?? 24, contactLimitPerWeek: input.contactLimitPerWeek ?? null,
@@ -30,7 +30,7 @@ export function createPersona(team: Team, input: Partial<Persona> & { name: stri
   };
   if (!p.name) throw new TeamError('у персоны должно быть имя');
   team.db.insert('personas', p);
-  team.emit({ type: 'persona.created', actor: OWNER, summary: `Персона: ${p.name}${p.title ? `, ${p.title}` : ''}`, payload: { personaId: p.id } });
+  team.emit({ type: 'persona.created', actor: by, summary: `Персона: ${p.name}${p.title ? `, ${p.title}` : ''}${by.kind === 'agent' && by.id ? ` (завёл агент ${team.agent(by.id).alias})` : ''}`, payload: { personaId: p.id } });
   return p;
 }
 

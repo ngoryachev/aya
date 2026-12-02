@@ -227,6 +227,12 @@ export interface Schedule {
   enabled: boolean; lastRunAt: string | null; nextRunAt: string; createdAt: string;
 }
 
+/** A person met in the correspondence whom the PM proposes to add as a card. The owner decides; a declined one is not proposed again. */
+export interface PersonProposal {
+  id: string; projectId: string; agentId: string; name: string; address: string; title: string; expertise: string;
+  why: string; source: string; status: 'proposed' | 'approved' | 'declined'; personaId: string | null; createdAt: string; decidedAt: string | null;
+}
+
 export interface TeamEvent {
   id: number; ts: string; projectId: string | null; type: string;
   actorKind: 'agent' | 'owner' | 'persona' | 'system'; actorId: string | null;

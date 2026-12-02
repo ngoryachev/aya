@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Db, newId, now } from './db.js';
-import type { Agent, Gap, Persona, Project, Repo, Role, Task, TaskStatus, TeamEvent, Wakeup, IntakeGap } from './types.js';
+import type { Agent, Gap, Persona, PersonProposal, Project, Repo, Role, Task, TaskStatus, TeamEvent, Wakeup, IntakeGap } from './types.js';
 import { Decisions } from './decisions.js';
 import { Gateway } from './gateway.js';
 import { ExecutorSync, type Executor } from './executor.js';
@@ -80,6 +80,37 @@ export class Team {
   task(id: string): Task { const t = this.db.get<Task>('tasks', id); if (!t) throw new TeamError(`задача ${id} не найдена`, 404); return t; }
   agents(projectId: string): Agent[] { return this.db.all<Agent>('agents', 'project_id = ? ORDER BY created_at', projectId); }
   personas(): Persona[] { return this.db.all<Persona>('personas', '1=1 ORDER BY is_owner DESC, name'); }
+
+  personProposals(status?: PersonProposal['status']): PersonProposal[] { return status ? this.db.all<PersonProposal>('person_proposals', 'status = ? ORDER BY created_at', status) : this.db.all<PersonProposal>('person_proposals', '1=1 ORDER BY created_at'); }
+  /** The owner's answer to a proposed card. `make` creates the card: it lives in seed.ts, next to the other ways a card appears. */
+  decidePerson(id: string, approve: boolean, make: (p: PersonProposal) => Persona): PersonProposal {
+    const p = this.db.get<PersonProposal>('person_proposals', id);
+    if (!p) throw new TeamError('предложение не найдено', 404);
+    if (p.status !== 'proposed') throw new TeamError(`по этому предложению уже решено: ${p.status}`, 409);
+    const persona = approve ? make(p) : null;
+    this.db.update('person_proposals', p.id, { status: approve ? 'approved' : 'declined', personaId: persona?.id ?? null, decidedAt: now() });
+    this.emit({ type: approve ? 'person.approved' : 'person.declined', projectId: p.projectId, actor: OWNER, summary: approve ? `Карточка заведена: ${p.name}` : `Карточку не заводим: ${p.name}`, payload: { proposalId: p.id, personaId: persona?.id ?? null } });
+    // the PM goes on with what it wanted the card for, or learns not to count on this person
+    this.wake(p.agentId, 'owner_change', { what: approve ? `Владелец одобрил карточку: ${p.name}. Она есть в team_roster. Писать этому человеку можно только после одобрения контакта.` : `Владелец отклонил карточку: ${p.name}. Этого человека не заводим и повторно не предлагаем.` }, `pp:${p.id}`);
+    return this.db.get<PersonProposal>('person_proposals', p.id)!;
+  }
+
+  /**
+   * The PM proposes a card for a person. A card is knowledge, not a permission, yet the owner approves each one:
+   * otherwise everybody ever seen in a channel ends up in the list. One person is proposed once, whatever the answer was.
+   */
+  proposePerson(agentId: string, input: { name: string; address: string; title: string; expertise: string; why: string; source: string }): { state: 'exists' | 'pending' | 'declined' | 'proposed'; name: string; proposal?: PersonProposal } {
+    const agent = this.agent(agentId);
+    const norm = (s: string) => s.toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ').trim();
+    const same = (x: { name: string; address: string }) => (!!x.address && x.address === input.address) || norm(x.name) === norm(input.name);
+    const card = this.personas().find(same); if (card) return { state: 'exists', name: card.name };
+    const before = this.personProposals().filter((x) => x.status !== 'approved').find(same);
+    if (before) return { state: before.status === 'declined' ? 'declined' : 'pending', name: before.name };
+    const p: PersonProposal = { id: newId('pp'), projectId: agent.projectId, agentId, name: input.name.trim(), address: input.address, title: input.title.trim(), expertise: input.expertise.trim(), why: input.why.trim(), source: input.source.trim(), status: 'proposed', personaId: null, createdAt: now(), decidedAt: null };
+    this.db.insert('person_proposals', p);
+    this.emit({ type: 'person.proposed', projectId: p.projectId, actor: { kind: 'agent', id: agentId }, summary: `${agent.alias} предлагает завести карточку: ${p.name}${p.title ? `, ${p.title}` : ''}. Зачем: ${p.why}`, payload: { proposalId: p.id } });
+    return { state: 'proposed', name: p.name, proposal: p };
+  }
   owner(): Persona | undefined { return this.db.one<Persona>('personas', 'is_owner = 1'); }
   agentByAlias(projectId: string, alias: string): Agent {
     const a = this.agents(projectId).find((x) => x.alias.toLowerCase() === alias.trim().toLowerCase() || x.id === alias);
