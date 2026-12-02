@@ -264,6 +264,7 @@ export class Team {
     const t = this.task(taskId);
     this.db.update('tasks', t.id, { obsoleteReason: reason });
     this.setTaskStatus(t.id, 'obsolete', by, reason);
+    void this.exec.release(t.id, `задача признана неактуальной: ${reason}`);
     const affected = this.dependents(t.id);
     if (affected.length) {
       this.emit({ type: 'task.review_needed', projectId: t.projectId, actor: SYSTEM, taskId: t.id, summary: `Зависимые задачи требуют пересмотра: ${affected.length}`, payload: { tasks: affected } });
