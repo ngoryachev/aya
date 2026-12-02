@@ -221,12 +221,16 @@ const VIEWS = {
     const classes = Object.keys(S.classes);
     const lvl = (roleId, k) => S.autonomyLevels.find((x) => x.roleId === roleId && x.klass === k)?.level ?? 1;
     const st = (roleId, k) => S.autonomy.find((x) => x.roleId === roleId && x.klass === k);
+    const own = (roleId, k) => (S.projectAutonomy || []).find((x) => x.roleId === roleId && x.klass === k)?.level ?? null;
+    const here = S.projects?.find((p) => p.id === S.projectId)?.name ?? 'этом проекте';
     return [h('h1', {}, 'Автономия'),
       h('p', { class: 'muted' }, 'Ступень 1: всё классифицируешь ты. Ступень 2: агент решает сам, ты видишь решение и можешь отменить. Ступень 3: полная автономия с выборочной проверкой. Необратимые решения всегда идут к тебе, на любой ступени.'),
-      S.roles.map((r) => h('div', { class: 'card scroll' }, h('h3', {}, r.title), h('table', {}, h('tr', {}, h('th', {}, 'Класс решений'), h('th', {}, 'Ты классифицировал'), h('th', {}, 'Самооценка совпала'), h('th', {}, 'Рекомендация принята'), h('th', {}, 'Отменено тобой'), h('th', {}, 'Ступень')),
+      h('p', { class: 'muted' }, `Общая ступень действует во всех проектах. Для проекта «${here}» можно задать свою: она важнее общей.`),
+      S.roles.map((r) => h('div', { class: 'card scroll' }, h('h3', {}, r.title), h('table', {}, h('tr', {}, h('th', {}, 'Класс решений'), h('th', {}, 'Ты классифицировал'), h('th', {}, 'Самооценка совпала'), h('th', {}, 'Рекомендация принята'), h('th', {}, 'Отменено тобой'), h('th', {}, 'Общая ступень'), h('th', {}, `В проекте «${here}»`)),
         classes.map((k) => { const s = st(r.id, k);
           return h('tr', {}, h('td', {}, S.classes[k]), h('td', {}, s?.classified ?? 0), h('td', {}, s?.classified ? `${s.matched} из ${s.classified}` : '—'), h('td', {}, s?.resolved ? `${s.recommended} из ${s.resolved}` : '—'), h('td', {}, s?.overridden ?? 0),
-            h('td', {}, h('select', { onchange: (e) => act('POST', '/autonomy', { roleId: r.id, klass: k, level: Number(e.target.value) }, 'Ступень изменена') }, [1, 2, 3].map((n) => h('option', { value: n, selected: lvl(r.id, k) === n }, n))))); })))),
+            h('td', {}, h('select', { onchange: (e) => act('POST', '/autonomy', { roleId: r.id, klass: k, level: Number(e.target.value) }, 'Ступень изменена') }, [1, 2, 3].map((n) => h('option', { value: n, selected: lvl(r.id, k) === n }, n)))),
+            h('td', {}, h('select', { onchange: (e) => act('POST', '/autonomy', { roleId: r.id, klass: k, level: e.target.value ? Number(e.target.value) : null, projectId: S.projectId }, 'Ступень проекта изменена') }, [['', 'как общая'], [1, '1'], [2, '2'], [3, '3']].map(([v, t]) => h('option', { value: v, selected: (own(r.id, k) ?? '') === v }, t))))); })))),
     ];
   },
 

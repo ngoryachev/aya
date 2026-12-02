@@ -31,14 +31,24 @@ export class Decisions {
   }
 
   // ------------------------------------------------------------------ autonomy
-  level(roleId: string, klass: DecisionClass): number {
-    return (this.team.db.query<{ level: number }>('SELECT level FROM autonomy WHERE role_id = ? AND klass = ?', roleId, klass)[0]?.level) ?? 1;
+  /** The step a role has for a class of decisions: the project's own when it has one, the common one otherwise. */
+  level(roleId: string, klass: DecisionClass, projectId?: string | null): number {
+    const own = projectId ? this.team.db.query<{ level: number }>('SELECT level FROM project_autonomy WHERE project_id = ? AND role_id = ? AND klass = ?', projectId, roleId, klass)[0]?.level : undefined;
+    return own ?? (this.team.db.query<{ level: number }>('SELECT level FROM autonomy WHERE role_id = ? AND klass = ?', roleId, klass)[0]?.level) ?? 1;
   }
-  setLevel(roleId: string, klass: DecisionClass, level: number) {
-    if (![1, 2, 3].includes(level)) throw new TeamError('уровень автономии: 1, 2 или 3');
+  /** `projectId`: the step for that project only; `level` null there returns the project to the common step. */
+  setLevel(roleId: string, klass: DecisionClass, level: number | null, projectId?: string | null) {
     const role = this.team.role(roleId);
-    this.team.db.run('INSERT INTO autonomy (role_id, klass, level) VALUES (?,?,?) ON CONFLICT(role_id, klass) DO UPDATE SET level = excluded.level', roleId, klass, level);
-    this.team.emit({ type: 'autonomy.changed', actor: OWNER, summary: `Автономия: ${role.title} / ${klass} → ступень ${level}`, payload: { roleId, klass, level } });
+    if (level === null) {
+      if (!projectId) throw new TeamError('общую ступень нельзя убрать: поставь 1');
+      this.team.db.run('DELETE FROM project_autonomy WHERE project_id = ? AND role_id = ? AND klass = ?', projectId, roleId, klass);
+      this.team.emit({ type: 'autonomy.changed', projectId, actor: OWNER, summary: `Автономия в проекте «${this.team.project(projectId).name}»: ${role.title} / ${klass} → как общая`, payload: { roleId, klass, level: null, projectId } });
+      return;
+    }
+    if (![1, 2, 3].includes(level)) throw new TeamError('уровень автономии: 1, 2 или 3');
+    if (projectId) this.team.db.run('INSERT INTO project_autonomy (project_id, role_id, klass, level) VALUES (?,?,?,?) ON CONFLICT(project_id, role_id, klass) DO UPDATE SET level = excluded.level', projectId, roleId, klass, level);
+    else this.team.db.run('INSERT INTO autonomy (role_id, klass, level) VALUES (?,?,?) ON CONFLICT(role_id, klass) DO UPDATE SET level = excluded.level', roleId, klass, level);
+    this.team.emit({ type: 'autonomy.changed', projectId: projectId ?? null, actor: OWNER, summary: `Автономия${projectId ? ` в проекте «${this.team.project(projectId).name}»` : ''}: ${role.title} / ${klass} → ступень ${level}`, payload: { roleId, klass, level, projectId: projectId ?? null } });
   }
 
   // ------------------------------------------------------------------ propose
@@ -68,7 +78,7 @@ export class Decisions {
     team.emit({ type: 'decision.candidate', projectId: d.projectId, actor: { kind: 'agent', id: agent.id }, taskId: d.taskId, decisionId: d.id, summary: `Кандидат в решения: «${d.title}»`, payload: { klass: d.klass, reversible: d.reversible, importance: d.importance, confidence: d.confidence, recommendation: d.recommendation, proposedPivotal: d.proposedPivotal, proposedDecider: d.proposedDecider } });
 
     // autonomy granted for the class: the agent's own classification is trusted. Irreversible decisions never qualify.
-    const level = d.reversible ? this.level(agent.roleId, d.klass) : 1;
+    const level = d.reversible ? this.level(agent.roleId, d.klass, d.projectId) : 1;
     if (level >= 2) {
       const needsReview = level === 2 || team.random() < team.auditRate;
       team.db.update('decisions', d.id, { pivotal: d.proposedPivotal, classifiedBy: 'autonomy', classifiedAt: now(), needsReview });

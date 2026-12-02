@@ -148,7 +148,7 @@ export function createHttpApp(team: Team, runtime: Runtime) {
       // what the owner asked the agents for, each with the answer of the turn that took it
       assignments: assignmentsOf(agents),
       schedules: team.schedules.list(projectId).map((s) => ({ ...s, when: team.schedules.describe(s) })),
-      autonomy: team.decisions.stats(projectId), autonomyLevels: db.query('SELECT role_id roleId, klass, level FROM autonomy'), messageStats: team.gateway.stats(projectId),
+      autonomy: team.decisions.stats(projectId), autonomyLevels: db.query('SELECT role_id roleId, klass, level FROM autonomy'), projectAutonomy: projectId ? db.query('SELECT role_id roleId, klass, level FROM project_autonomy WHERE project_id = ?', projectId) : [], messageStats: team.gateway.stats(projectId),
     });
   });
 
@@ -270,7 +270,7 @@ export function createHttpApp(team: Team, runtime: Runtime) {
   app.post('/api/decisions/:id/override', async (c) => { const b = z.object({ chosen: z.string(), comment: z.string().optional() }).parse(await c.req.json()); return c.json(team.decisions.override(c.req.param('id'), b.chosen, b.comment)); });
   app.post('/api/decisions/:id/review', async (c) => { const b = z.object({ ok: z.boolean(), note: z.string().optional() }).parse(await c.req.json()); return c.json(team.decisions.review(c.req.param('id'), b.ok, b.note)); });
   app.post('/api/decisions/:id/cancel', async (c) => { const b = z.object({ reason: z.string().optional() }).parse(await c.req.json().catch(() => ({}))); return c.json(team.decisions.cancel(c.req.param('id'), OWNER, b.reason)); });
-  app.post('/api/autonomy', async (c) => { const b = z.object({ roleId: z.string(), klass, level: z.number().int().min(1).max(3) }).parse(await c.req.json()); team.decisions.setLevel(b.roleId, b.klass, b.level); return c.json({ ok: true }); });
+  app.post('/api/autonomy', async (c) => { const b = z.object({ roleId: z.string(), klass, level: z.number().int().min(1).max(3).nullable(), projectId: z.string().nullable().optional() }).parse(await c.req.json()); team.decisions.setLevel(b.roleId, b.klass, b.level, b.projectId ?? null); return c.json({ ok: true }); });
 
   // ------------------------------------------------------------------ gateway
   app.post('/api/messages/:id/approve', async (c) => { const b = z.object({ text: z.string().optional(), lesson: z.object({ scope, text: z.string().optional() }).optional() }).parse(await c.req.json().catch(() => ({}))); return c.json(await team.gateway.approve(c.req.param('id'), b)); });
