@@ -99,6 +99,8 @@ const run = promisify(execFile);
 export class ExecutorSync {
   private timer: NodeJS.Timeout | null = null;
   private busy = false;
+  /** Tasks whose repeated question about the same comments was already mentioned in the feed. */
+  private repeated = new Set<string>();
   constructor(private team: Team, public executors: Record<string, Executor>) {}
 
   /** Merges a pull request on GitHub under the project's account. Replaced in tests. */
@@ -202,6 +204,17 @@ export class ExecutorSync {
         let st: ExecutorState;
         try { st = await this.forProject(t.projectId).state(t.executorRef!); }
         catch (e) { team.emit({ type: 'executor.error', projectId: t.projectId, actor: SYSTEM, taskId: t.id, summary: `Исполнитель не отвечает: ${e instanceof Error ? e.message : String(e)}` }); continue; }
+        // the executor asks again about the very comments the team already decided to leave as they are: it gets the same answer.
+        // Some executors ask so after every such answer, so this is said once and then stays out of the feed.
+        const fresh = st.checkpoints.filter((c) => !team.db.one<Checkpoint>('checkpoints', 'executor_ref = ?', c.ref));
+        if (fresh.length && fresh.length === st.checkpoints.length && fresh.every((c) => c.kind === 'pr_feedback' && this.sameFeedback(t.id, c.payload))) {
+          try { for (const c of fresh) await this.forProject(t.projectId).answer(c.ref, { decision: 'skip', comment: 'Эти замечания уже рассмотрены, PR не меняем.' }); } catch { continue; }
+          if (!this.repeated.has(t.id)) {
+            this.repeated.add(t.id);
+            team.emit({ type: 'checkpoint.repeated', projectId: t.projectId, actor: SYSTEM, taskId: t.id, summary: `Исполнитель повторно спрашивает про уже рассмотренные замечания к PR («${t.title}»): отвечаем «пропустить», как в прошлый раз, и больше об этом не сообщаем` });
+          }
+          continue;
+        }
         if (st.status !== t.executorStatus || (st.prUrl && st.prUrl !== t.prUrl) || (st.branch && st.branch !== t.branch)) {
           team.db.update('tasks', t.id, { executorStatus: st.status, prUrl: st.prUrl ?? t.prUrl, branch: st.branch ?? t.branch, updatedAt: now() });
           team.emit({ type: 'executor.status', projectId: t.projectId, actor: SYSTEM, taskId: t.id, summary: `Исполнитель: «${t.title}» — ${st.status}`, payload: { status: st.status, prUrl: st.prUrl, url: st.url } });
@@ -209,15 +222,6 @@ export class ExecutorSync {
         const open = new Set(st.checkpoints.map((c) => c.ref));
         for (const c of st.checkpoints) {
           if (team.db.one<Checkpoint>('checkpoints', 'executor_ref = ?', c.ref)) continue;
-          // the executor asks again about the very comments the team already decided to leave as they are: the same answer, nobody is asked twice
-          const again = c.kind === 'pr_feedback' ? this.sameFeedback(t.id, c.payload) : undefined;
-          if (again) {
-            const response = { decision: 'skip', comment: 'Эти замечания уже рассмотрены, PR не меняем.' };
-            try { await this.forProject(t.projectId).answer(c.ref, response); } catch { continue; }
-            team.db.insert('checkpoints', { id: newId('c'), projectId: t.projectId, taskId: t.id, executorRef: c.ref, kind: c.kind, title: c.title, summary: c.summary, payload: c.payload, allowed: c.allowed, status: 'answered', decisionId: again.decisionId, response, createdAt: now() } satisfies Checkpoint);
-            team.emit({ type: 'checkpoint.repeated', projectId: t.projectId, actor: SYSTEM, taskId: t.id, summary: `Исполнитель повторно спросил про уже рассмотренные замечания к PR («${t.title}»): отвечено «пропустить», как в прошлый раз`, payload: { ref: c.ref } });
-            continue;
-          }
           const cp: Checkpoint = { id: newId('c'), projectId: t.projectId, taskId: t.id, executorRef: c.ref, kind: c.kind, title: c.title, summary: c.summary, payload: c.payload, allowed: c.allowed, status: 'open', decisionId: null, response: null, createdAt: now() };
           team.db.insert('checkpoints', cp);
           team.emit({ type: 'checkpoint.opened', projectId: t.projectId, actor: SYSTEM, taskId: t.id, summary: `Чекпоинт исполнителя (${KIND_TITLES[c.kind] ?? c.kind}): «${t.title}»`, payload: { checkpointId: cp.id, kind: c.kind } });

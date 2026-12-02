@@ -923,7 +923,11 @@ describe('merging', () => {
     run.pending = [{ ref: 'h-feedback-2', kind: 'pr_feedback', title: 'Замечания к PR', summary: '1 new comment(s) on the PR', payload: { comments: [{ id: 'review:1' }] }, allowed: ['approve', 'skip', 'abort'] }];
     const asked = c.team.db.all('wakeups', "reason = 'checkpoint'").length;
     await c.team.exec.sync();
-    expect(c.team.exec.checkpoints(project.id).find((cp) => cp.executorRef === 'h-feedback-2')).toMatchObject({ status: 'answered', response: { decision: 'skip' } });
+    expect(run.pending).toEqual([]);   // answered at the executor
+    expect(c.team.exec.checkpoints(project.id).some((cp) => cp.executorRef === 'h-feedback-2')).toBe(false);
+    // and when it asks the same thing over and over, the feed hears of it once
+    for (const ref of ['h-again-1', 'h-again-2']) { run.status = 'waiting_hil'; run.pending = [{ ref, kind: 'pr_feedback', title: 'Замечания к PR', summary: '1 new comment(s) on the PR', payload: { comments: [{ id: 'review:1' }] }, allowed: ['approve', 'skip', 'abort'] }]; await c.team.exec.sync(); }
+    expect(c.team.db.all('events', "type = 'checkpoint.repeated'")).toHaveLength(1);
     expect(c.team.db.all('wakeups', "reason = 'checkpoint'")).toHaveLength(asked);
     // a new comment is a new question
     run.pending = [{ ref: 'h-feedback-3', kind: 'pr_feedback', title: 'Замечания к PR', summary: '1 new comment(s) on the PR', payload: { comments: [{ id: 'review:2' }] }, allowed: ['approve', 'skip', 'abort'] }];
