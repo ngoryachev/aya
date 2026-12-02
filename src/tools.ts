@@ -210,7 +210,12 @@ export const TOOLS: ToolDef[] = [
   {
     name: 'memory_append', description: 'Записать в память то, что пригодится в следующих ходах: договорённость, вывод, факт о проекте. scope=agent: твоя личная память; scope=project: общая память команды; scope=role: память твоей роли, её читают агенты этой роли во всех проектах. В память роли пиши только то, что верно для любого проекта: приём работы, правило владельца для роли. Названий, задач и людей этого проекта там быть не должно. Если запись обновляет картину, которая уже есть в памяти (статус, план, список), дай ей ту же тему (topic): новая запись заменит прежнюю, и в памяти не останется устаревшего.',
     schema: { scope: z.enum(['agent', 'project', 'role']), text: z.string(), topic: z.string().max(60).optional().describe('Короткая тема, например «статус фиксов». Запись с такой же темой заменяется') },
-    handler: (ctx, a) => { ctx.team.appendMemory(a.scope, a.scope === 'agent' ? ctx.agent.id : a.scope === 'role' ? ctx.agent.roleId : ctx.agent.projectId, a.text, actorOf(ctx), a.topic ?? null); return a.topic ? 'Записано, прежняя запись на эту тему заменена.' : 'Записано.'; },
+    handler: (ctx, a) => {
+      const replaced = ctx.team.appendMemory(a.scope, a.scope === 'agent' ? ctx.agent.id : a.scope === 'role' ? ctx.agent.roleId : ctx.agent.projectId, a.text, actorOf(ctx), a.topic ?? null);
+      if (!a.topic) return 'Записано.';
+      // the agent sees what it has just replaced: a note lost without a word cannot be put back
+      return replaced.length ? `Записано. Заменена прежняя запись на эту тему:\n${replaced.join('\n')}` : 'Записано. Прежней записи на эту тему не было.';
+    },
   },
   {
     name: 'tracker_list', description: 'Открытые задачи в трекере компании. Без аргументов показывает задачи этого проекта: так и вызывай. Свою область задавай, только когда нужна именно другая.',
