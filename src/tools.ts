@@ -313,6 +313,11 @@ export const TOOLS: ToolDef[] = [
     handler: ({ team, agent }, a) => { team.db.update('packages', a.package_id, { status: 'sent' }); team.emit({ type: 'package.sent', projectId: agent.projectId, actor: { kind: 'agent', id: agent.id }, summary: 'Пакет передан тестировщикам', payload: { packageId: a.package_id } }); return 'Отмечено.'; },
   },
   {
+    name: 'remind_me', description: 'Поставить себе напоминание на время: в указанный момент тебя разбудят с этим текстом, один раз. Для всего, что надо сделать не сейчас, а к сроку («напомни владельцу утром 3-го», «проверь завтра в 10»). Не полагайся на память: без напоминания ты проснёшься только по другому поводу.',
+    schema: { when: z.string().describe('Дата и время по местному времени сервера, например 2026-12-03T09:00'), title: z.string().min(3).max(80), text: z.string().min(10).max(1500).describe('Что сделать в этот момент: так, чтобы было понятно без контекста') },
+    handler: ({ team, agent }, a) => { const s = team.schedules.remind(agent.id, new Date(a.when), a.title, a.text); return { reminder: s.id, at: s.nextRunAt }; },
+  },
+  {
     name: 'owner_report', description: 'Сообщить владельцу то, что ему нужно узнать сейчас: человек написал что-то, что его касается; изменились планы или сроки; в регулярной проверке нашлось новое. Одна-три фразы, по сути. Не для отчёта о сделанном (он и так в итоге хода) и не для вопроса с выбором (для него decision_propose).',
     schema: { text: z.string().min(10).max(1200), task_id: z.string().optional() },
     handler: ({ team, agent }, a) => { team.emit({ type: 'agent.report', projectId: agent.projectId, actor: { kind: 'agent', id: agent.id }, taskId: a.task_id ?? null, summary: `${agent.alias}: ${a.text.replace(/\s+/g, ' ').slice(0, 600)}`, payload: { text: a.text } }); return 'Передано владельцу.'; },
@@ -355,7 +360,7 @@ export const TOOLS: ToolDef[] = [
   },
 ];
 
-const COMMON = ['gap_report', 'owner_report', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
+const COMMON = ['gap_report', 'owner_report', 'remind_me', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
   pm: [...COMMON, 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],

@@ -222,6 +222,8 @@ export interface Schedule {
   minMinutes: number | null;
   /** The pause before the next check right now, for a schedule with `minMinutes`. */
   paceMinutes: number | null;
+  /** A reminder: fires once at `nextRunAt` and is switched off. */
+  once: boolean;
   enabled: boolean; lastRunAt: string | null; nextRunAt: string; createdAt: string;
 }
 
