@@ -170,6 +170,10 @@ const MIGRATIONS: string[] = [
   `
   CREATE TABLE project_autonomy (project_id TEXT NOT NULL, role_id TEXT NOT NULL, klass TEXT NOT NULL, level INTEGER NOT NULL, PRIMARY KEY (project_id, role_id, klass));
   `,
+  // a report to the owner that is no longer open: the owner dealt with it, or the agent saw that the matter is closed
+  `
+  CREATE TABLE report_settled (event_id INTEGER PRIMARY KEY, by_kind TEXT NOT NULL, by_id TEXT, why TEXT NOT NULL DEFAULT '', at TEXT NOT NULL);
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */

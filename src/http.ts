@@ -108,7 +108,7 @@ export function createHttpApp(team: Team, runtime: Runtime) {
       // what the teams had no means to do: things to add to the tool, not questions to answer
       gaps: team.gaps(undefined, 'open').map((g) => ({ ...g, project: name(g.projectId), agent: all.find((a) => a.id === g.agentId)?.alias ?? '', task: g.taskId ? db.get<Task>('tasks', g.taskId)?.title ?? null : null })),
       // what the agents wanted the owner to know at once, the latest first
-      reports: db.all<{ id: number; ts: string; projectId: string | null; actorId: string | null; taskId: string | null; payload: { text?: string } }>('events', "type = 'agent.report' ORDER BY id DESC LIMIT 30").map((e) => ({ id: e.id, at: e.ts, projectId: e.projectId, project: e.projectId ? name(e.projectId) : '', agent: all.find((a) => a.id === e.actorId)?.alias ?? '', text: e.payload.text ?? '' })),
+      reports: team.openReports().map((e) => ({ id: e.id, at: e.ts, projectId: e.projectId, project: e.projectId ? name(e.projectId) : '', agent: all.find((a) => a.id === e.actorId)?.alias ?? '', text: e.payload.text ?? '' })),
       // work that is with the executor right now: the owner may want to look at it there
       atExecutor: db.all<Task>('tasks', "executor_ref IS NOT NULL AND status = 'in_progress'").map((t) => ({ projectId: t.projectId, project: name(t.projectId), taskId: t.id, title: t.title, executorStatus: t.executorStatus, executorUrl: team.exec.pageUrl(t) })) });
   });
@@ -275,6 +275,7 @@ export function createHttpApp(team: Team, runtime: Runtime) {
   // ------------------------------------------------------------------ gateway
   app.post('/api/messages/:id/approve', async (c) => { const b = z.object({ text: z.string().optional(), lesson: z.object({ scope, text: z.string().optional() }).optional() }).parse(await c.req.json().catch(() => ({}))); return c.json(await team.gateway.approve(c.req.param('id'), b)); });
   app.post('/api/messages/:id/reject', async (c) => { const b = z.object({ reason: z.string().min(1), lessonScope: scope.optional() }).parse(await c.req.json()); return c.json(team.gateway.reject(c.req.param('id'), b.reason, b.lessonScope)); });
+  app.post('/api/reports/:id/settle', (c) => { team.settleReport(Number(c.req.param('id')), OWNER); return c.json({ ok: true }); });
   app.post('/api/people/:id/decide', async (c) => { const b = z.object({ approve: z.boolean() }).parse(await c.req.json()); return c.json(team.decidePerson(c.req.param('id'), b.approve, (p) => createPersona(team, { name: p.name, title: p.title, expertise: p.expertise, channel: p.address ? 'slack' : 'mock', address: p.address, notes: `Предложил агент ${team.agent(p.agentId).alias} (${team.project(p.projectId).name}). Зачем: ${p.why}. Источник: ${p.source}` }))); });
   app.post('/api/contacts', async (c) => { const b = z.object({ agentId: z.string(), personaId: z.string(), status: z.enum(['approved', 'denied']) }).parse(await c.req.json()); team.gateway.setContact(b.agentId, b.personaId, b.status); return c.json({ ok: true }); });
   app.post('/api/lessons', async (c) => c.json(team.gateway.addLesson(z.object({ scope, scopeId: z.string().nullable().optional(), text: z.string().min(1) }).parse(await c.req.json())), 201));

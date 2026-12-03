@@ -354,6 +354,14 @@ export const TOOLS: ToolDef[] = [
     handler: ({ team, agent }, a) => { team.emit({ type: 'agent.report', projectId: agent.projectId, actor: { kind: 'agent', id: agent.id }, taskId: a.task_id ?? null, summary: `${agent.alias}: ${a.text.replace(/\s+/g, ' ').slice(0, 600)}`, payload: { text: a.text } }); return 'Передано владельцу.'; },
   },
   {
+    name: 'report_settle', description: 'Снять своё сообщение владельцу, которое больше не требует его внимания: он уже сам ответил человеку, вопрос решился, сообщение устарело. Оно уйдёт из списка «Команда сообщает», чтобы не висело. Без report_id покажет открытые сообщения проекта с их номерами.',
+    schema: { report_id: z.number().int().optional().describe('Номер сообщения из списка'), why: z.string().optional().describe('Почему оно больше не нужно, одной фразой') },
+    handler: ({ team, agent }, a) => {
+      if (a.report_id === undefined) return { open: team.openReports(agent.projectId).map((r) => ({ report_id: r.id, at: r.ts, from: r.actorId ? team.agent(r.actorId).alias : '', text: (r.payload.text ?? '').slice(0, 300) })) };
+      team.settleReport(a.report_id, { kind: 'agent', id: agent.id }, a.why ?? ''); return 'Снято.';
+    },
+  },
+  {
     name: 'thread_reply', description: 'Ответить в треде канала, который владелец открыл для команды. Уходит от имени владельца после его одобрения, поэтому пиши так, как написал бы он сам: от первого лица, коротко, только проверенное. Только ответ в существующий тред: новых тем в канале команда не заводит. В тексте не пиши, куда и на что это ответ.',
     schema: { channel_id: z.string().describe('Идентификатор канала, вида C0BE6GMPWDN'), thread_ts: z.string().describe('Метка времени первого сообщения треда (Message TS), вида 1796133144.738129'), text: z.string().min(2), task_id: z.string().optional() },
     handler: async ({ team, agent }, a) => { const m = await team.gateway.submitThreadReply({ agentId: agent.id, channelId: a.channel_id, threadTs: a.thread_ts, text: a.text, taskId: a.task_id ?? null }); return m.status === 'blocked' ? { not_sent: true, blocked_by_policy: m.violations } : { status: m.status, message_id: m.id }; },
@@ -391,7 +399,7 @@ export const TOOLS: ToolDef[] = [
   },
 ];
 
-const COMMON = ['gap_report', 'owner_report', 'remind_me', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
+const COMMON = ['gap_report', 'owner_report', 'report_settle', 'remind_me', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
   pm: [...COMMON, 'person_propose', 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],
