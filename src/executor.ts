@@ -24,7 +24,7 @@ export interface Executor {
   /** Send finished work back to be changed, keeping what is already done. */
   rework(ref: string, text: string): Promise<void>;
   /** Merge the finished work into the branch it was based on. Work stacked on it is moved onto that branch. */
-  land(ref: string): Promise<void>;
+  land(ref: string, method?: 'merge' | 'squash' | 'rebase'): Promise<void>;
   /** Stop a run for good: its work is dropped and is not continued. */
   abort?(ref: string): Promise<void>;
   /** The page of this work in the executor's own interface, for a person to open. */
@@ -77,7 +77,7 @@ export class SdlcExecutor implements Executor {
 
   async rework(ref: string, text: string) { await this.call('POST', `/tasks/${ref}/request-changes`, { text }); }
 
-  async land(ref: string) { await this.call('POST', `/tasks/${ref}/land`, {}); }
+  async land(ref: string, method?: 'merge' | 'squash' | 'rebase') { await this.call('POST', `/tasks/${ref}/land`, method ? { method } : {}); }
   async abort(ref: string) { await this.call('POST', `/tasks/${ref}/abort`, {}); }
   async running() { return (await this.call<{ tasks: SdlcTask[] }>('GET', '/tasks')).tasks.filter((t) => t.status === 'running' || t.status === 'created').length; }
 }
@@ -358,7 +358,8 @@ export class ExecutorSync {
    * Merge a task's work. The owner may do it at any moment; the tech lead only when the owner delegated merging,
    * and only work the testers accepted. A stack is merged from the bottom up.
    */
-  async land(taskId: string, by: Actor): Promise<Task> {
+  /** `method`: how to merge this one task when the usual way does not fit its base branch; the usual way otherwise. */
+  async land(taskId: string, by: Actor, method?: 'merge' | 'squash' | 'rebase'): Promise<Task> {
     const { team } = this; const t = team.task(taskId); const p = team.project(t.projectId);
     const direct = !t.executorRef && !!t.prUrl;   // a pull request the developer opened without the executor
     if (!t.executorRef && !direct) throw new TeamError('у задачи нет ни работы исполнителя, ни открытого PR: сливать нечего');
@@ -371,8 +372,8 @@ export class ExecutorSync {
     if (base && !base.merged && base.status !== 'obsolete' && base.status !== 'cancelled') throw new TeamError(`сначала слей задачу «${base.title}» (${base.id}): эта начата от её ветки`);
     const busy = team.db.all<Task>('tasks', "base_task_id = ? AND status = 'in_progress'", t.id);
     if (busy.length) throw new TeamError(`на ветке этой задачи ещё работает исполнитель: ${busy.map((b) => `«${b.title}»`).join(', ')}. Слей её, когда они закончат: тебя разбудят.`);
-    if (direct) await this.mergePr(t.prUrl!, p.mergeMethod, p.ghUser);
-    else await this.forProject(p.id).land(t.executorRef!);
+    if (direct) await this.mergePr(t.prUrl!, method ?? p.mergeMethod, p.ghUser);
+    else await this.forProject(p.id).land(t.executorRef!, method);
     team.db.update('tasks', t.id, { merged: true, executorStatus: 'merged', updatedAt: now() });
     team.emit({ type: 'task.merged', projectId: p.id, actor: by, taskId: t.id, summary: `«${t.title}» слита (${team.actorName(by)})`, payload: { ref: t.executorRef, branch: t.branch } });
     team.releaseDependents(t.id);   // what waited for this work to reach the main branch can start now
