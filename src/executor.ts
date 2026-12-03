@@ -73,7 +73,18 @@ export class SdlcExecutor implements Executor {
     return { status: s, terminal, ok, prUrl: r.task.prUrl, branch: r.task.branch ?? null, url: `${this.base}/tasks/${ref}`, checkpoints: r.openHil.map((h) => ({ ref: h.id, kind: h.kind, title: h.title, summary: h.summary, payload: h.payload, allowed: h.allowedDecisions })) };
   }
 
-  async answer(checkpointRef: string, response: CheckpointResponse) { await this.call('POST', `/hil/${checkpointRef}/respond`, response); }
+  /**
+   * sdlc refuses a comment it has nowhere to deliver (skipping pull request comments, retrying a phase): the answer
+   * itself is still wanted, so it goes again without the comment. The comment stays with the decision on the team's side.
+   */
+  async answer(checkpointRef: string, response: CheckpointResponse) {
+    try { await this.call('POST', `/hil/${checkpointRef}/respond`, response); }
+    catch (e) {
+      if (!response.comment || !/comment is not delivered|to carry the comment/.test(e instanceof Error ? e.message : '')) throw e;
+      const { comment: _dropped, ...bare } = response;
+      await this.call('POST', `/hil/${checkpointRef}/respond`, bare);
+    }
+  }
 
   async rework(ref: string, text: string) { await this.call('POST', `/tasks/${ref}/request-changes`, { text }); }
 
