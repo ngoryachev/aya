@@ -1061,6 +1061,14 @@ describe('sessions', () => {
     c.db.run("UPDATE agent_runs SET ended_at = ? WHERE agent_id = ?", new Date(Date.now() - 10 * 60_000).toISOString(), pm.id);
     c.team.wake(pm.id, 'owner_note', { text: 'после паузы' }); await c.runtime.settle();
     expect(resumes.at(-1)).toBeNull();
+    // the service was restarted (an update): a recent session is not continued, its picture of the tools is from before
+    c.db.run("DELETE FROM agent_runs WHERE agent_id = ?", pm.id);
+    c.team.wake(pm.id, 'owner_note', { text: 'раз' }); await c.runtime.settle();
+    c.team.wake(pm.id, 'owner_note', { text: 'два' }); await c.runtime.settle();
+    expect(resumes.at(-1)).toBe(`s-${pm.id}`);
+    c.runtime.bootAt = Date.now() + 1;
+    c.team.wake(pm.id, 'owner_note', { text: 'после обновления' }); await c.runtime.settle();
+    expect(resumes.at(-1)).toBeNull();
   });
 });
 

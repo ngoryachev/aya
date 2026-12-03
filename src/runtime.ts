@@ -169,11 +169,16 @@ export class Runtime {
    * state lives in the team's tools and in memory, so an agent continues a session only while it is recent and short;
    * otherwise it starts a new one and gets a digest of its last turns instead.
    */
+  /** When this runtime came up; replaced in tests. */
+  bootAt = Date.now();
   private sessionToResume(agent: Agent): string | null {
     if (!agent.sessionId) return null;
     const runs = this.team.db.all<AgentRun>('agent_runs', "agent_id = ? AND session_id = ? AND status = 'done' ORDER BY started_at DESC", agent.id, agent.sessionId);
     if (!runs.length || runs.length >= (this.opts.sessionMaxRuns ?? 6)) return null;
     if (Date.now() - Date.parse(runs[0]!.endedAt ?? runs[0]!.startedAt) > (this.opts.sessionIdleMs ?? 4 * 60_000)) return null;
+    // a session from before this start of the service knows the tools as they were then: after an update the agent
+    // would go on believing a tool cannot do what it now can
+    if (Date.parse(runs[0]!.startedAt) < this.bootAt) return null;
     return agent.sessionId;
   }
 
