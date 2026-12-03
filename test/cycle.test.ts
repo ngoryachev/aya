@@ -1094,3 +1094,22 @@ describe('updating the executor itself', () => {
     expect(toolsFor('developer', []).some((t) => t.name === 'executor_update')).toBe(false);
   });
 });
+
+describe('a pull request the team did not make', () => {
+  it('is merged by the tech lead on the owner\'s word, only in the project\'s repository and only where merging is delegated', async () => {
+    start(); await c.runtime.settle();
+    const lead = c.team.lead(project.id)!;
+    const tool = toolsFor('techlead', []).find((t) => t.name === 'pr_land')!;
+    const land = (pr_url: string) => callTool(tool, { team: c.team, agent: lead } as never, { pr_url, why: 'Поручение владельца: слить PR другого агента.' });
+    const merged: string[] = [];
+    c.team.exec.mergePr = async (url) => { merged.push(url); };
+    c.team.exec.repoSlug = async () => 'acme/service';
+    expect((await land('https://github.com/acme/service/pull/7')).text).toContain('не делегировал');   // merging is the owner's here
+    c.team.db.update('projects', project.id, { mergeBy: 'techlead' });
+    expect((await land('https://github.com/other/repo/pull/7')).text).toContain('не входит в этот проект');
+    expect(merged).toHaveLength(0);
+    expect((await land('https://github.com/Acme/Service/pull/7')).isError).toBe(false);
+    expect(merged).toEqual(['https://github.com/Acme/Service/pull/7']);
+    expect(c.team.db.all('events', "type = 'pr.landed'")).toHaveLength(1);
+  });
+});

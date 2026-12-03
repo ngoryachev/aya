@@ -49,7 +49,7 @@ export class OwnerNotifier {
       case 'executor.updated': case 'executor.update_failed': return { text: e.summary, page: 'feed' };
       case 'task.status': return p.to === 'blocked' ? { text: `Задача заблокирована: ${e.summary}`, page: 'tasks' } : null;
       case 'runtime.budget_exhausted': case 'runtime.rate_limited': case 'agent.run_failed': return { text: e.summary, page: 'team' };
-      case 'package.result': case 'task.merged': return { text: e.summary, page: 'tasks' };
+      case 'package.result': case 'task.merged': case 'pr.landed': return { text: e.summary, page: 'tasks' };
       case 'assignment.answered': return { text: e.summary, page: 'inbox' };
       case 'gap.reported': case 'agent.report': return { text: e.summary, page: 'inbox' };
       default: return null;
