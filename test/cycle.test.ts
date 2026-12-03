@@ -1102,7 +1102,8 @@ describe('a pull request the team did not make', () => {
     const tool = toolsFor('techlead', []).find((t) => t.name === 'pr_land')!;
     const land = (pr_url: string) => callTool(tool, { team: c.team, agent: lead } as never, { pr_url, why: 'Поручение владельца: слить PR другого агента.' });
     const merged: string[] = [];
-    c.team.exec.mergePr = async (url) => { merged.push(url); };
+    const methods: string[] = [];
+    c.team.exec.mergePr = async (url, method) => { merged.push(url); methods.push(method); };
     c.team.exec.repoSlug = async () => 'acme/service';
     expect((await land('https://github.com/acme/service/pull/7')).text).toContain('не делегировал');   // merging is the owner's here
     c.team.db.update('projects', project.id, { mergeBy: 'techlead' });
@@ -1111,5 +1112,8 @@ describe('a pull request the team did not make', () => {
     expect((await land('https://github.com/Acme/Service/pull/7')).isError).toBe(false);
     expect(merged).toEqual(['https://github.com/Acme/Service/pull/7']);
     expect(c.team.db.all('events', "type = 'pr.landed'")).toHaveLength(1);
+    // a branch with a merge commit cannot be rebased: the agent names another way for this one pull request
+    await callTool(tool, { team: c.team, agent: lead } as never, { pr_url: 'https://github.com/acme/service/pull/8', why: 'Поручение владельца, в ветке merge-коммит.', method: 'merge' });
+    expect(methods).toEqual([c.team.project(project.id).mergeMethod, 'merge']);
   });
 });

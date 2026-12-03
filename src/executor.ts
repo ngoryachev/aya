@@ -180,7 +180,7 @@ export class ExecutorSync {
    * Merges a pull request the team did not make itself (the owner or another agent opened it), on the owner's word.
    * Only where the owner delegated merging to the tech lead, and only in a repository of the agent's own project.
    */
-  async landPr(agentId: string, prUrl: string, why: string): Promise<string> {
+  async landPr(agentId: string, prUrl: string, why: string, method?: 'merge' | 'squash' | 'rebase'): Promise<string> {
     const { team } = this; const a = team.agent(agentId); const p = team.project(a.projectId);
     if (p.mergeBy !== 'techlead') throw new TeamError('владелец не делегировал слияние в этом проекте: сливает он сам');
     const m = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)$/.exec(prUrl.trim());
@@ -189,7 +189,7 @@ export class ExecutorSync {
     if (!slugs.includes(m[1]!.toLowerCase())) throw new TeamError(`репозиторий ${m[1]} не входит в этот проект: слить PR в нём отсюда нельзя`);
     const ours = team.db.one<Task>('tasks', 'project_id = ? AND pr_url = ? AND merged = 0', p.id, prUrl.trim());
     if (ours) throw new TeamError(`это PR задачи команды «${ours.title}» (${ours.id}): сливай её через task_land`);
-    await this.mergePr(prUrl.trim(), p.mergeMethod, p.ghUser);
+    await this.mergePr(prUrl.trim(), method ?? p.mergeMethod, p.ghUser);
     team.emit({ type: 'pr.landed', projectId: p.id, actor: { kind: 'agent', id: agentId }, summary: `${a.alias} слил PR не команды: ${prUrl.trim()} — ${why.trim().slice(0, 200)}`, payload: { prUrl: prUrl.trim(), why } });
     return 'PR слит.';
   }
