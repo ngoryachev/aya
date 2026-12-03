@@ -1019,8 +1019,12 @@ describe('merging', () => {
     await approveAll();
     const t = await c.team.exec.land(tasks()[0]!.id, { kind: 'owner' });
     expect(t.merged).toBe(true);
+    expect(c.executor.landed).toEqual([undefined]);   // no method named: the executor merges its usual way
     // the PM learns that the work reached the project branch
     expect(c.team.db.all<{ reason: string }>('wakeups', "agent_id = ? AND reason = 'task_merged'", c.team.pm(project.id)!.id)).toHaveLength(1);
+    // a task whose base branch is merged another way is landed with that way named
+    if (tasks()[1]) { await c.team.exec.land(tasks()[1]!.id, { kind: 'owner' }, 'squash'); expect(c.executor.landed).toEqual([undefined, 'squash']); }
+    expect(tasks().length).toBeGreaterThan(1);
   });
 });
 

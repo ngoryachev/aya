@@ -273,8 +273,8 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'task_land', description: 'Слить принятую задачу (статус done) в ветку, от которой она начата. Доступно, только если владелец делегировал слияние техлиду. Стопку сливай снизу вверх: сначала задачу-основу.',
-    schema: { task_id: z.string() },
-    handler: async (ctx, a) => ({ task: taskView(ctx.team, await ctx.team.exec.land(a.task_id, actorOf(ctx))) }),
+    schema: { task_id: z.string(), method: z.enum(['merge', 'squash', 'rebase']).optional().describe('Способ слияния для этой задачи, если обычный не подходит её базовой ветке: например, squash в основную ветку и merge в долгую ветку фичи, когда в репозитории принято так. Без него — как обычно') },
+    handler: async (ctx, a) => ({ task: taskView(ctx.team, await ctx.team.exec.land(a.task_id, actorOf(ctx), a.method)) }),
   },
   {
     name: 'pr_land', description: 'Слить PR, который сделала не команда (его открыл владелец или другой агент), когда владелец прямо поручил его слить. Только в репозитории своего проекта и только если владелец делегировал слияние техлиду. PR задач команды сливай через task_land. Перед слиянием сам убедись, что PR актуален и без конфликтов.',
