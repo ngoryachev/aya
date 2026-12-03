@@ -277,6 +277,11 @@ export const TOOLS: ToolDef[] = [
     handler: async (ctx, a) => ({ task: taskView(ctx.team, await ctx.team.exec.land(a.task_id, actorOf(ctx))) }),
   },
   {
+    name: 'pr_land', description: 'Слить PR, который сделала не команда (его открыл владелец или другой агент), когда владелец прямо поручил его слить. Только в репозитории своего проекта и только если владелец делегировал слияние техлиду. PR задач команды сливай через task_land. Перед слиянием сам убедись, что PR актуален и без конфликтов.',
+    schema: { pr_url: z.string().url().describe('Ссылка на PR на GitHub'), why: z.string().min(10).describe('Чьё это поручение и что в PR') },
+    handler: (ctx, a) => ctx.team.exec.landPr(ctx.agent.id, a.pr_url, a.why),
+  },
+  {
     name: 'executor_update', description: 'Обновить самого исполнителя (sdlc) до свежего кода и перезапустить его. Вызывай после того, как изменения в коде исполнителя слиты в его основную ветку. Обновление начнётся само, когда исполнитель не будет занят ни одной задачей, и пройдёт штатным способом; результат придёт тебе отдельным сообщением. Если обновление не прошло, повторно не вызывай: сообщи владельцу, что случилось.',
     schema: {},
     handler: (ctx) => ctx.team.exec.requestUpdate(ctx.agent.id),
@@ -390,7 +395,7 @@ const COMMON = ['gap_report', 'owner_report', 'remind_me', 'thread_reply', 'team
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
   pm: [...COMMON, 'person_propose', 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],
-  techlead: [...COMMON, 'task_create', 'task_assign', 'task_update', 'checkpoint_get', 'checkpoint_answer', 'decision_decide', 'executor_status', 'executor_update', 'task_land', 'task_accept', 'review_mark', 'review_request'],
+  techlead: [...COMMON, 'task_create', 'task_assign', 'task_update', 'checkpoint_get', 'checkpoint_answer', 'decision_decide', 'executor_status', 'executor_update', 'pr_land', 'task_land', 'task_accept', 'review_mark', 'review_request'],
   architect: [...COMMON, 'task_create', 'decision_decide'],
   tester: [...COMMON, 'task_accept'],
   developer: [...COMMON, 'task_create', 'task_update', 'task_intake', 'task_submit', 'executor_start', 'executor_stop', 'executor_rework', 'executor_status', 'task_close'],
