@@ -1129,3 +1129,27 @@ describe('a pull request the team did not make', () => {
     expect(methods).toEqual([c.team.project(project.id).mergeMethod, 'merge']);
   });
 });
+
+describe('reports to the owner', () => {
+  it('leave the list once the owner or the agent marks them as dealt with', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!;
+    const tool = (name: string) => toolsFor('pm', []).find((t) => t.name === name)!;
+    const call = (name: string, args: unknown) => callTool(tool(name), { team: c.team, agent: pm } as never, args);
+    const before = c.team.openReports(project.id).length;
+    await call('owner_report', { text: 'Оля ждёт твоего ответа в личке про доступ.' });
+    await call('owner_report', { text: 'Анна перевела задачу в Done.' });
+    const open = JSON.parse((await call('report_settle', {})).text).open as { report_id: number; text: string }[];
+    expect(open).toHaveLength(before + 2);
+    // the owner answered the person himself: the agent takes its report back
+    const olya = open.find((r) => r.text.includes('Оля'))!;
+    expect((await call('report_settle', { report_id: olya.report_id, why: 'Владелец сам ответил в Slack.' })).text).toBe('Снято.');
+    expect(c.team.openReports(project.id).map((r) => r.payload.text)).not.toContain('Оля ждёт твоего ответа в личке про доступ.');
+    // the owner clears the other one himself; doing it twice is not an error
+    const anna = c.team.openReports(project.id).find((r) => r.payload.text?.includes('Анна'))!;
+    c.team.settleReport(anna.id, { kind: 'owner' }); c.team.settleReport(anna.id, { kind: 'owner' });
+    expect(c.team.openReports(project.id)).toHaveLength(before);
+    expect(c.team.db.all('events', "type = 'report.settled'")).toHaveLength(2);
+    expect((await call('report_settle', { report_id: 999999 })).isError).toBe(true);
+  });
+});

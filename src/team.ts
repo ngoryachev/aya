@@ -341,6 +341,21 @@ export class Team {
     return out;
   }
 
+  // ------------------------------------------------------------------ reports to the owner
+  /** Reports of the agents that are still open: nobody has marked them as dealt with. */
+  openReports(projectId?: string, limit = 30): { id: number; ts: string; projectId: string | null; actorId: string | null; taskId: string | null; payload: { text?: string } }[] {
+    return this.db.all('events', `type = 'agent.report' AND id NOT IN (SELECT event_id FROM report_settled)${projectId ? ' AND project_id = ?' : ''} ORDER BY id DESC LIMIT ${Math.floor(limit)}`, ...(projectId ? [projectId] : []));
+  }
+  /** Takes a report off the owner's list: he dealt with it himself, or the agent saw that the matter is closed. */
+  settleReport(eventId: number, by: Actor, why = ''): void {
+    const e = this.db.one<{ id: number; projectId: string | null; type: string }>('events', 'id = ?', eventId);
+    if (!e || e.type !== 'agent.report') throw new TeamError(`сообщение владельцу ${eventId} не найдено`, 404);
+    if (by.kind === 'agent' && by.id && this.agent(by.id).projectId !== e.projectId) throw new TeamError('это сообщение другого проекта');
+    if (this.db.raw.prepare('SELECT 1 FROM report_settled WHERE event_id = ?').get(eventId)) return;
+    this.db.run('INSERT INTO report_settled (event_id, by_kind, by_id, why, at) VALUES (?,?,?,?,?)', eventId, by.kind, by.id ?? null, why.trim(), now());
+    this.emit({ type: 'report.settled', projectId: e.projectId ?? undefined, actor: by, summary: `Сообщение владельцу снято (${this.actorName(by)})${why.trim() ? `: ${why.trim().slice(0, 200)}` : ''}`, payload: { reportId: eventId } });
+  }
+
   // ------------------------------------------------------------------ memory
   /** A note for the turns to come. With a topic it takes the place of the earlier note on the same topic instead of piling up next to it. Returns the notes it replaced. */
   appendMemory(scope: 'agent' | 'project' | 'role', id: string, text: string, by: Actor, topic?: string | null): string[] {
