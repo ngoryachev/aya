@@ -31,6 +31,12 @@ export interface Executor {
   pageUrl?(ref: string): string | null;
   /** How many pieces of work the executor is running right now, whoever started them. */
   running?(): Promise<number>;
+  /** How much of the model quota is used, in percent of the tightest window, and when that window resets. Null: not known. */
+  quota?(): Promise<{ used: number; window: string; resetsAt: string | null } | null>;
+  /** Stop a run where it is, to be continued later. */
+  pause?(ref: string): Promise<void>;
+  /** Continue a paused run. */
+  resume?(ref: string): Promise<void>;
 }
 
 interface SdlcTask { id: string; status: string; prUrl: string | null; branch: string | null }
@@ -90,6 +96,15 @@ export class SdlcExecutor implements Executor {
 
   async land(ref: string, method?: 'merge' | 'squash' | 'rebase') { await this.call('POST', `/tasks/${ref}/land`, method ? { method } : {}); }
   async abort(ref: string) { await this.call('POST', `/tasks/${ref}/abort`, {}); }
+  async quota() {
+    const q = (await this.call<{ quota: { fiveHour: { utilization: number; resetsAt: string | null } | null; sevenDay: { utilization: number; resetsAt: string | null } | null } | null }>('GET', '/quota')).quota;
+    const windows = [['5 часов', q?.fiveHour], ['7 дней', q?.sevenDay]].filter((w): w is [string, { utilization: number; resetsAt: string | null }] => !!w[1]);
+    if (!windows.length) return null;
+    const [window, w] = windows.sort((a, b) => b[1].utilization - a[1].utilization)[0]!;
+    return { used: w.utilization, window, resetsAt: w.resetsAt };
+  }
+  async pause(ref: string) { await this.call('POST', `/tasks/${ref}/pause`, {}); }
+  async resume(ref: string) { await this.call('POST', `/tasks/${ref}/resume`, {}); }
   async running() { return (await this.call<{ tasks: SdlcTask[] }>('GET', '/tasks')).tasks.filter((t) => t.status === 'running' || t.status === 'created').length; }
 }
 
@@ -133,6 +148,49 @@ export class ExecutorSync {
     catch (e) { const x = e as { stdout?: string; stderr?: string; message?: string }; return { ok: false, output: tail(`${x.stdout ?? ''}\n${x.stderr ?? ''}`) || String(x.message ?? e) }; }
   };
   private updating = false;
+
+  /** Percent of the model quota to keep unspent (AYA_QUOTA_RESERVE). Without it the quota is not watched. */
+  quotaReserve: number | null = Number(process.env.AYA_QUOTA_RESERVE) > 0 ? Number(process.env.AYA_QUOTA_RESERVE) : null;
+  /** How often the quota is read. */
+  quotaEveryMs = 60_000;
+  private quotaCheckedAt = 0;
+  /** The hold that is on because the reserve was reached: what was used, and which runs were paused for it. */
+  quotaHold(): { at: string; used: number; window: string; resetsAt: string | null; paused: { taskId: string; ref: string }[] } | null { const v = this.team.db.setting('quota.hold'); return v ? JSON.parse(v) : null; }
+
+  /**
+   * Keeps a reserve of the model quota. When what is left falls to the reserve, the running work of the executor is
+   * paused and the agents stop taking turns (a direct word of the owner still gets through); when the window resets,
+   * the paused work continues. Plain code on a timer: watching the quota must not spend it.
+   */
+  private async guardQuota(): Promise<void> {
+    if (this.quotaReserve == null || Date.now() - this.quotaCheckedAt < this.quotaEveryMs) return;
+    this.quotaCheckedAt = Date.now();
+    const { team } = this;
+    const source = Object.values(this.executors).find((e) => e.quota);
+    let q: Awaited<ReturnType<NonNullable<Executor['quota']>>> = null;
+    try { q = await source?.quota?.() ?? null; } catch { return; }
+    if (!q) return;
+    const limit = 100 - this.quotaReserve; const hold = this.quotaHold();
+    const until = (at: string | null) => (at ? ` до ${at.slice(0, 16).replace('T', ' ')} UTC` : '');
+    if (q.used >= limit) {
+      // also what started running after the hold began
+      const paused = hold?.paused ?? [];
+      for (const t of team.db.all<Task>('tasks', "executor_ref IS NOT NULL AND status = 'in_progress' AND executor_status = 'running'")) {
+        if (paused.some((x) => x.taskId === t.id)) continue;
+        try { const e = this.forProject(t.projectId); if (!e.pause) continue; await e.pause(t.executorRef!); paused.push({ taskId: t.id, ref: t.executorRef! }); } catch { /* finished meanwhile, or cannot be paused */ }
+      }
+      if (!hold) team.emit({ type: 'quota.hold', actor: SYSTEM, summary: `Квота Claude: использовано ${q.used}% (окно ${q.window}), оставляем запас ${this.quotaReserve}%. Работа исполнителя (задач: ${paused.length}) и ходы агентов на паузе${until(q.resetsAt)}`, payload: { ...q, paused: paused.length } });
+      if (!hold || paused.length !== hold.paused.length) team.db.setSetting('quota.hold', JSON.stringify({ at: hold?.at ?? now(), ...q, paused }));
+      return;
+    }
+    if (!hold) return;
+    let resumed = 0;
+    for (const x of hold.paused) { const t = team.db.get<Task>('tasks', x.taskId); if (!t) continue; try { await this.forProject(t.projectId).resume?.(x.ref); resumed++; } catch { /* stopped or finished meanwhile */ } }
+    team.db.setSetting('quota.hold', '');
+    team.emit({ type: 'quota.released', actor: SYSTEM, summary: `Квота Claude снова доступна (использовано ${q.used}%): пауза снята, продолжено задач исполнителя — ${resumed} из ${hold.paused.length}`, payload: { ...q, resumed } });
+    // the agents take their queued turns again; the tech leads look at what was paused
+    for (const p of team.db.all<{ id: string }>('projects', "status = 'active'")) { const lead = team.lead(p.id); if (lead) team.wake(lead.id, 'quota_released', { used: q.used, resumed, paused: hold.paused.filter((x) => team.db.get<Task>('tasks', x.taskId)?.projectId === p.id).map((x) => x.taskId) }, `quota:${hold.at}:${p.id}`); }
+  }
 
   /** The update an agent asked for and that waits for the executor to be idle. */
   pendingUpdate(): { projectId: string; agentId: string; at: string; waiting?: boolean } | null { const v = this.team.db.setting('executor.update_pending'); return v ? JSON.parse(v) : null; }
@@ -340,6 +398,7 @@ export class ExecutorSync {
       team.decisions.escalateStale();
       team.nudgeStalled();
       await this.maybeUpdate();
+      await this.guardQuota();
     } finally { this.busy = false; }
   }
 

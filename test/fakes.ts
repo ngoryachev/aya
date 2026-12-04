@@ -27,6 +27,12 @@ export class FakeExecutor implements Executor {
     return { status: t.status, terminal, ok, prUrl: t.prUrl, url: null, branch: `aya/${ref}`, checkpoints: t.pending.slice(0, 1) };
   }
   async rework(ref: string, text: string) { const t = this.tasks.get(ref)!; t.reworks.push(text); t.status = 'running'; t.prUrl = null; }
+  /** The quota the executor reports; null: unknown. */
+  quotaNow: { used: number; window: string; resetsAt: string | null } | null = null;
+  async quota() { return this.quotaNow; }
+  pausedRefs: string[] = []; resumedRefs: string[] = [];
+  async pause(ref: string) { this.pausedRefs.push(ref); this.tasks.get(ref)!.status = 'paused'; }
+  async resume(ref: string) { this.resumedRefs.push(ref); this.tasks.get(ref)!.status = 'running'; }
   /** How each landed run was asked to be merged; undefined: the executor's own way. */
   landed: (string | undefined)[] = [];
   async land(ref: string, method?: string) { const t = this.tasks.get(ref)!; if (t.status !== 'pr_open') throw new Error(`task is ${t.status}`); t.status = 'merged'; this.landed.push(method); }
