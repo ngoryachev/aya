@@ -1153,3 +1153,43 @@ describe('reports to the owner', () => {
     expect((await call('report_settle', { report_id: 999999 })).isError).toBe(true);
   });
 });
+
+describe('the quota reserve', () => {
+  it('pauses the running work and the agents when the reserve is reached, and lets them go on after the reset', async () => {
+    start(); await c.runtime.settle(); await c.team.exec.sync(); await c.runtime.settle();
+    const t = tasks().find((x) => x.executorRef && x.status === 'in_progress')!;
+    expect(t).toBeTruthy();
+    const run = c.executor.tasks.get(t.executorRef!)!; run.status = 'running'; run.pending = [];
+    c.team.db.update('tasks', t.id, { executorStatus: 'running' });
+    const ex = c.team.exec; ex.quotaEveryMs = 0;
+    // not asked to keep a reserve: the quota is not watched
+    c.executor.quotaNow = { used: 95, window: '7 дней', resetsAt: '2026-12-05T23:00:00.000Z' };
+    await ex.sync(); expect(ex.quotaHold()).toBeNull();
+    ex.quotaReserve = 10;
+    c.executor.quotaNow = { used: 80, window: '7 дней', resetsAt: null };
+    await ex.sync(); expect(ex.quotaHold()).toBeNull(); expect(c.executor.pausedRefs).toEqual([]);
+    // 10% left: the run is paused, said once
+    c.executor.quotaNow = { used: 90, window: '7 дней', resetsAt: '2026-12-05T23:00:00.000Z' };
+    await ex.sync(); await ex.sync();
+    expect(c.executor.pausedRefs).toEqual([t.executorRef]);
+    expect(ex.quotaHold()!.paused).toEqual([{ taskId: t.id, ref: t.executorRef }]);
+    expect(c.team.db.all('events', "type = 'quota.hold'")).toHaveLength(1);
+    expect(c.team.task(t.id).status).toBe('in_progress');   // paused is not failed
+    // the agents wait, except for a direct word of the owner
+    const pm = c.team.pm(project.id)!; const lead = c.team.lead(project.id)!;
+    const turns = (id: string) => c.team.db.all('agent_runs', 'agent_id = ?', id).length;
+    const before = { pm: turns(pm.id), lead: turns(lead.id) };
+    c.team.wake(lead.id, 'agent_message', { from: pm.id, text: 'как дела' }); await c.runtime.settle();
+    expect(turns(lead.id)).toBe(before.lead);
+    c.team.wake(pm.id, 'owner_note', { text: 'что с квотой' }); await c.runtime.settle();
+    expect(turns(pm.id)).toBe(before.pm + 1);
+    // the window reset: the paused run continues, the tech lead is told, the queued turn happens
+    c.executor.quotaNow = { used: 3, window: '7 дней', resetsAt: null };
+    await ex.sync(); await c.runtime.settle();
+    expect(c.executor.resumedRefs).toEqual([t.executorRef]);
+    expect(ex.quotaHold()).toBeNull();
+    expect(c.team.db.all('events', "type = 'quota.released'")).toHaveLength(1);
+    expect(c.team.db.all('wakeups', "agent_id = ? AND reason = 'quota_released'", lead.id)).toHaveLength(1);
+    expect(turns(lead.id)).toBeGreaterThan(before.lead);
+  });
+});
