@@ -55,8 +55,8 @@ export class JiraTracker implements Tracker {
     return new JiraTracker({ baseUrl, email, token });
   }
 
-  private async call<T>(method: string, pathname: string, body?: unknown): Promise<T | null> {
-    const r = await this.fetchFn(`${this.base}${pathname}`, { method, headers: { authorization: this.auth, accept: 'application/json', ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(30_000) });
+  private async call<T>(method: string, pathname: string, body?: unknown, english = false): Promise<T | null> {
+    const r = await this.fetchFn(`${this.base}${pathname}`, { method, headers: { authorization: this.auth, accept: 'application/json', ...(english ? { 'accept-language': 'en', 'x-force-accept-language': 'true' } : {}), ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(30_000) });
     if (r.status === 404) return null;
     if (!r.ok) throw new TeamError(`Jira ответила ${r.status}: ${(await r.text()).slice(0, 300)}`);
     return r.status === 204 ? ({} as T) : ((await r.json()) as T);
@@ -94,8 +94,12 @@ export class JiraTracker implements Tracker {
     if (!(await this.get(key))) throw new TeamError(`задача ${key} не найдена в трекере`, 404);
     if (patch.status) {
       const want = patch.status.trim().toLowerCase();
-      const t = (await this.call<{ transitions?: { id: string; name: string; to?: { name?: string } }[] }>('GET', `/rest/api/3/issue/${key}/transitions`))?.transitions ?? [];
-      const hit = t.find((x) => x.to?.name?.toLowerCase() === want) ?? t.find((x) => x.name.toLowerCase() === want);
+      type Transition = { id: string; name: string; to?: { name?: string } };
+      const list = async (english: boolean) => (await this.call<{ transitions?: Transition[] }>('GET', `/rest/api/3/issue/${key}/transitions`, undefined, english))?.transitions ?? [];
+      const find = (xs: Transition[]) => xs.find((x) => x.to?.name?.toLowerCase() === want) ?? xs.find((x) => x.name.toLowerCase() === want);
+      const t = await list(false);
+      // Jira names statuses in the language of the account, people call them by their English names: «In Progress» is «В работе»
+      const hit = find(t) ?? find(await list(true));
       if (!hit) throw new TeamError(`в ${key} нет перехода в статус «${patch.status}». Доступны: ${t.map((x) => x.to?.name ?? x.name).join(', ')}`);
       await this.call('POST', `/rest/api/3/issue/${key}/transitions`, { transition: { id: hit.id } });
     }

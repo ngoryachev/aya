@@ -4,13 +4,13 @@ import { JiraTracker, adfToText } from '../src/jira.js';
 const doc = (...paras: string[]) => ({ type: 'doc', version: 1, content: paras.map((p) => ({ type: 'paragraph', content: [{ type: 'text', text: p }] })) });
 
 /** A scripted Jira: answers by method and path, keeps what it was asked. */
-function fakeJira(routes: Record<string, (body: any) => { status?: number; json?: unknown }>) {
+function fakeJira(routes: Record<string, (body: any, english: boolean) => { status?: number; json?: unknown }>) {
   const calls: { method: string; path: string; body: any; auth: string }[] = [];
   const fetchFn = (async (url: string, init: RequestInit) => {
     const path = new URL(url).pathname + new URL(url).search; const body = init.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({ method: init.method ?? 'GET', path, body, auth: String((init.headers as Record<string, string>).authorization) });
     const route = routes[`${init.method ?? 'GET'} ${new URL(url).pathname}`];
-    const r = route ? route(body) : { status: 404 };
+    const r = route ? route(body, (init.headers as Record<string, string>)['x-force-accept-language'] === 'true') : { status: 404 };
     return new Response(r.json === undefined ? null : JSON.stringify(r.json), { status: r.status ?? 200 });
   }) as unknown as typeof fetch;
   return { tracker: new JiraTracker({ baseUrl: 'https://jira.example.test/', email: 'me@example.test', token: 'secret' }, fetchFn), calls };
@@ -51,5 +51,16 @@ describe('the Jira tracker', () => {
     expect(calls.find((c) => c.method === 'POST' && c.path.endsWith('/transitions'))!.body).toEqual({ transition: { id: '11' } });
     expect(adfToText(calls.find((c) => c.path.endsWith('/comment'))!.body.body).trim()).toBe('[Майя · ПМ] Передано\nна проверку');
     await expect(tracker.update('APP-3', { status: 'Нет такого' })).rejects.toThrow('Доступны: Проверка, Ready for Testing');
+  });
+
+  it('finds a status by its English name when Jira answers in another language', async () => {
+    const { tracker, calls } = fakeJira({
+      'GET /rest/api/3/issue/APP-4': () => ({ json: { key: 'APP-4', fields: { summary: 'Задача', status: { name: 'К выполнению' } } } }),
+      'GET /rest/api/3/issue/APP-4/transitions': (_b, english) => ({ json: { transitions: [{ id: '21', name: english ? 'In Progress' : 'В работе', to: { name: english ? 'In Progress' : 'В работе' } }] } }),
+      'POST /rest/api/3/issue/APP-4/transitions': () => ({ status: 204 }),
+    });
+    await tracker.update('APP-4', { status: 'In Progress' });
+    expect(calls.find((c) => c.method === 'POST')!.body).toEqual({ transition: { id: '21' } });
+    await expect(tracker.update('APP-4', { status: 'Нет такого' })).rejects.toThrow('Доступны: В работе');
   });
 });
