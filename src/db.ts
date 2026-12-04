@@ -178,6 +178,10 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE schedules ADD COLUMN hours TEXT;
   `,
+  // branches where work is put together before it is checked as a whole: the tech lead merges there without waiting for people
+  `
+  ALTER TABLE projects ADD COLUMN integration_branches TEXT;
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */

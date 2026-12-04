@@ -272,7 +272,7 @@ export const TOOLS: ToolDef[] = [
     handler: async ({ team, agent }, a) => { const t = team.task(a.task_id); if (t.assigneeId !== agent.id) throw new TeamError('задача назначена не тебе'); return { task: taskView(team, await team.exec.rework(a.task_id, agent.id, a.text)), next: 'Исполнитель дорабатывает. Заверши ход.' }; },
   },
   {
-    name: 'task_land', description: 'Слить принятую задачу (статус done) в ветку, от которой она начата. Доступно, только если владелец делегировал слияние техлиду. Стопку сливай снизу вверх: сначала задачу-основу.',
+    name: 'task_land', description: 'Слить принятую задачу (статус done) в ветку, от которой она начата. В интеграционную ветку проекта можно слить и сданную задачу (verify), не дожидаясь приёмки. Доступно, только если владелец делегировал слияние техлиду. Стопку сливай снизу вверх: сначала задачу-основу.',
     schema: { task_id: z.string(), method: z.enum(['merge', 'squash', 'rebase']).optional().describe('Способ слияния для этой задачи, если обычный не подходит её базовой ветке: например, squash в основную ветку и merge в долгую ветку фичи, когда в репозитории принято так. Без него — как обычно') },
     handler: async (ctx, a) => ({ task: taskView(ctx.team, await ctx.team.exec.land(a.task_id, actorOf(ctx), a.method)) }),
   },

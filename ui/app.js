@@ -137,6 +137,7 @@ const VIEWS = {
         stat(S.tasks.filter((t) => t.status === 'blocked').length, 'задач заблокировано', '#tasks'), stat(S.checkpoints.filter((c) => c.status === 'open' || c.status === 'proposed').length, 'чекпоинтов исполнителя в работе'))),
       ...section('Задачи', S.tasks.length, h('div', { class: 'row' }, Object.keys(STATUS_RU).filter((s) => byStatus[s]).map((s) => h('span', { class: `chip ${STATUS_CHIP[s] || ''}` }, `${STATUS_RU[s]}: ${byStatus[s]}`)), !S.tasks.length ? empty('ПМ ещё не завёл задачи.') : null)),
       ...section('Репозитории', p.repos.length, projectRepos(p)),
+      ...section('Интеграционные ветки', null, integrationBranches(p)),
       ...section('Каналы для ответов', null, writeChannels(p)),
       ...section('Канал ревью', null, reviewChannel(p)),
       ...section('Память проекта', null, projectMemory(p)),
@@ -409,6 +410,12 @@ function projectRepos(p) {
         h('td', {}, h('button', { onclick: () => confirm(`Отвязать репозиторий «${r.name}» от проекта? Сам репозиторий и рабочие копии агентов останутся на диске.`) && save(p.repos.filter((x) => x.name !== r.name), 'Отвязан') }, 'Отвязать'))))) : empty('Репозиториев нет: агенты работают без кода.'),
     h('details', {}, h('summary', {}, 'Добавить репозиторий'), h('div', { class: 'row' }, field('Имя', f.name), h('div', { class: 'grow' }, field('Локальный клон', f.path)), field('Ветка проекта', f.branch)),
       h('button', { class: 'primary', style: 'margin-top:8px', onclick: () => save([...p.repos, { name: f.name.value.trim(), path: f.path.value.trim(), baseBranch: f.branch.value.trim() }], 'Репозиторий добавлен') }, 'Добавить')));
+}
+
+function integrationBranches(p) {
+  const names = watch(h('input', { type: 'text', class: 'wide', value: p.integrationBranches || '', placeholder: 'имена веток через запятую, например feature/big-thing' }));
+  return h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Ветки, где работа собирается и проверяется потом целиком. Если слияние делегировано техлиду, в них он сливает сам, без одобрения ревьюера и приёмки. В остальные ветки — только принятые задачи.'),
+    h('div', { class: 'row' }, h('div', { class: 'grow' }, names), h('button', { onclick: () => act('PATCH', `/projects/${p.id}`, { integrationBranches: names.value.trim() || null }, 'Сохранено') }, 'Сохранить')));
 }
 
 function writeChannels(p) {
