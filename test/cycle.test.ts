@@ -554,6 +554,18 @@ describe('gateway', () => {
     expect(issue.comments[0]!.text).toBe('[Майя · ПМ] Передано на проверку');
   });
 
+  it('may change a status in the tracker by itself while comments still wait for the owner', async () => {
+    start(); await c.runtime.settle();
+    (c.team.gateway.tracker as any).create({ key: 'DEMO-2', project: 'DEMO', title: 'Внешняя задача' });
+    const pm = c.team.pm(project.id)!; const write = (status?: string, comment?: string) => c.team.gateway.submitTracker({ agentId: pm.id, key: 'DEMO-2', status, comment });
+    expect((await write('In Progress')).status).toBe('pending_approval');   // until the owner lifts it
+    c.team.gateway.setApprovalRule('tracker_status', '*', false);
+    expect((await write('In Progress')).status).toBe('sent');
+    expect((await c.team.gateway.tracker.get('DEMO-2'))!.status).toBe('In Progress');
+    expect((await write('Ready for QA', 'Готово к проверке')).status).toBe('pending_approval');   // a comment makes it wait
+    expect((await write(undefined, 'Просто комментарий')).status).toBe('pending_approval');
+  });
+
   it('lets a message out without approval once the owner lifted it for the kind', async () => {
     start(); await c.runtime.settle();
     const dev = c.team.agentByAlias(project.id, 'Даша');
