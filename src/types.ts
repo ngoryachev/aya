@@ -215,6 +215,8 @@ export interface TrackerIssue {
 export interface Schedule {
   id: string; projectId: string; agentId: string; title: string; text: string;
   at: string | null; days: number[] | null; everyMinutes: number | null;
+  /** For an interval: the hours of the day it runs in, «ЧЧ:ММ-ЧЧ:ММ» local time; together with `days` its working time. Null: round the clock. */
+  hours: string | null;
   /**
    * An interval that follows the activity: after a check that found something the next one comes in `minMinutes`,
    * after each quiet one the pause doubles, up to `everyMinutes`. Null: a plain interval.
