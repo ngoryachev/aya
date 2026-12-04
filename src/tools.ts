@@ -287,6 +287,11 @@ export const TOOLS: ToolDef[] = [
     handler: (ctx) => ctx.team.exec.requestUpdate(ctx.agent.id),
   },
   {
+    name: 'executor_say', description: 'Дописать сообщение исполнителю, который прямо сейчас работает над задачей, не останавливая его: уточнение, новое правило владельца, найденный факт. Действует на текущую фазу или на следующую; в более поздних фазах исполнитель его уже не видит, поэтому важное повтори на чекпоинте. Не для смены задачи: если направление неверное, останови запуск.',
+    schema: { task_id: z.string(), text: z.string().min(10).max(4000) },
+    handler: async (ctx, a) => ((await ctx.team.exec.say(a.task_id, ctx.agent.id, a.text)) === 'now' ? 'Передано в идущую сессию исполнителя.' : 'Принято, исполнитель прочитает это в начале следующей фазы.'),
+  },
+  {
     name: 'executor_status', description: 'Что происходит с задачей у исполнителя.',
     schema: { task_id: z.string() },
     handler: ({ team }, a) => { const t = team.task(a.task_id); return { executor: t.executorRef, status: t.executorStatus, pr_url: t.prUrl, open_checkpoints: team.exec.checkpoints(t.projectId).filter((c) => c.taskId === t.id && (c.status === 'open' || c.status === 'proposed')).map((c) => ({ id: c.id, title: c.title, status: c.status })) }; },
@@ -403,10 +408,10 @@ const COMMON = ['gap_report', 'owner_report', 'report_settle', 'remind_me', 'thr
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
   pm: [...COMMON, 'person_propose', 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],
-  techlead: [...COMMON, 'task_create', 'task_assign', 'task_update', 'checkpoint_get', 'checkpoint_answer', 'decision_decide', 'executor_status', 'executor_update', 'pr_land', 'task_land', 'task_accept', 'review_mark', 'review_request'],
+  techlead: [...COMMON, 'task_create', 'task_assign', 'task_update', 'checkpoint_get', 'checkpoint_answer', 'decision_decide', 'executor_status', 'executor_say', 'executor_update', 'pr_land', 'task_land', 'task_accept', 'review_mark', 'review_request'],
   architect: [...COMMON, 'task_create', 'decision_decide'],
   tester: [...COMMON, 'task_accept'],
-  developer: [...COMMON, 'task_create', 'task_update', 'task_intake', 'task_submit', 'executor_start', 'executor_stop', 'executor_rework', 'executor_status', 'task_close'],
+  developer: [...COMMON, 'task_create', 'task_update', 'task_intake', 'task_submit', 'executor_start', 'executor_stop', 'executor_rework', 'executor_status', 'executor_say', 'task_close'],
 };
 
 export function toolsFor(roleName: string, override: string[]): ToolDef[] {

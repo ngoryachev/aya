@@ -33,6 +33,8 @@ export interface Executor {
   running?(): Promise<number>;
   /** How much of the model quota is used, in percent of the tightest window, and when that window resets. Null: not known. */
   quota?(): Promise<{ used: number; window: string; resetsAt: string | null } | null>;
+  /** Add a message to a run at work. `now`: the session at work reads it; `later`: it waits for the next phase. */
+  say?(ref: string, text: string): Promise<'now' | 'later'>;
   /** Stop a run where it is, to be continued later. */
   pause?(ref: string): Promise<void>;
   /** Continue a paused run. */
@@ -103,6 +105,7 @@ export class SdlcExecutor implements Executor {
     const [window, w] = windows.sort((a, b) => b[1].utilization - a[1].utilization)[0]!;
     return { used: w.utilization, window, resetsAt: w.resetsAt };
   }
+  async say(ref: string, text: string) { return (await this.call<{ deliveredTo?: string }>('POST', `/tasks/${ref}/inject`, { text })).deliveredTo === 'session' ? 'now' as const : 'later' as const; }
   async pause(ref: string) { await this.call('POST', `/tasks/${ref}/pause`, {}); }
   async resume(ref: string) { await this.call('POST', `/tasks/${ref}/resume`, {}); }
   async running() { return (await this.call<{ tasks: SdlcTask[] }>('GET', '/tasks')).tasks.filter((t) => t.status === 'running' || t.status === 'created').length; }
@@ -428,6 +431,18 @@ export class ExecutorSync {
   }
 
   /** Finished work goes back to the executor with a request: defects from the testers, or a base branch that moved. */
+  /** Tells the executor something about work it is doing right now, without stopping it. */
+  async say(taskId: string, agentId: string, text: string): Promise<'now' | 'later'> {
+    const { team } = this; const t = team.task(taskId); const a = team.agent(agentId);
+    if (a.projectId !== t.projectId) throw new TeamError('это задача другого проекта');
+    if (t.takenOver) throw new TeamError('задачу забрал владелец, не трогай её');
+    if (!t.executorRef || t.executorStatus !== 'running') throw new TeamError(`исполнитель сейчас не работает над этой задачей (${t.executorStatus ?? 'не запущена'}): на остановке ответь через checkpoint_answer, сданную работу верни через executor_rework`);
+    const e = this.forProject(t.projectId); if (!e.say) throw new TeamError('этот исполнитель не принимает сообщений во время работы');
+    const when = await e.say(t.executorRef, text.trim());
+    team.emit({ type: 'executor.told', projectId: t.projectId, actor: { kind: 'agent', id: agentId }, taskId: t.id, summary: `${a.alias} → исполнитель («${t.title}»): ${text.replace(/\s+/g, ' ').trim().slice(0, 200)}`, payload: { text, when } });
+    return when;
+  }
+
   async rework(taskId: string, agentId: string, text: string): Promise<Task> {
     const { team } = this; const t = team.task(taskId);
     if (!t.executorRef) throw new TeamError('задача ещё не была у исполнителя: используй executor_start');

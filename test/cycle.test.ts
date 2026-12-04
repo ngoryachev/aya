@@ -1289,3 +1289,16 @@ describe('an integration branch', () => {
     expect(c.team.isReady(c.team.task(next.id))).toBe(true);
   });
 });
+
+describe('a message to the executor at work', () => {
+  it('reaches a running task and is refused when nothing runs', async () => {
+    start(); await c.runtime.settle(); await c.team.exec.sync(); await c.runtime.settle();
+    const t = tasks().find((x) => x.executorRef)!; const lead = c.team.lead(project.id)!;
+    const say = (text: string) => callTool(toolsFor('techlead', []).find((x) => x.name === 'executor_say')!, { team: c.team, agent: lead } as never, { task_id: t.id, text });
+    expect((await say('Сборки Android не запускай.')).isError).toBe(true);   // waits at a checkpoint: that is answered, not told
+    c.team.db.update('tasks', t.id, { executorStatus: 'running' });
+    expect((await say('Сборки Android не запускай.')).text).toContain('Передано');
+    expect(c.executor.told).toEqual([{ ref: t.executorRef, text: 'Сборки Android не запускай.' }]);
+    expect(toolsFor('developer', []).some((x) => x.name === 'executor_say')).toBe(true);
+  });
+});

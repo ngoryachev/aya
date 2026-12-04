@@ -30,6 +30,8 @@ export class FakeExecutor implements Executor {
   /** The quota the executor reports; null: unknown. */
   quotaNow: { used: number; window: string; resetsAt: string | null } | null = null;
   async quota() { return this.quotaNow; }
+  told: { ref: string; text: string }[] = [];
+  async say(ref: string, text: string) { this.told.push({ ref, text }); return 'now' as const; }
   pausedRefs: string[] = []; resumedRefs: string[] = [];
   async pause(ref: string) { this.pausedRefs.push(ref); this.tasks.get(ref)!.status = 'paused'; }
   async resume(ref: string) { this.resumedRefs.push(ref); this.tasks.get(ref)!.status = 'running'; }
