@@ -242,6 +242,13 @@ export class ExecutorSync {
     catch (e) { throw new TeamError(`GitHub не слил PR: ${((e as { stderr?: string }).stderr || (e instanceof Error ? e.message : String(e))).trim().slice(0, 400)}`); }
   };
 
+  /** The branch a pull request goes to, as GitHub has it. Replaced in tests. */
+  prBase: (url: string, ghUser: string | null) => Promise<string | null> = async (url, ghUser) => {
+    const env = { ...process.env };
+    if (ghUser) { const token = (await run('gh', ['auth', 'token', '--user', ghUser], { timeout: 15_000 }).catch(() => ({ stdout: '' }))).stdout.trim(); if (token) env.GH_TOKEN = token; }
+    try { return (await run('gh', ['pr', 'view', url, '--json', 'baseRefName', '-q', '.baseRefName'], { timeout: 60_000, env })).stdout.trim() || null; } catch { return null; }
+  };
+
   /** `owner/name` of the GitHub repository a working copy comes from. Replaced in tests. */
   repoSlug: (repoPath: string) => Promise<string | null> = async (repoPath) => {
     const url = (await run('git', ['-C', repoPath, 'remote', 'get-url', 'origin'], { timeout: 15_000 }).catch(() => ({ stdout: '' }))).stdout.trim();
@@ -446,7 +453,9 @@ export class ExecutorSync {
     if (t.merged) throw new TeamError('задача уже слита');
     if (by.kind === 'agent') {
       if (p.mergeBy !== 'techlead') throw new TeamError('владелец не делегировал слияние: сливает он сам');
-      if (t.status !== 'done') throw new TeamError(`задача в статусе ${t.status}: сливать можно только принятые тестировщиками задачи (done)`);
+      if (!team.landable(t)) throw new TeamError(`задача в статусе ${t.status}: сливать можно только принятые тестировщиками задачи (done)${team.integrationBranches(p.id).length ? ` или сданные (verify), если они идут в интеграционную ветку: ${team.integrationBranches(p.id).join(', ')}` : ''}`);
+      // not accepted yet: what counts is where the pull request really goes, not what the task says
+      if (t.status === 'verify' && t.prUrl) { const to = await this.prBase(t.prUrl, p.ghUser); if (!to || !team.integrationBranches(p.id).includes(to)) throw new TeamError(`PR идёт в ветку «${to ?? 'не удалось узнать'}», а она не интеграционная: сначала задачу должны принять`); }
     } else if (t.status !== 'done' && t.status !== 'verify') throw new TeamError(`задача в статусе ${t.status}: сливать можно задачи на приёмке или принятые`);
     const base = t.baseTaskId ? team.db.get<Task>('tasks', t.baseTaskId) : undefined;
     if (base && !base.merged && base.status !== 'obsolete' && base.status !== 'cancelled') throw new TeamError(`сначала слей задачу «${base.title}» (${base.id}): эта начата от её ветки`);

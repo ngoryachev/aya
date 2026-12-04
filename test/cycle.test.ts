@@ -1240,3 +1240,40 @@ describe('working hours of an interval schedule', () => {
     expect(c.team.schedules.update(s.id, { hours: null }).hours).toBeNull();
   });
 });
+
+describe('an integration branch', () => {
+  it('takes finished work from the tech lead before anybody accepted it, and nothing else does', async () => {
+    start(); await c.runtime.settle();
+    c.db.update('projects', project.id, { mergeBy: 'techlead' });
+    const lead = c.team.lead(project.id)!; const dev = c.team.agentByAlias(project.id, 'Даша'); const by = { kind: 'agent' as const, id: lead.id };
+    const merged: string[] = []; c.team.exec.mergePr = async (url) => { merged.push(url); };
+    let base: string | null = 'feature/v2'; c.team.exec.prBase = async () => base;
+    const woke = () => c.db.all('wakeups', "agent_id = ? AND reason = 'tasks_to_land'", lead.id).length;
+    const finished = (title: string, workBase: string | null, n: number) => {
+      const t = c.team.createTask({ projectId: project.id, title, workBase }, { kind: 'owner' });
+      c.team.assignTask(t.id, dev.id, { kind: 'owner' });
+      c.db.update('tasks', t.id, { prUrl: `https://github.com/acme/app/pull/${n}`, executorStatus: 'direct', branch: `b${n}` });
+      return c.team.setTaskStatus(t.id, 'verify', { kind: 'owner' });
+    };
+    // no integration branches: finished work waits for acceptance, as before
+    const a = finished('Основа', 'feature/v2', 1);
+    expect(woke()).toBe(0);
+    await expect(c.team.exec.land(a.id, by)).rejects.toThrow(/только принятые/);
+    c.db.update('projects', project.id, { integrationBranches: 'feature/v2, feature/other' });
+    const b = finished('События', 'feature/v2', 2); const main = finished('Фикс', null, 3);
+    expect(woke()).toBe(1);
+    await expect(c.team.exec.land(main.id, by)).rejects.toThrow(/только принятые/);   // the main branch keeps its rule
+    // what counts is where the pull request really goes
+    base = 'develop'; await expect(c.team.exec.land(a.id, by)).rejects.toThrow(/не интеграционная/);
+    base = null; await expect(c.team.exec.land(a.id, by)).rejects.toThrow(/не интеграционная/);
+    expect(merged).toEqual([]);
+    // work that needs both can start only when they are in the common branch
+    const next = c.team.createTask({ projectId: project.id, title: 'Экран', workBase: 'feature/v2', dependsOn: [a.id, b.id] }, { kind: 'owner' });
+    expect(c.team.isReady(next)).toBe(false);
+    base = 'feature/v2'; await c.team.exec.land(a.id, by); await c.team.exec.land(b.id, by);
+    expect(merged).toEqual(['https://github.com/acme/app/pull/1', 'https://github.com/acme/app/pull/2']);
+    expect(c.team.task(a.id)).toMatchObject({ status: 'verify', merged: true });   // people still check it later, as a whole
+    expect(c.team.stackBase(c.team.task(next.id))).toBeNull();
+    expect(c.team.isReady(c.team.task(next.id))).toBe(true);
+  });
+});

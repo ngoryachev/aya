@@ -69,6 +69,11 @@ export interface Project {
   reviewers: string | null;
   /** The owner's pull requests created before this moment are not announced: only what came after the feature was switched on. */
   announceSince: string | null;
+  /**
+   * Branches where work is put together and checked later as a whole, separated by commas. The tech lead merges there
+   * after his own look at the diff, without a reviewer's approval and before the testers accept the task.
+   */
+  integrationBranches: string | null;
   /** How a pull request a developer opened directly is merged. */
   mergeMethod: 'merge' | 'squash' | 'rebase';
   /** What the gateway puts in front of an agent's message to a person and of its tracker comment: `[alias · role]`, `[role]` or nothing. */

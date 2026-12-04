@@ -159,6 +159,13 @@ export class Team {
   deps(taskId: string): string[] { return this.db.query<{ depends_on: string }>('SELECT depends_on FROM task_deps WHERE task_id = ?', taskId).map((r) => r.depends_on); }
   dependents(taskId: string): string[] { return this.db.query<{ task_id: string }>('SELECT task_id FROM task_deps WHERE depends_on = ?', taskId).map((r) => r.task_id); }
   tasks(projectId: string): Task[] { return this.db.all<Task>('tasks', 'project_id = ? ORDER BY priority DESC, created_at', projectId); }
+  /** The branches of a project where work is merged before people check it. */
+  integrationBranches(projectId: string): string[] { return (this.project(projectId).integrationBranches ?? '').split(',').map((x) => x.trim()).filter(Boolean); }
+  /** Work the tech lead may merge now: accepted by the testers, or finished work that goes to an integration branch. */
+  landable(t: Task): boolean {
+    if (t.merged || !(t.executorRef || t.prUrl)) return false;
+    return t.status === 'done' || (t.status === 'verify' && !!t.workBase && this.integrationBranches(t.projectId).includes(t.workBase));
+  }
   /** A task can be worked on when everything it depends on is finished (or no longer relevant). */
   isReady(t: Task): boolean {
     if (t.status !== 'open') return false;
@@ -174,7 +181,7 @@ export class Team {
    */
   stackBase(t: Task): Task | null | undefined {
     // not on the main branch yet: finished by the executor, or already accepted by the testers but not merged
-    const pending = this.deps(t.id).map((d) => this.db.get<Task>('tasks', d)).filter((d): d is Task => !!d && (d.status === 'verify' || (d.status === 'done' && !!d.executorRef && !d.merged)));
+    const pending = this.deps(t.id).map((d) => this.db.get<Task>('tasks', d)).filter((d): d is Task => !!d && !d.merged && (d.status === 'verify' || (d.status === 'done' && !!d.executorRef)));
     if (!pending.length) return null;
     const chain = (x: Task) => { const ids = new Set<string>(); for (let cur: Task | undefined = x, i = 0; cur && i < 50; i++) { ids.add(cur.id); cur = cur.baseTaskId ? this.db.get<Task>('tasks', cur.baseTaskId) : undefined; } return ids; };
     return pending.find((top) => { const ids = chain(top); return pending.every((p) => ids.has(p.id)); });
@@ -251,6 +258,8 @@ export class Team {
     }
     // work stacked on an accepted task has finished: the lead can merge what was waiting for it
     if (status === 'verify' && this.project(t.projectId).mergeBy === 'techlead' && this.tasks(t.projectId).some((x) => x.status === 'done' && (x.executorRef || x.prUrl) && !x.merged)) { const lead = this.lead(t.projectId); if (lead) this.wake(lead.id, 'tasks_to_land', {}, 'land'); }
+    // …and what goes to an integration branch does not wait for anybody
+    if (status === 'verify' && this.project(t.projectId).mergeBy === 'techlead' && this.landable(this.task(t.id))) { const lead = this.lead(t.projectId); if (lead) this.wake(lead.id, 'tasks_to_land', {}, 'land'); }
     // finished by the executor: the PM gathers such tasks into packages for the human testers
     if (status === 'verify') {
       // the team accepts its work itself: what a developer did directly goes to the tester, or to the lead when the team has none
