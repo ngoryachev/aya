@@ -59,7 +59,7 @@ const date = (iso) => (iso ? new Date(iso).toLocaleString('ru', { day: '2-digit'
 const pct = (x) => (x == null ? '—' : `${Math.round(x * 100)}%`);
 const STATUS_RU = { open: 'открыта', in_progress: 'в работе', blocked: 'заблокирована', verify: 'на приёмке', done: 'готова', cancelled: 'отменена', obsolete: 'неактуальна' };
 const STATUS_CHIP = { in_progress: 'acc', blocked: 'bad', verify: 'warn', done: 'ok' };
-const KIND_RU = { decision_package: 'пакет решения', question: 'вопрос', status: 'статус', qa_handoff: 'передача тестировщикам', tracker: 'запись в трекер', read: 'чтение Slack', review_mark: 'отметка ревью в канале', review_request: 'объявление PR в канале', thread_reply: 'ответ в тред канала' };
+const KIND_RU = { decision_package: 'пакет решения', question: 'вопрос', status: 'статус', qa_handoff: 'передача тестировщикам', tracker: 'комментарий в трекере', tracker_status: 'смена статуса в трекере', read: 'чтение Slack', review_mark: 'отметка ревью в канале', review_request: 'объявление PR в канале', thread_reply: 'ответ в тред канала' };
 const MSG_RU = { pending_contact: 'ждёт утверждения контакта', pending_approval: 'ждёт одобрения', sent: 'отправлено', blocked: 'остановлено политикой', rejected: 'отклонено', received: 'получено' };
 const IMPORTANCE_RU = { low: 'низкая', medium: 'средняя', high: 'высокая' };
 const SCOPE_RU = { all: 'все сообщения', role: 'роль', persona: 'адресат' };

@@ -280,7 +280,7 @@ export function createHttpApp(team: Team, runtime: Runtime) {
   app.post('/api/contacts', async (c) => { const b = z.object({ agentId: z.string(), personaId: z.string(), status: z.enum(['approved', 'denied']) }).parse(await c.req.json()); team.gateway.setContact(b.agentId, b.personaId, b.status); return c.json({ ok: true }); });
   app.post('/api/lessons', async (c) => c.json(team.gateway.addLesson(z.object({ scope, scopeId: z.string().nullable().optional(), text: z.string().min(1) }).parse(await c.req.json())), 201));
   app.patch('/api/lessons/:id', async (c) => { team.gateway.updateLesson(c.req.param('id'), z.object({ text: z.string().min(1).optional(), active: z.boolean().optional() }).parse(await c.req.json())); return c.json({ ok: true }); });
-  app.post('/api/approval-rules', async (c) => { const b = z.object({ kind: z.enum(['decision_package', 'question', 'status', 'qa_handoff', 'tracker', 'read', 'review_mark', 'review_request', 'thread_reply']), personaId: z.string().default('*'), requireApproval: z.boolean() }).parse(await c.req.json()); team.gateway.setApprovalRule(b.kind, b.personaId, b.requireApproval); return c.json({ ok: true }); });
+  app.post('/api/approval-rules', async (c) => { const b = z.object({ kind: z.enum(['decision_package', 'question', 'status', 'qa_handoff', 'tracker', 'tracker_status', 'read', 'review_mark', 'review_request', 'thread_reply']), personaId: z.string().default('*'), requireApproval: z.boolean() }).parse(await c.req.json()); team.gateway.setApprovalRule(b.kind, b.personaId, b.requireApproval); return c.json({ ok: true }); });
 
   // ------------------------------------------------------------------ executor
   // ------------------------------------------------------------------ assignments by the clock

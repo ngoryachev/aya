@@ -323,6 +323,7 @@ export class Gateway {
     return { already: false, message: this.message(m.id), review };
   }
 
+  /** A bare change of status is a kind of its own: the owner may let it through while comments, which people read, still wait for him. */
   async submitTracker(input: { agentId: string; key: string; status?: string; comment?: string; taskId?: string | null }): Promise<Message> {
     const { team } = this; const agent = team.agent(input.agentId); const project = team.project(agent.projectId);
     if (!(await this.tracker.get(input.key))) throw new TeamError(`задача ${input.key} не найдена в трекере`);
@@ -330,7 +331,7 @@ export class Gateway {
     if (!text) throw new TeamError('нужен статус или комментарий');
     const violations = this.checkPolicy(project, input.comment ?? '');
     const m: Message = {
-      id: newId('m'), projectId: project.id, direction: 'out', channel: 'tracker', agentId: agent.id, personaId: null, kind: 'tracker', threadId: input.key, decisionId: null, taskId: input.taskId ?? null,
+      id: newId('m'), projectId: project.id, direction: 'out', channel: 'tracker', agentId: agent.id, personaId: null, kind: input.comment ? 'tracker' : 'tracker_status', threadId: input.key, decisionId: null, taskId: input.taskId ?? null,
       draftText: text, finalText: null, status: violations.length ? 'blocked' : 'pending_approval', edited: false, violations, externalId: null, rejectReason: null,
       action: { type: 'tracker_update', key: input.key, status: input.status, comment: input.comment }, createdAt: now(), sentAt: null,
     };
