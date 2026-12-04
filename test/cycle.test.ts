@@ -588,6 +588,24 @@ describe('autonomy', () => {
     const [d] = c.team.decisions.list(project.id);
     expect(d).toMatchObject({ status: 'resolved', classifiedBy: 'autonomy', needsReview: true, chosen: 'approve' });
     expect([...c.executor.tasks.values()][0]!.answers).toHaveLength(1);
+    // the answer the role decided itself reaches the executor whole, with the comment the agent wrote
+    expect([...c.executor.tasks.values()][0]!.answers[0]!.response).toMatchObject({ decision: 'approve', comment: 'План годится' });
+  });
+
+  it('tries again an answer that was decided but did not reach the executor', async () => {
+    start(); await c.runtime.settle();
+    c.team.decisions.setLevel(leadRole().id, 'process', 2);
+    const answer = c.executor.answer.bind(c.executor); let down = true; const errors = () => c.team.db.all('events', "type = 'executor.error'").length;
+    c.executor.answer = async (ref, response) => { if (down) throw new Error('executor is down'); return answer(ref, response); };
+    c.team.exec.answerRetryMs = 0;
+    await c.team.exec.sync(); await c.runtime.settle(); await new Promise((r) => setTimeout(r, 5));
+    const run = () => [...c.executor.tasks.values()][0]!;
+    expect(run().answers).toHaveLength(0); expect(errors()).toBeGreaterThan(0);
+    expect(c.team.db.all<{ status: string }>('checkpoints', '1=1')[0]!.status).toBe('proposed');
+    down = false; await c.team.exec.sync(); await c.runtime.settle();
+    expect(run().answers).toHaveLength(1);
+    expect(run().answers[0]!.response).toMatchObject({ decision: 'approve', comment: 'План годится' });   // nothing was lost on the way
+    expect(c.team.db.all<{ status: string }>('checkpoints', "status = 'answered'")).toHaveLength(1);
   });
 
   it('follows the project\'s own step where it has one, and the common step elsewhere', async () => {
