@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { makeTeam, type Script } from './fakes.js';
 import { callTool, toolsFor } from '../src/tools.js';
 import { whyFailed } from '../src/executor.js';
+import { intoHours, nextRun } from '../src/schedules.js';
 import { createPersona, createProject } from '../src/seed.js';
 import type { Project, Persona, Decision, Message } from '../src/types.js';
 
@@ -1209,5 +1210,33 @@ describe('the quota reserve', () => {
     expect(c.team.db.all('events', "type = 'quota.released'")).toHaveLength(1);
     expect(c.team.db.all('wakeups', "agent_id = ? AND reason = 'quota_released'", lead.id)).toHaveLength(1);
     expect(turns(lead.id)).toBeGreaterThan(before.lead);
+  });
+});
+
+describe('working hours of an interval schedule', () => {
+  const at = (d: number, h: number, m = 0) => new Date(2026, 11, d, h, m, 0, 0);   // December 2026: the 4th is a Friday
+  const hourly = { at: null, everyMinutes: 60, hours: '09:00-21:00', days: [1, 2, 3, 4, 5] };
+
+  it('runs inside the hours and waits for the next working morning outside them', () => {
+    expect(nextRun(hourly, at(4, 10, 30))).toEqual(at(4, 11, 30));          // midday: an hour later
+    expect(nextRun(hourly, at(4, 20, 30))).toEqual(at(7, 9));               // Friday evening: Monday morning, the weekend is skipped
+    expect(nextRun(hourly, at(8, 3))).toEqual(at(8, 9));                    // at night: this morning
+    expect(nextRun({ ...hourly, days: null }, at(4, 20, 30))).toEqual(at(5, 9));   // no days named: every day, hours only
+    expect(nextRun({ at: null, days: null, everyMinutes: 60 }, at(4, 23, 30))).toEqual(at(5, 0, 30));   // no hours: round the clock, as before
+    expect(intoHours(at(5, 12), '09:00-21:00', [1, 2, 3, 4, 5])).toEqual(at(7, 9));   // Saturday noon
+  });
+
+  it('is set and shown with the schedule, and refused when it makes no sense', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!;
+    const s = c.team.schedules.create({ agentId: pm.id, title: 'Проверка', text: 'Проверь трекер', everyMinutes: 60, hours: '09:00 - 21:00', days: [1, 2, 3, 4, 5] }, at(4, 22));
+    expect(s.hours).toBe('09:00-21:00');
+    expect(new Date(s.nextRunAt)).toEqual(at(7, 9));
+    expect(c.team.schedules.describe(s)).toBe('каждые 60 мин, только 09:00-21:00 (пн, вт, ср, чт, пт)');
+    expect(c.team.schedules.tick(at(5, 12))).toBe(0);   // Saturday: nobody is woken
+    expect(c.team.schedules.tick(at(7, 9, 1))).toBe(1);
+    expect(() => c.team.schedules.update(s.id, { hours: '21:00-09:00' })).toThrow(/начало раньше конца/);
+    expect(() => c.team.schedules.create({ agentId: pm.id, title: 'x', text: 'y', at: '10:00', hours: '09:00-21:00' })).toThrow(/только расписанию с интервалом/);
+    expect(c.team.schedules.update(s.id, { hours: null }).hours).toBeNull();
   });
 });

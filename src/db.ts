@@ -174,6 +174,10 @@ const MIGRATIONS: string[] = [
   `
   CREATE TABLE report_settled (event_id INTEGER PRIMARY KEY, by_kind TEXT NOT NULL, by_id TEXT, why TEXT NOT NULL DEFAULT '', at TEXT NOT NULL);
   `,
+  // an interval schedule may run only within working hours: outside them, and on other days, it waits for the next window
+  `
+  ALTER TABLE schedules ADD COLUMN hours TEXT;
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */
