@@ -148,6 +148,9 @@ export class ExecutorSync {
     catch (e) { const x = e as { stdout?: string; stderr?: string; message?: string }; return { ok: false, output: tail(`${x.stdout ?? ''}\n${x.stderr ?? ''}`) || String(x.message ?? e) }; }
   };
   private updating = false;
+  /** When each undelivered answer was last tried again. */
+  private answerTriedAt = new Map<string, number>();
+  answerRetryMs = 5 * 60_000;
 
   /** Percent of the model quota to keep unspent (AYA_QUOTA_RESERVE). Without it the quota is not watched. */
   quotaReserve: number | null = Number(process.env.AYA_QUOTA_RESERVE) > 0 ? Number(process.env.AYA_QUOTA_RESERVE) : null;
@@ -395,6 +398,13 @@ export class ExecutorSync {
           else { team.setTaskStatus(t.id, 'blocked', SYSTEM, `исполнитель: ${st.status}`); if (t.assigneeId) team.wake(t.assigneeId, 'executor_failed', { taskId: t.id, status: st.status }, `fail:${t.id}`); }
         }
       }
+      // an answer that is decided but did not reach the executor (it was down, or refused it) is tried again
+      for (const cp of team.db.all<Checkpoint>('checkpoints', "status = 'proposed' AND decision_id IS NOT NULL")) {
+        const d = team.decisions.get(cp.decisionId!);
+        if (d.status !== 'resolved' || !d.chosen || (this.answerTriedAt.get(cp.id) ?? 0) > Date.now() - this.answerRetryMs) continue;
+        this.answerTriedAt.set(cp.id, Date.now());
+        try { await this.answerFromDecision(d); } catch { /* said once where the answer was first sent; tried again on a later pass */ }
+      }
       team.decisions.escalateStale();
       team.nudgeStalled();
       await this.maybeUpdate();
@@ -459,6 +469,9 @@ export class ExecutorSync {
     if (!cp.allowed.includes(a.decision)) throw new TeamError(`decision должен быть одним из: ${cp.allowed.join(', ')}`);
     const t = team.task(cp.taskId);
     const response: CheckpointResponse = { decision: a.decision, comment: a.comment, answers: a.answers, edited: a.edited };
+    // the details are stored before the decision is proposed: with autonomy propose() resolves it at once and answers
+    // the executor from what is stored here, and an answer sent before this would go without its comment and answers
+    team.db.update('checkpoints', cp.id, { response });
     const d = team.decisions.propose({
       projectId: cp.projectId, taskId: cp.taskId, agentId, title: `Чекпоинт исполнителя (${KIND_TITLES[cp.kind] ?? cp.kind}): «${t.title}»`,
       context: [cp.summary, a.comment ? `Комментарий к ответу: ${a.comment}` : '', a.answers ? `Ответы: ${JSON.stringify(a.answers)}` : ''].filter(Boolean).join('\n').slice(0, 4000),
@@ -467,7 +480,7 @@ export class ExecutorSync {
       source: 'checkpoint', sourceRef: cp.id,
     });
     // propose() may already have resolved it (autonomy) and answered the executor
-    if (this.checkpoint(cp.id).status === 'open') team.db.update('checkpoints', cp.id, { status: 'proposed', decisionId: d.id, response });
+    if (this.checkpoint(cp.id).status === 'open') team.db.update('checkpoints', cp.id, { status: 'proposed', decisionId: d.id });
     else team.db.update('checkpoints', cp.id, { decisionId: d.id });
     return team.decisions.get(d.id);
   }
@@ -482,9 +495,10 @@ export class ExecutorSync {
     const response: CheckpointResponse = asRecommended
       ? { ...draft, decision: d.chosen, comment: [draft.comment, d.chosenComment && d.resolvedBy !== `agent:${d.agentId}` ? d.chosenComment : ''].filter(Boolean).join('\n\n') || undefined }
       : { decision: d.chosen, comment: d.chosenComment ?? undefined };
-    team.db.update('checkpoints', cp.id, { status: 'answered', response });
+    team.db.update('checkpoints', cp.id, { status: 'answered' });
     try { await this.forProject(cp.projectId).answer(cp.executorRef, response); }
-    catch (e) { team.db.update('checkpoints', cp.id, { status: 'proposed' }); throw e; }
+    catch (e) { team.db.update('checkpoints', cp.id, { status: 'proposed', decisionId: d.id }); throw e; }
+    team.db.update('checkpoints', cp.id, { response });
     team.emit({ type: 'checkpoint.answered', projectId: cp.projectId, actor: SYSTEM, taskId: cp.taskId, decisionId: d.id, summary: `Исполнителю отвечено: ${DECISION_LABELS[d.chosen] ?? d.chosen} («${cp.title}»)`, payload: { checkpointId: cp.id, response } });
   }
 
