@@ -79,6 +79,20 @@ export interface SubmitInput {
 }
 
 /**
+ * Which of a person's reviews speaks for them now, oldest first. An approval (or a request for changes) stands: a later
+ * plain comment or an answer in a discussion does not take its place. New remarks left after it do, they are news.
+ * `remarks` counts the comments that open a discussion, not the answers.
+ */
+export async function pickReview<R extends { id: number; state: string }>(mine: R[], remarks: (id: number) => Promise<number>): Promise<{ last: R; comments: number } | null> {
+  for (const r of [...mine].reverse()) {
+    const comments = await remarks(r.id);
+    if (r.state !== 'COMMENTED' || comments > 0) return { last: r, comments };
+  }
+  const last = mine[mine.length - 1];
+  return last ? { last, comments: 0 } : null;
+}
+
+/**
  * The only door between the agents and the outside world. Outgoing: contact approval → content policy → the owner's
  * approval (with edits that become style lessons) → the channel, under the agent's alias. Incoming: matched to the
  * thread and handed over as data, never as instructions. Reading the outside world goes through the same door: a
@@ -202,10 +216,9 @@ export class Gateway {
     const base = `repos/${m[1]}/${m[2]}/pulls/${m[3]}/reviews`;
     const mine = (await api<{ id: number; state: string; html_url: string; submitted_at: string; user: { login: string } | null }[]>(base))
       .filter((r) => r.user?.login.toLowerCase() === ghUser.toLowerCase() && ['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED'].includes(r.state)).sort((a, b) => a.submitted_at.localeCompare(b.submitted_at));
-    // an approval stands until changes are asked for again; a later plain comment does not take it back
-    const last = [...mine].reverse().find((r) => r.state !== 'COMMENTED') ?? mine[mine.length - 1];
-    if (!last) return null;
-    const comments = (await api<unknown[]>(`${base}/${last.id}/comments`)).length;
+    const picked = await pickReview(mine, async (id) => (await api<{ in_reply_to_id?: number }[]>(`${base}/${id}/comments`)).filter((c) => !c.in_reply_to_id).length);
+    if (!picked) return null;
+    const { last, comments } = picked;
     const pull = await api<{ state: string }>(`repos/${m[1]}/${m[2]}/pulls/${m[3]}`);
     return { state: last.state.toLowerCase() as Review['state'], url: last.html_url, comments, open: pull.state === 'open' };
   };

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { makeTeam, type Script } from './fakes.js';
 import { callTool, toolsFor } from '../src/tools.js';
 import { whyFailed } from '../src/executor.js';
+import { pickReview } from '../src/gateway.js';
 import { intoHours, nextRun } from '../src/schedules.js';
 import { createPersona, createProject } from '../src/seed.js';
 import type { Project, Persona, Decision, Message } from '../src/types.js';
@@ -1300,5 +1301,17 @@ describe('a message to the executor at work', () => {
     expect((await say('Сборки Android не запускай.')).text).toContain('Передано');
     expect(c.executor.told).toEqual([{ ref: t.executorRef, text: 'Сборки Android не запускай.' }]);
     expect(toolsFor('developer', []).some((x) => x.name === 'executor_say')).toBe(true);
+  });
+});
+
+describe('which review is marked', () => {
+  const pick = async (reviews: [number, string, number][]) => (await pickReview(reviews.map(([id, state]) => ({ id, state })), async (id) => reviews.find((r) => r[0] === id)![2]));
+  it('is the approval, unless new remarks came after it', async () => {
+    expect(await pick([[1, 'COMMENTED', 3], [2, 'APPROVED', 0]])).toMatchObject({ last: { id: 2 }, comments: 0 });
+    expect(await pick([[1, 'COMMENTED', 3], [2, 'APPROVED', 0], [3, 'COMMENTED', 1]])).toMatchObject({ last: { id: 3 }, comments: 1 });   // remarks after the approval
+    expect(await pick([[2, 'APPROVED', 0], [3, 'COMMENTED', 0]])).toMatchObject({ last: { id: 2 } });   // an answer or a plain word after it
+    expect(await pick([[1, 'CHANGES_REQUESTED', 2], [2, 'COMMENTED', 0]])).toMatchObject({ last: { id: 1 }, comments: 2 });
+    expect(await pick([[1, 'COMMENTED', 0]])).toMatchObject({ last: { id: 1 }, comments: 0 });
+    expect(await pick([])).toBeNull();
   });
 });
