@@ -27,6 +27,13 @@ export class TelegramTarget implements NotifyTarget {
   }
 }
 
+export interface NotifierOptions {
+  /** Only the events of the projects this lets through: the owner's common chat leaves out the projects that have a bot of their own. */
+  only?: (projectId: string | null) => boolean;
+  /** A project's own chat: answers and reports are sent whole. */
+  full?: boolean;
+}
+
 /**
  * Tells the owner, outside the console, about what waits for them: decisions to classify or make, messages and
  * contacts to approve, blocked work, and a few milestones. Events are gathered for a few seconds into one message.
@@ -34,7 +41,10 @@ export class TelegramTarget implements NotifyTarget {
 export class OwnerNotifier {
   private lines = new Map<string, string[]>();
   private timer: NodeJS.Timeout | null = null;
-  constructor(private team: Team, private target: NotifyTarget, private publicUrl: string, private delayMs = 5000) { team.onEvent((e) => this.onEvent(e)); }
+  private off: () => unknown;
+  constructor(private team: Team, private target: NotifyTarget, private publicUrl: string, private delayMs = 5000, private opts: NotifierOptions = {}) { this.off = team.onEvent((e) => this.onEvent(e)); }
+  /** Stops listening; what is gathered is dropped. */
+  close() { this.off(); if (this.timer) clearTimeout(this.timer); this.timer = null; this.lines.clear(); }
 
   private line(e: TeamEvent): { text: string; page: string } | null {
     const p = e.payload as Record<string, any>;
@@ -57,6 +67,8 @@ export class OwnerNotifier {
   }
 
   private onEvent(e: TeamEvent) {
+    if (this.opts.only && !this.opts.only(e.projectId)) return;
+    if (this.opts.full && this.fullText(e)) return;
     if (e.type === 'decision.candidate' && e.decisionId) {
       // autonomy may classify it right away; the owner is told only about what really waits for them
       const id = e.decisionId;
@@ -66,6 +78,31 @@ export class OwnerNotifier {
     let l: { text: string; page: string } | null = null;
     try { l = this.line(e); } catch { /* a notification must never break the change */ }
     if (l) this.push(e.projectId, l.text, l.page);
+  }
+
+  /**
+   * In a chat of the project the owner talks to the team: an answer to the owner's word and a report come whole and
+   * on their own, not as a line with a link to the console.
+   */
+  private fullText(e: TeamEvent): boolean {
+    const p = e.payload as Record<string, any>;
+    let text: string | null = null;
+    if (e.type === 'agent.report') text = typeof p.text === 'string' ? p.text : e.summary;
+    else if (e.type === 'assignment.answered') text = (p.runId ? this.team.db.get<{ summary: string }>('agent_runs', String(p.runId))?.summary : null) || e.summary;
+    if (text === null) return false;
+    const who = e.actorId ? this.team.db.get<{ alias: string }>('agents', e.actorId)?.alias : null;
+    void this.sendWhole(`${who ? `${who}: ` : ''}${text}`.trim());
+    return true;
+  }
+  /** One after another: the parts of a long answer must not mix with the next message. */
+  private sending: Promise<void> = Promise.resolve();
+  private sendWhole(text: string): Promise<void> {
+    this.sending = this.sending.then(async () => {
+      for (let i = 0; i < text.length; i += 3800) {
+        try { await this.target.send(text.slice(i, i + 3800)); } catch (e) { console.error('[aya] notification failed:', e instanceof Error ? e.message : e); return; }
+      }
+    });
+    return this.sending;
   }
 
   private push(projectId: string | null, text: string, page: string) {

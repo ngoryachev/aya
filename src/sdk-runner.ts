@@ -1,5 +1,6 @@
 import { createSdkMcpServer, query, tool } from '@anthropic-ai/claude-agent-sdk';
-import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import type { McpStdioServerConfig, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import type { RoleMcpServer } from './types.js';
 import { callTool } from './tools.js';
 import type { AgentRunner, RunResult, RunSpec } from './runtime.js';
 
@@ -27,6 +28,24 @@ function cleanEnv(): Record<string, string | undefined> {
   return out;
 }
 
+/**
+ * The outside tool servers of the agent's role and the tools it may call on them. Only the listed tools are allowed:
+ * the session runs without asking, so the rest of a server is refused. A `${NAME}` in a variable is taken from the
+ * service's environment, so a secret is kept there and not in the database.
+ */
+export function roleServers(list: RoleMcpServer[]): { servers: Record<string, McpStdioServerConfig>; allowed: string[] } {
+  const servers: Record<string, McpStdioServerConfig> = {}; const allowed: string[] = [];
+  for (const m of list) {
+    if (m.name === 'team') continue;
+    const env = Object.fromEntries(Object.entries(m.env ?? {}).map(([k, v]) => [k, v.replace(/\$\{([A-Z0-9_]+)\}/gi, (_, n: string) => process.env[n] ?? '')]));
+    // a server written by somebody else gets what it needs to start and what the role gave it, not the service's secrets
+    const base = Object.fromEntries(['PATH', 'HOME', 'LANG', 'TZ'].filter((k) => process.env[k]).map((k) => [k, process.env[k]!]));
+    servers[m.name] = { type: 'stdio', command: m.command, args: m.args ?? [], env: { ...base, ...env } };
+    allowed.push(...m.tools.map((t) => `mcp__${m.name}__${t}`));
+  }
+  return { servers, allowed };
+}
+
 const userMessage = (text: string): SDKUserMessage => ({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null } as SDKUserMessage);
 
 /** Runs an agent's turn as a Claude session with the team tools as an in-process MCP server and read-only file tools. */
@@ -49,6 +68,7 @@ export class SdkRunner implements AgentRunner {
     async function* input(): AsyncGenerator<SDKUserMessage> { yield userMessage(spec.prompt); await finished; }
 
     const ws = spec.workspace ?? null;
+    const outside = roleServers(spec.role.mcp ?? []);
     const builtIn = ws ? [...SHELL, ...(ws.write ? EDIT : [])] : SEALED.tools;
     const result: RunResult = { sessionId: spec.resume, costUsd: 0, turns: 0, text: '' };
     try {
@@ -56,7 +76,7 @@ export class SdkRunner implements AgentRunner {
         prompt: input(),
         options: {
           cwd: spec.cwd, systemPrompt: spec.systemPrompt, model: spec.model ?? undefined, resume: spec.resume ?? undefined,
-          mcpServers: { team: server }, allowedTools: [...spec.tools.map((t) => `mcp__team__${t.name}`), ...builtIn], disallowedTools: [...BLOCKED.filter((t) => !builtIn.includes(t)), ...(ws?.deny ?? [])],
+          mcpServers: { team: server, ...outside.servers }, allowedTools: [...spec.tools.map((t) => `mcp__team__${t.name}`), ...outside.allowed, ...builtIn], disallowedTools: [...BLOCKED.filter((t) => !builtIn.includes(t)), ...(ws?.deny ?? [])],
           permissionMode: 'dontAsk', maxTurns: this.opts.maxTurns ?? (ws ? 200 : 40), settingSources: ws ? ['project'] : [], strictMcpConfig: true, tools: builtIn, abortController, env: { ...cleanEnv(), ...(ws?.env ?? {}) },
         },
       });
@@ -66,6 +86,8 @@ export class SdkRunner implements AgentRunner {
           for (const b of m.message.content) {
             if (b.type === 'text' && b.text.trim()) spec.onProgress?.(b.text);
             if (b.type === 'tool_use' && (b.name === 'Bash' || EDIT.includes(b.name))) { const i = b.input as { command?: string; file_path?: string }; spec.onAction?.(b.name, b.name === 'Bash' ? String(i.command ?? '') : String(i.file_path ?? '')); }
+            // what the agent does with a tool server of its role (mail, calendar…) is seen by the owner, like its shell
+            else if (b.type === 'tool_use' && b.name.startsWith('mcp__') && !b.name.startsWith('mcp__team__')) spec.onAction?.(b.name, JSON.stringify(b.input ?? {}));
           }
         }
         if (m.type === 'result') {

@@ -182,18 +182,25 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE projects ADD COLUMN integration_branches TEXT;
   `,
+  // a project that keeps to itself: what is learnt from it stays in it, and it does not read what was learnt elsewhere;
+  // a project may have its own Telegram bot; a role may get outside tool servers of its own
+  `
+  ALTER TABLE projects ADD COLUMN isolated INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE projects ADD COLUMN telegram TEXT;
+  ALTER TABLE roles ADD COLUMN mcp TEXT NOT NULL DEFAULT '[]';
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */
 const JSON_COLS: Record<string, string[]> = {
   personas: ['classes_required', 'classes_advisory', 'substitute_classes'],
-  roles: ['tools', 'can_decide'], projects: ['policy', 'repos'], tasks: ['intake'],
+  roles: ['tools', 'can_decide', 'mcp'], projects: ['policy', 'repos', 'telegram'], tasks: ['intake'],
   decisions: ['options', 'proposed_decider', 'decider', 'reinforcement'],
   messages: ['violations', 'action'], checkpoints: ['payload', 'allowed', 'response'],
   packages: ['task_ids'], wakeups: ['payload'], tracker_issues: ['comments'], events: ['payload'], schedules: ['days'],
 };
 const BOOL_COLS: Record<string, string[]> = {
-  personas: ['substitute_on', 'is_owner'], tasks: ['taken_over', 'stale_base', 'merged'],
+  personas: ['substitute_on', 'is_owner'], projects: ['isolated'], tasks: ['taken_over', 'stale_base', 'merged'],
   decisions: ['reversible', 'proposed_pivotal', 'pivotal', 'by_substitute', 'needs_review', 'reviewed'],
   messages: ['edited'], style_lessons: ['active'], approval_rules: ['require_approval'], schedules: ['enabled'],
 };

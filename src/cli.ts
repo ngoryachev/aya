@@ -10,6 +10,7 @@ import { SdlcExecutor, type Executor } from './executor.js';
 import { createHttpApp, ensureToken } from './http.js';
 import { ensureBasics } from './seed.js';
 import { OwnerNotifier, TelegramTarget } from './notify.js';
+import { ProjectBots } from './bots.js';
 import { SlackConnector } from './connector.js';
 import { JiraTracker } from './jira.js';
 import { Workspaces } from './workspace.js';
@@ -44,9 +45,12 @@ async function main() {
   // notifications outside the console: an own bot (AYA_TELEGRAM_TOKEN + AYA_TELEGRAM_CHAT), or the one sdlc already uses (--telegram sdlc)
   const tg = arg('telegram', process.env.AYA_TELEGRAM);
   const publicUrl = arg('public-url', process.env.AYA_PUBLIC_URL) ?? `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${port}`;
+  // a project may have a bot of its own: the owner talks to its team there, and its news go there, not to the common chat
+  const bots = new ProjectBots(team, publicUrl);
+  bots.start();
   try {
     const target = tg === 'sdlc' ? TelegramTarget.fromSdlc() : process.env.AYA_TELEGRAM_TOKEN && process.env.AYA_TELEGRAM_CHAT ? new TelegramTarget(process.env.AYA_TELEGRAM_TOKEN, process.env.AYA_TELEGRAM_CHAT) : null;
-    if (target) { new OwnerNotifier(team, target, publicUrl); console.log(`[aya] telegram notifications: on${tg === 'sdlc' ? ' (the sdlc bot)' : ''}`); }
+    if (target) { new OwnerNotifier(team, target, publicUrl, 5000, { only: (id) => !bots.hasBot(id) }); console.log(`[aya] telegram notifications: on${tg === 'sdlc' ? ' (the sdlc bot)' : ''}`); }
   } catch (e) { console.warn(`[aya] telegram notifications are off: ${e instanceof Error ? e.message : String(e)}`); }
   runtime.recover();
   team.exec.startTicker(Number(process.env.AYA_SYNC_MS ?? 5000));
