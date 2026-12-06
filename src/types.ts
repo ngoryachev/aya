@@ -30,7 +30,15 @@ export interface Role {
   memory: string;
   /** Classes this role may decide when the owner routes a decision to it. */
   canDecide: DecisionClass[];
+  /** Outside tool servers only the agents of this role get, each with the tools they may call. */
+  mcp: RoleMcpServer[];
 }
+
+/**
+ * A tool server (MCP, stdio) attached to one role. Only the tools listed are allowed; the rest of the server stays
+ * out of reach. In `env` a value may name a variable of the service as `${NAME}`, so secrets stay out of the database.
+ */
+export interface RoleMcpServer { name: string; command: string; args: string[]; env: Record<string, string>; tools: string[] }
 
 export type AgentStatus = 'idle' | 'working' | 'paused';
 export interface Agent {
@@ -78,7 +86,17 @@ export interface Project {
   mergeMethod: 'merge' | 'squash' | 'rebase';
   /** What the gateway puts in front of an agent's message to a person and of its tracker comment: `[alias · role]`, `[role]` or nothing. */
   signature: 'full' | 'role' | 'none';
+  /**
+   * The project keeps to itself: what is learnt from the owner's feedback here stays a rule of this project, and its
+   * agents do not read the rules learnt in other projects. The owner's own common memory is still read.
+   */
+  isolated: boolean;
+  /** The project's own Telegram bot: the owner talks to the team there, and the team's news for the owner goes there. */
+  telegram: ProjectTelegram | null;
 }
+
+/** A bot of one project. The token is not stored: `tokenEnv` names the variable of the service that holds it. Only `chatId` is listened to. */
+export interface ProjectTelegram { tokenEnv: string; chatId: string }
 
 export const TASK_STATUSES = ['open', 'in_progress', 'blocked', 'verify', 'done', 'cancelled', 'obsolete'] as const;
 export type TaskStatus = typeof TASK_STATUSES[number];
@@ -160,12 +178,12 @@ export interface Message {
   createdAt: string; sentAt: string | null;
 }
 
-/** A rule learnt from the owner's feedback, above any one project: for every agent or for a role. */
+/** A rule learnt from the owner's feedback: for every agent, for a role, or — learnt in an isolated project — for that project only. */
 export interface Knowledge {
-  id: string; scope: 'all' | 'role'; roleId: string | null; text: string;
+  id: string; scope: 'all' | 'role' | 'project'; roleId: string | null; text: string;
   /** The owner's feedback the rule was taken from, as the learner read it. */
   basis: string;
-  /** The project the feedback came from, when it was one. */
+  /** The project the feedback came from, when it was one; for a `project` rule, the project it holds in. */
   projectId: string | null; source: 'learned' | 'import';
   status: 'active' | 'reverted'; revertReason: string | null; createdAt: string; revertedAt: string | null;
 }

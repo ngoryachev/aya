@@ -13,6 +13,7 @@ import { MockTracker } from './gateway.js';
 import { builtinPrompt, createPersona, createProject } from './seed.js';
 import { REVERT_REASONS, type Setup } from './knowledge.js';
 import { REASON_TITLES, rolePromptText, type Runtime } from './runtime.js';
+import { TOOLS } from './tools.js';
 
 const UI_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'ui');
 const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
@@ -20,6 +21,21 @@ const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js
 const klass = z.enum(DECISION_CLASSES);
 const decider = z.object({ kind: z.enum(['self', 'agent', 'persona', 'owner']), id: z.string().nullable().optional() });
 const scope = z.enum(['all', 'role', 'persona']);
+/** A bot of a project: the name of the variable that holds its token, and the one chat it listens to. */
+const projectTelegram = z.object({ tokenEnv: z.string().regex(/^[A-Z][A-Z0-9_]*$/, 'имя переменной окружения, вида AYA_BOT_TOKEN'), chatId: z.string().regex(/^-?\d+$/, 'числовой идентификатор чата') });
+/** An outside tool server of a role. `team` is the name of aya's own server and cannot be taken. */
+const roleMcp = z.object({
+  name: z.string().regex(/^[a-z][a-z0-9_-]{0,30}$/, 'латинские строчные буквы, цифры, «-» и «_»').refine((n) => n !== 'team', 'имя team занято инструментами команды'),
+  command: z.string().trim().min(1), args: z.array(z.string()).default([]), env: z.record(z.string(), z.string()).default({}),
+  tools: z.array(z.string().regex(/^[\w-]+$/)).min(1, 'перечисли инструменты, которые роли можно вызывать'),
+});
+/** What the owner may set on a role besides its memory and text. */
+const roleBody = z.object({
+  title: z.string().trim().min(1).optional(), responsibilities: z.string().optional(),
+  tools: z.array(z.string()).refine((t) => t.every((n) => TOOLS.some((x) => x.name === n)), 'неизвестный инструмент команды').optional(),
+  canDecide: z.array(z.enum(DECISION_CLASSES)).optional(),
+  mcp: z.array(roleMcp).refine((l) => new Set(l.map((m) => m.name)).size === l.length, 'имена серверов повторяются').optional(),
+});
 const personaBody = z.object({
   name: z.string().min(1), title: z.string().optional(), expertise: z.string().optional(), channel: z.string().optional(), address: z.string().optional(), timezone: z.string().nullable().optional(),
   responseHours: z.number().positive().optional(), contactLimitPerWeek: z.number().int().positive().nullable().optional(), classesRequired: z.array(klass).optional(), classesAdvisory: z.array(klass).optional(),
@@ -168,12 +184,12 @@ export function createHttpApp(team: Team, runtime: Runtime) {
 
   // ------------------------------------------------------------------ projects, personas, agents
   app.post('/api/projects', async (c) => {
-    const b = z.object({ name: z.string().min(1), goal: z.string(), repoPath: z.string().nullable().optional(), executor: z.string().optional(), pipeline: z.string().nullable().optional(), trackerProject: z.string().nullable().optional(), baseBranch: z.string().nullable().optional(), ghUser: z.string().nullable().optional(), budgetUsd: z.number().positive().nullable().optional(), mergeBy: z.enum(['owner', 'techlead']).optional(), start: z.boolean().optional() }).parse(await c.req.json());
+    const b = z.object({ name: z.string().min(1), goal: z.string(), repoPath: z.string().nullable().optional(), executor: z.string().optional(), pipeline: z.string().nullable().optional(), trackerProject: z.string().nullable().optional(), baseBranch: z.string().nullable().optional(), ghUser: z.string().nullable().optional(), budgetUsd: z.number().positive().nullable().optional(), mergeBy: z.enum(['owner', 'techlead']).optional(), isolated: z.boolean().optional(), team: z.array(z.object({ alias: z.string().trim().min(1), role: z.string().min(1), boss: z.string().optional() })).optional(), start: z.boolean().optional() }).parse(await c.req.json());
     if (b.repoPath && !fs.existsSync(b.repoPath)) throw new TeamError(`каталог ${b.repoPath} не найден`);
     return c.json(createProject(team, b), 201);
   });
   app.patch('/api/projects/:id', async (c) => {
-    const b = z.object({ status: z.enum(['active', 'paused']).optional(), mergeBy: z.enum(['owner', 'techlead']).optional(), signature: z.enum(['full', 'role', 'none']).optional(), acceptance: z.enum(['people', 'executor']).optional(), mergeMethod: z.enum(['merge', 'squash', 'rebase']).optional(), reviewChannel: z.string().regex(/^[CG][A-Z0-9]{6,}$/, 'идентификатор канала Slack, вида C0AR331R3ED').nullable().optional(), writeChannels: z.string().regex(/^[CG][A-Z0-9]{6,}(\s*,\s*[CG][A-Z0-9]{6,})*$/, 'идентификаторы каналов Slack через запятую').nullable().optional(), integrationBranches: z.string().regex(/^[\w./-]+(\s*,\s*[\w./-]+)*$/, 'имена веток через запятую').nullable().optional(), reviewers: z.string().regex(/^[UW][A-Z0-9]{6,}(\s*,\s*[UW][A-Z0-9]{6,})*$/, 'идентификаторы пользователей Slack через запятую').nullable().optional(), announceSince: z.string().datetime().nullable().optional(), repos: z.array(z.object({ name: z.string().min(1), path: z.string().min(1), baseBranch: z.string().nullable().optional() })).optional(), name: z.string().trim().min(1).optional(), goal: z.string().optional(), memory: z.string().optional(), repoPath: z.string().nullable().optional(), baseBranch: z.string().nullable().optional(), ghUser: z.string().nullable().optional(), budgetUsd: z.number().positive().nullable().optional(), pipeline: z.string().nullable().optional(), trackerProject: z.string().nullable().optional(), policy: z.object({ denyPatterns: z.array(z.string()), maxChars: z.number().int().positive(), allowCode: z.boolean() }).optional() }).parse(await c.req.json());
+    const b = z.object({ status: z.enum(['active', 'paused']).optional(), mergeBy: z.enum(['owner', 'techlead']).optional(), signature: z.enum(['full', 'role', 'none']).optional(), acceptance: z.enum(['people', 'executor']).optional(), mergeMethod: z.enum(['merge', 'squash', 'rebase']).optional(), reviewChannel: z.string().regex(/^[CG][A-Z0-9]{6,}$/, 'идентификатор канала Slack, вида C0AR331R3ED').nullable().optional(), writeChannels: z.string().regex(/^[CG][A-Z0-9]{6,}(\s*,\s*[CG][A-Z0-9]{6,})*$/, 'идентификаторы каналов Slack через запятую').nullable().optional(), integrationBranches: z.string().regex(/^[\w./-]+(\s*,\s*[\w./-]+)*$/, 'имена веток через запятую').nullable().optional(), reviewers: z.string().regex(/^[UW][A-Z0-9]{6,}(\s*,\s*[UW][A-Z0-9]{6,})*$/, 'идентификаторы пользователей Slack через запятую').nullable().optional(), announceSince: z.string().datetime().nullable().optional(), repos: z.array(z.object({ name: z.string().min(1), path: z.string().min(1), baseBranch: z.string().nullable().optional() })).optional(), name: z.string().trim().min(1).optional(), goal: z.string().optional(), memory: z.string().optional(), repoPath: z.string().nullable().optional(), baseBranch: z.string().nullable().optional(), ghUser: z.string().nullable().optional(), budgetUsd: z.number().positive().nullable().optional(), pipeline: z.string().nullable().optional(), trackerProject: z.string().nullable().optional(), policy: z.object({ denyPatterns: z.array(z.string()), maxChars: z.number().int().positive(), allowCode: z.boolean() }).optional(), isolated: z.boolean().optional(), telegram: projectTelegram.nullable().optional() }).parse(await c.req.json());
     const p = team.project(c.req.param('id'));
     if (b.repoPath && !fs.existsSync(b.repoPath)) throw new TeamError(`каталог ${b.repoPath} не найден`);
     const { status, repos, ...rest } = b;
@@ -218,9 +234,8 @@ export function createHttpApp(team: Team, runtime: Runtime) {
   });
   app.post('/api/agents/:id/interrupt', (c) => { const a = team.agent(c.req.param('id')); runtime.interrupt(a.id); team.emit({ type: 'intervention.interrupt', projectId: a.projectId, actor: OWNER, summary: `Владелец прервал ход ${a.alias}`, payload: { agentId: a.id } }); return c.json({ ok: true }); });
   app.post('/api/agents/:id/note', async (c) => {
-    const a = team.agent(c.req.param('id')); const b = z.object({ text: z.string().min(1), taskId: z.string().nullable().optional() }).parse(await c.req.json());
-    team.emit({ type: 'intervention.note', projectId: a.projectId, actor: OWNER, taskId: b.taskId ?? null, summary: `Владелец → ${a.alias}: ${b.text.slice(0, 160)}`, payload: { agentId: a.id, text: b.text } });
-    team.wake(a.id, 'owner_note', { text: b.text, taskId: b.taskId ?? null });
+    const b = z.object({ text: z.string().min(1), taskId: z.string().nullable().optional() }).parse(await c.req.json());
+    team.ownerNote(c.req.param('id'), b.text, b.taskId ?? null);
     return c.json({ ok: true });
   });
   app.get('/api/agents/:id/runs', (c) => c.json({ runs: team.db.all<AgentRun>('agent_runs', 'agent_id = ? ORDER BY started_at DESC LIMIT 50', c.req.param('id')) }));
@@ -233,15 +248,25 @@ export function createHttpApp(team: Team, runtime: Runtime) {
   app.post('/api/setup/import', async (c) => c.json(team.knowledge.importSetup(await c.req.json() as Setup)));
   app.post('/api/gaps/:id/close', async (c) => { const b = z.object({ note: z.string().optional() }).parse(await c.req.json().catch(() => ({}))); return c.json(team.closeGap(c.req.param('id'), b.note)); });
   app.put('/api/memory', async (c) => { const b = z.object({ memory: z.string() }).parse(await c.req.json()); team.setGlobalMemory(b.memory); return c.json({ ok: true }); });
+  app.post('/api/roles', async (c) => {
+    const b = roleBody.extend({ name: z.string().regex(/^[a-z][a-z0-9_]{1,30}$/, 'латинские строчные буквы, цифры и «_»'), title: z.string().trim().min(1), prompt: z.string().trim().min(1) }).parse(await c.req.json());
+    if (team.db.one<Role>('roles', 'name = ?', b.name)) throw new TeamError(`роль ${b.name} уже есть`);
+    if (/\.md$/.test(b.prompt)) throw new TeamError('текст роли не может заканчиваться на «.md»');
+    const r: Role = { id: newId('role'), name: b.name, title: b.title, responsibilities: b.responsibilities ?? '', prompt: b.prompt, tools: b.tools ?? [], model: null, memory: '', canDecide: b.canDecide ?? [], mcp: b.mcp ?? [] };
+    team.db.insert('roles', r);
+    team.emit({ type: 'role.created', actor: OWNER, summary: `Роль «${r.title}»${r.mcp.length ? `, внешние инструменты: ${r.mcp.map((m) => m.name).join(', ')}` : ''}`, payload: { roleId: r.id } });
+    return c.json(r, 201);
+  });
   app.patch('/api/roles/:id', async (c) => {
-    const b = z.object({ memory: z.string().optional(), prompt: z.string().trim().min(1).optional(), resetPrompt: z.boolean().optional(), responsibilities: z.string().optional() }).parse(await c.req.json());
+    const b = roleBody.extend({ memory: z.string().optional(), prompt: z.string().trim().min(1).optional(), resetPrompt: z.boolean().optional() }).parse(await c.req.json());
     const r = team.role(c.req.param('id'));
     const builtin = builtinPrompt(r.name);
     if (b.resetPrompt && !builtin) throw new TeamError('у этой роли нет встроенного текста');
     // a text that ends in «.md» would be read as a file name
     if (b.prompt && /\.md$/.test(b.prompt)) throw new TeamError('текст роли не может заканчиваться на «.md»');
-    const patch = { ...(b.memory !== undefined ? { memory: b.memory } : {}), ...(b.responsibilities !== undefined ? { responsibilities: b.responsibilities } : {}), ...(b.resetPrompt ? { prompt: builtin! } : b.prompt ? { prompt: b.prompt } : {}) };
-    if (Object.keys(patch).length) { team.db.update('roles', r.id, patch); team.emit({ type: b.memory !== undefined && Object.keys(patch).length === 1 ? 'memory.edited' : 'role.updated', actor: OWNER, summary: `Владелец изменил роль «${r.title}»: ${Object.keys(patch).map((k) => ({ memory: 'память', prompt: b.resetPrompt ? 'текст роли возвращён к встроенному' : 'текст роли', responsibilities: 'обязанности' })[k]).join(', ')}` }); }
+    const patch = { ...(b.memory !== undefined ? { memory: b.memory } : {}), ...(b.responsibilities !== undefined ? { responsibilities: b.responsibilities } : {}), ...(b.resetPrompt ? { prompt: builtin! } : b.prompt ? { prompt: b.prompt } : {}),
+      ...(b.title !== undefined ? { title: b.title } : {}), ...(b.tools !== undefined ? { tools: b.tools } : {}), ...(b.canDecide !== undefined ? { canDecide: b.canDecide } : {}), ...(b.mcp !== undefined ? { mcp: b.mcp } : {}) };
+    if (Object.keys(patch).length) { team.db.update('roles', r.id, patch); team.emit({ type: b.memory !== undefined && Object.keys(patch).length === 1 ? 'memory.edited' : 'role.updated', actor: OWNER, summary: `Владелец изменил роль «${r.title}»: ${Object.keys(patch).map((k) => ({ memory: 'память', prompt: b.resetPrompt ? 'текст роли возвращён к встроенному' : 'текст роли', responsibilities: 'обязанности', title: 'название', tools: 'инструменты', canDecide: 'что может решать', mcp: 'внешние инструменты' })[k]).join(', ')}` }); }
     return c.json(team.role(r.id));
   });
 

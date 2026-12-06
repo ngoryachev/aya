@@ -365,6 +365,13 @@ export class Team {
     this.emit({ type: 'report.settled', projectId: e.projectId ?? undefined, actor: by, summary: `Сообщение владельцу снято (${this.actorName(by)})${why.trim() ? `: ${why.trim().slice(0, 200)}` : ''}`, payload: { reportId: eventId } });
   }
 
+  /** The owner's word to an agent, from the console or the project's chat: the agent is woken up to act on it. */
+  ownerNote(agentId: string, text: string, taskId: string | null = null, via?: string) {
+    const a = this.agent(agentId);
+    this.emit({ type: 'intervention.note', projectId: a.projectId, actor: OWNER, taskId, summary: `Владелец → ${a.alias}: ${text.slice(0, 160)}`, payload: { agentId: a.id, text, ...(via ? { via } : {}) } });
+    this.wake(a.id, 'owner_note', { text, taskId, ...(via ? { via } : {}) });
+  }
+
   // ------------------------------------------------------------------ memory
   /** A note for the turns to come. With a topic it takes the place of the earlier note on the same topic instead of piling up next to it. Returns the notes it replaced. */
   appendMemory(scope: 'agent' | 'project' | 'role', id: string, text: string, by: Actor, topic?: string | null): string[] {

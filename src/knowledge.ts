@@ -37,6 +37,18 @@ const SYSTEM_PROMPT = `Ты разбираешь обратную связь в�
 
 Ответ: только JSON-массив, без текста вокруг. Элемент: {"scope": "all" | "role", "role": "<имя роли или null>", "text": "<правило>", "basis": [<номера замечаний, на которые оно опирается>]}. Если обобщать нечего, верни [].`;
 
+/** The learner for one isolated project: its rules stay in it, so they may be about this project and its owner's ways. */
+const ISOLATED_PROMPT = `Ты разбираешь обратную связь владельца одной команде агентов и вытаскиваешь из неё правила для этой команды. Правила попадут в её память на будущее, поэтому ошибка здесь дорогая: лучше пропустить, чем записать лишнее.
+
+Как отбирать:
+- Правило берётся только из слов и действий владельца. Ничего не домысливай и не добавляй от себя.
+- Правило должно быть верным и дальше, а не только в одной ситуации. Разовое указание («сделай это сейчас», «напиши ему про то») правилом не является: пропусти его.
+- Не повторяй то, что уже записано, даже другими словами.
+- Не возвращай то, что владелец отменил, ни в какой формулировке. У отмены указана причина: учти её в остальных правилах.
+- Одно правило — одна мысль, одно-два предложения, в повелительном наклонении, по-русски.
+
+Ответ: только JSON-массив, без текста вокруг. Элемент: {"text": "<правило>", "basis": [<номера замечаний, на которые оно опирается>]}. Если обобщать нечего, верни [].`;
+
 interface Feedback { eventId: number; projectId: string | null; text: string }
 interface Proposal { scope?: unknown; role?: unknown; text?: unknown; basis?: unknown }
 
@@ -51,9 +63,10 @@ export class KnowledgeBase {
 
   list(): Knowledge[] { return this.team.db.all<Knowledge>('knowledge', '1=1 ORDER BY created_at DESC, id DESC'); }
   get(id: string): Knowledge { const k = this.team.db.get<Knowledge>('knowledge', id); if (!k) throw new TeamError(`знание ${id} не найдено`, 404); return k; }
-  /** The learnt rules an agent of the role reads: `all` for everyone, `role` for its role. */
-  rules(scope: 'all' | 'role', roleId?: string): string {
-    const rows = scope === 'all' ? this.team.db.all<Knowledge>('knowledge', "scope = 'all' AND status = 'active' ORDER BY created_at, id") : this.team.db.all<Knowledge>('knowledge', "scope = 'role' AND role_id = ? AND status = 'active' ORDER BY created_at, id", roleId ?? '');
+  /** The learnt rules an agent reads: `all` for everyone, `role` for its role, `project` for its project (learnt there while it was isolated). */
+  rules(scope: 'all' | 'role' | 'project', id?: string): string {
+    const rows = scope === 'all' ? this.team.db.all<Knowledge>('knowledge', "scope = 'all' AND status = 'active' ORDER BY created_at, id")
+      : this.team.db.all<Knowledge>('knowledge', `scope = ? AND ${scope === 'role' ? 'role_id' : 'project_id'} = ? AND status = 'active' ORDER BY created_at, id`, scope, id ?? '');
     return rows.map((k) => `- ${k.text}`).join('\n');
   }
   status() { return { lastRunAt: this.team.db.setting('learn.last_run'), lastResult: this.team.db.setting('learn.last_result'), canLearn: !!this.think }; }
@@ -90,7 +103,11 @@ export class KnowledgeBase {
   }
 
   // ------------------------------------------------------------------ learning
-  /** Reads the feedback given since the last pass and writes down what holds for every project. */
+  /**
+   * Reads the feedback given since the last pass and writes down what holds for every project. The feedback of an
+   * isolated project is read in a pass of its own, and what is learnt from it is a rule of that project only: it is
+   * never mixed with the rest, so nothing said there reaches the other teams.
+   */
   async learn(): Promise<{ read: number; added: Knowledge[] }> {
     const { team } = this;
     if (!this.think) throw new TeamError('обучение недоступно: нет модели для разбора');
@@ -102,33 +119,47 @@ export class KnowledgeBase {
       const items = this.feedback(cursor);
       const done = (result: string) => { team.db.setSetting('learn.cursor', String(last)); team.db.setSetting('learn.last_run', now()); team.db.setSetting('learn.last_result', result); };
       if (!items.length) { done('новой обратной связи не было'); return { read: 0, added: [] }; }
-      const roles = team.db.all<Role>('roles'); const all = this.list();
-      const prompt = [
-        `Роли (имя — название): ${roles.map((r) => `${r.name} — ${r.title}`).join('; ')}`,
-        `Уже записано:\n${all.filter((k) => k.status === 'active').map((k) => `- [${k.scope === 'all' ? 'all' : roles.find((r) => r.id === k.roleId)?.name}] ${k.text}`).join('\n') || '(ничего)'}`,
-        `Правила владельца, записанные им самим:\n${[team.globalMemory(), ...team.gateway.lessons().filter((l) => l.active && l.scope !== 'persona').map((l) => `- ${l.text}`)].filter(Boolean).join('\n') || '(ничего)'}`,
-        `Отменено владельцем:\n${all.filter((k) => k.status === 'reverted').map((k) => `- ${k.text} — причина: ${REVERT_REASONS[k.revertReason ?? ''] ?? k.revertReason ?? 'не указана'}`).join('\n') || '(ничего)'}`,
-        `Новая обратная связь владельца:\n${items.map((f, i) => `[${i + 1}] ${f.text}`).join('\n\n')}`,
-      ].join('\n\n');
-      const reply = await this.think(SYSTEM_PROMPT, prompt);   // a failed call leaves the cursor where it was: the same feedback is read again next time
-      const raw = /\[[\s\S]*\]/.exec(reply)?.[0];
-      let proposals: Proposal[] = [];
-      try { proposals = raw ? JSON.parse(raw) as Proposal[] : []; } catch { /* not a list: nothing learnt from this pass */ }
-      if (!Array.isArray(proposals)) proposals = [];
-      const known = new Set(all.map((k) => norm(k.text))); const added: Knowledge[] = [];
-      for (const p of proposals) {
-        const text = typeof p.text === 'string' ? p.text.trim() : '';
-        const role = p.scope === 'role' ? roles.find((r) => r.name === p.role) : null;
-        if (text.length < 10 || text.length > 500 || known.has(norm(text)) || (p.scope !== 'all' && !role)) continue;
-        const basis = (Array.isArray(p.basis) ? p.basis : []).map((n) => items[Number(n) - 1]).filter((f): f is Feedback => !!f);
-        const projects = [...new Set(basis.map((f) => f.projectId).filter(Boolean))];
-        const k: Knowledge = { id: newId('k'), scope: role ? 'role' : 'all', roleId: role?.id ?? null, text, basis: basis.map((f) => f.text).join('\n\n'), projectId: projects.length === 1 ? projects[0]! : null, source: 'learned', status: 'active', revertReason: null, createdAt: now(), revertedAt: null };
-        team.db.insert('knowledge', k); known.add(norm(text)); added.push(k);
-        team.emit({ type: 'knowledge.learned', projectId: k.projectId, actor: SYSTEM, summary: `Выучено (${role ? `роль ${role.title}` : 'для всех'}): ${text.slice(0, 160)}`, payload: { knowledgeId: k.id } });
-      }
+      const isolated = new Set(team.db.query<{ id: string }>('SELECT id FROM projects WHERE isolated = 1').map((p) => p.id));
+      const groups = new Map<string | null, Feedback[]>();
+      for (const f of items) { const key = f.projectId && isolated.has(f.projectId) ? f.projectId : null; groups.set(key, [...(groups.get(key) ?? []), f]); }
+      const added: Knowledge[] = [];
+      // a failed call leaves the cursor where it was: the same feedback is read again next time
+      for (const [projectId, group] of groups) added.push(...await this.pass(group, projectId));
       done(`прочитано замечаний: ${items.length}, записано правил: ${added.length}`);
       return { read: items.length, added };
     } finally { this.learning = false; }
+  }
+
+  /** One pass of the learner over some feedback: for every project when `isolatedProject` is null, else for that project alone. */
+  private async pass(items: Feedback[], isolatedProject: string | null): Promise<Knowledge[]> {
+    const { team } = this;
+    const roles = team.db.all<Role>('roles');
+    const all = this.list().filter((k) => isolatedProject ? k.scope === 'project' && k.projectId === isolatedProject : k.scope !== 'project');
+    const prompt = [
+      isolatedProject ? '' : `Роли (имя — название): ${roles.map((r) => `${r.name} — ${r.title}`).join('; ')}`,
+      `Уже записано:\n${all.filter((k) => k.status === 'active').map((k) => isolatedProject ? `- ${k.text}` : `- [${k.scope === 'all' ? 'all' : roles.find((r) => r.id === k.roleId)?.name}] ${k.text}`).join('\n') || '(ничего)'}`,
+      `Правила владельца, записанные им самим:\n${[team.globalMemory(), ...team.gateway.lessons().filter((l) => l.active && l.scope !== 'persona').map((l) => `- ${l.text}`)].filter(Boolean).join('\n') || '(ничего)'}`,
+      `Отменено владельцем:\n${all.filter((k) => k.status === 'reverted').map((k) => `- ${k.text} — причина: ${REVERT_REASONS[k.revertReason ?? ''] ?? k.revertReason ?? 'не указана'}`).join('\n') || '(ничего)'}`,
+      `Новая обратная связь владельца:\n${items.map((f, i) => `[${i + 1}] ${f.text}`).join('\n\n')}`,
+    ].filter(Boolean).join('\n\n');
+    const reply = await this.think!(isolatedProject ? ISOLATED_PROMPT : SYSTEM_PROMPT, prompt);
+    const raw = /\[[\s\S]*\]/.exec(reply)?.[0];
+    let proposals: Proposal[] = [];
+    try { proposals = raw ? JSON.parse(raw) as Proposal[] : []; } catch { /* not a list: nothing learnt from this pass */ }
+    if (!Array.isArray(proposals)) proposals = [];
+    const known = new Set(this.list().filter((k) => isolatedProject ? k.scope === 'project' && k.projectId === isolatedProject : k.scope !== 'project').map((k) => norm(k.text)));
+    const added: Knowledge[] = [];
+    for (const p of proposals) {
+      const text = typeof p.text === 'string' ? p.text.trim() : '';
+      const role = !isolatedProject && p.scope === 'role' ? roles.find((r) => r.name === p.role) : null;
+      if (text.length < 10 || text.length > 500 || known.has(norm(text)) || (!isolatedProject && p.scope !== 'all' && !role)) continue;
+      const basis = (Array.isArray(p.basis) ? p.basis : []).map((n) => items[Number(n) - 1]).filter((f): f is Feedback => !!f);
+      const projects = [...new Set(basis.map((f) => f.projectId).filter(Boolean))];
+      const k: Knowledge = { id: newId('k'), scope: isolatedProject ? 'project' : role ? 'role' : 'all', roleId: role?.id ?? null, text, basis: basis.map((f) => f.text).join('\n\n'), projectId: isolatedProject ?? (projects.length === 1 ? projects[0]! : null), source: 'learned', status: 'active', revertReason: null, createdAt: now(), revertedAt: null };
+      team.db.insert('knowledge', k); known.add(norm(text)); added.push(k);
+      team.emit({ type: 'knowledge.learned', projectId: k.projectId, actor: SYSTEM, summary: `Выучено (${isolatedProject ? 'для этого проекта' : role ? `роль ${role.title}` : 'для всех'}): ${text.slice(0, 160)}`, payload: { knowledgeId: k.id } });
+    }
+    return added;
   }
 
   revert(id: string, reason: string): Knowledge {
@@ -166,7 +197,7 @@ export class KnowledgeBase {
     return {
       format: 'aya-setup', version: 1, exportedAt: now(), globalMemory: team.globalMemory(),
       roles: roles.map((r) => ({ name: r.name, memory: r.memory, prompt: r.prompt.endsWith('.md') ? null : r.prompt })),
-      knowledge: this.list().reverse().map((k) => ({ scope: k.scope, role: name(k.roleId), text: k.text, status: k.status, revertReason: k.revertReason, createdAt: k.createdAt })),
+      knowledge: this.list().reverse().filter((k) => k.scope !== 'project').map((k) => ({ scope: k.scope as 'all' | 'role', role: name(k.roleId), text: k.text, status: k.status, revertReason: k.revertReason, createdAt: k.createdAt })),
       // a lesson about one person travels with the person's name and finds them by it on the other machine
       lessons: team.gateway.lessons().map((l) => ({ scope: l.scope, role: l.scope === 'role' ? name(l.scopeId) : null, persona: l.scope === 'persona' ? team.personas().find((x) => x.id === l.scopeId)?.name ?? null : null, text: l.text, source: l.source, before: l.before, after: l.after, active: l.active })),
       autonomy: team.db.query<{ roleId: string; klass: string; level: number }>('SELECT role_id roleId, klass, level FROM autonomy').map((a) => ({ role: name(a.roleId), klass: a.klass, level: a.level })).filter((a) => a.role),

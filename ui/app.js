@@ -140,6 +140,7 @@ const VIEWS = {
       ...section('Интеграционные ветки', null, integrationBranches(p)),
       ...section('Каналы для ответов', null, writeChannels(p)),
       ...section('Канал ревью', null, reviewChannel(p)),
+      ...section('Изоляция и бот проекта', null, projectPrivacy(p)),
       ...section('Память проекта', null, projectMemory(p)),
       ...section('Общая память', null, globalMemory()),
       ...section('Команда', null, h('div', { class: 'row' }, S.agents.map((a) => h('span', { class: 'chip' }, h('span', { class: `dot ${a.running ? 'working' : a.status === 'paused' ? 'paused' : ''}` }), ` ${a.alias} · ${role(a.roleId).title}${a.queued.length ? ` (в очереди ${a.queued.length})` : ''}`)))),
@@ -198,7 +199,7 @@ const VIEWS = {
     const tree = (boss, depth) => S.agents.filter((a) => (a.reportsTo || null) === boss).map((a) => [agentCard(a, depth), tree(a.id, depth + 1)]);
     return [h('h1', {}, 'Команда'), ...section('Агенты', S.agents.length, h('p', { class: 'muted small' }, 'Вложенность показывает подчинение. Наверху владелец.'), tree(null, 0)),
       h('details', {}, h('summary', {}, 'Добавить агента'), agentForm()),
-      ...section('Роли', S.roles.length, h('p', { class: 'muted small' }, 'Роль общая для всех проектов: её текст и память получает каждый агент этой роли.'), S.roles.map(roleCard)),
+      ...section('Роли', S.roles.length, h('p', { class: 'muted small' }, 'Роль общая для всех проектов: её текст и память получает каждый агент этой роли.'), S.roles.map(roleCard), h('details', {}, h('summary', {}, 'Добавить роль'), roleForm())),
       ...section('Расписания', S.schedules.length, h('p', { class: 'muted small' }, 'Агент спит, пока его не разбудит событие. Расписание будит его по часам с твоим поручением. Время местное для машины, где работает сервис.'), S.schedules.map(scheduleCard), h('details', {}, h('summary', {}, 'Добавить расписание'), scheduleForm())),
       ...section('Люди', S.personas.length, S.personas.map(personaCard), h('details', {}, h('summary', {}, 'Добавить человека'), personaForm(null)))];
   },
@@ -449,11 +450,39 @@ function globalMemory() {
     h('button', { style: 'margin-top:6px', onclick: () => act('PUT', '/memory', { memory: memory.value }, 'Память сохранена') }, 'Сохранить'));
 }
 
+function projectPrivacy(p) {
+  const isolated = h('input', { type: 'checkbox', checked: !!p.isolated });
+  const tokenEnv = watch(h('input', { type: 'text', value: p.telegram?.tokenEnv || '', placeholder: 'переменная с токеном, например AYA_OWN_BOT' }));
+  const chatId = watch(h('input', { type: 'text', value: p.telegram?.chatId || '', placeholder: 'id чата, например 123456789' }));
+  return h('div', { class: 'card' },
+    h('label', { class: 'row' }, isolated, h('span', {}, 'Изолированный проект'), h('button', { onclick: () => act('PATCH', `/projects/${p.id}`, { isolated: isolated.checked }, 'Сохранено') }, 'Сохранить')),
+    h('p', { class: 'muted small' }, 'Что выучено из твоих замечаний здесь, остаётся правилом этого проекта и не уходит другим командам. Агенты проекта не читают правила, выученные в других проектах; твою общую память читают.'),
+    h('p', { class: 'muted small', style: 'margin-top:10px' }, 'Свой Telegram-бот: что ты пишешь ему, получает старший агент проекта; новости проекта идут туда, а не в общий чат. Токен в базу не пишется: укажи переменную окружения сервиса, где он лежит.'),
+    h('div', { class: 'row' }, h('div', { class: 'grow' }, tokenEnv), chatId,
+      h('button', { onclick: () => act('PATCH', `/projects/${p.id}`, { telegram: tokenEnv.value.trim() && chatId.value.trim() ? { tokenEnv: tokenEnv.value.trim(), chatId: chatId.value.trim() } : null }, 'Сохранено') }, 'Сохранить')));
+}
+
+function roleForm() {
+  const f = { name: watch(h('input', { type: 'text', placeholder: 'assistant' })), title: watch(h('input', { type: 'text', placeholder: 'Помощник' })),
+    resp: watch(h('textarea', { placeholder: 'За что отвечает' })), prompt: watch(h('textarea', { placeholder: 'Текст роли: кто она и как работает', style: 'min-height:160px' })),
+    tools: watch(h('input', { type: 'text', class: 'wide', placeholder: 'инструменты команды через запятую; пусто — общий набор' })),
+    mcp: watch(h('textarea', { placeholder: '[{"name": "mail", "command": "…", "args": [], "env": {"TOKEN": "${MAIL_TOKEN}"}, "tools": ["search"]}]' })) };
+  const send = () => {
+    let mcp = [];
+    try { mcp = f.mcp.value.trim() ? JSON.parse(f.mcp.value) : []; } catch { toast('Внешние инструменты: это не JSON'); return; }
+    act('POST', '/roles', { name: f.name.value.trim(), title: f.title.value.trim(), responsibilities: f.resp.value, prompt: f.prompt.value, tools: f.tools.value.split(',').map((x) => x.trim()).filter(Boolean), mcp }, 'Роль добавлена');
+  };
+  return h('div', { class: 'card' }, h('div', { class: 'row' }, field('Имя (латиницей)', f.name), field('Название', f.title)), field('Обязанности', f.resp), field('Текст роли', f.prompt), field('Инструменты команды', f.tools),
+    field('Внешние инструменты (MCP)', f.mcp), h('p', { class: 'muted small' }, 'Сервер получает только PATH, HOME и свои переменные; ${ИМЯ} берётся из окружения сервиса. Роли доступны только перечисленные инструменты сервера.'),
+    h('button', { class: 'primary', style: 'margin-top:8px', onclick: send }, 'Добавить роль'));
+}
+
 function roleCard(r) {
   const memory = watch(h('textarea', { value: r.memory, placeholder: 'Память роли пуста' }));
   const prompt = watch(h('textarea', { value: r.promptText, style: 'min-height:260px' }));
   return h('div', { class: 'card' }, h('div', { class: 'row' }, h('b', {}, r.title), r.customPrompt ? h('span', { class: 'chip warn' }, 'текст изменён тобой') : null),
     h('div', { class: 'small muted', style: 'margin-top:4px' }, r.responsibilities),
+    r.mcp && r.mcp.length ? h('div', { class: 'small muted', style: 'margin-top:4px' }, `Внешние инструменты: ${r.mcp.map((m) => `${m.name} (${m.tools.join(', ')})`).join('; ')}`) : null,
     h('details', {}, h('summary', {}, 'Память роли'), h('p', { class: 'muted small' }, 'Что верно для этой роли в любом проекте: приёмы работы, твои правила для роли. Агенты дополняют её сами, ты можешь править.'), memory,
       h('button', { style: 'margin-top:6px', onclick: () => act('PATCH', `/roles/${r.id}`, { memory: memory.value }, 'Память сохранена') }, 'Сохранить')),
     h('details', {}, h('summary', {}, 'Текст роли'), h('p', { class: 'muted small' }, r.customPrompt ? 'Это твой текст. Встроенный текст роли обновляется вместе с aya, твой остаётся как есть.' : 'Это встроенный текст, он обновляется вместе с aya. Если сохранишь правку, роль останется на твоём тексте и обновления встроенного до неё не дойдут. Для отдельного правила удобнее память роли.'), prompt,
@@ -464,7 +493,7 @@ function roleCard(r) {
 function knowledgeCard(k) {
   const r = k.roleId ? role(k.roleId) : null; const p = k.projectId ? S.projects.find((x) => x.id === k.projectId) : null;
   const reason = h('select', {}, h('option', { value: '' }, 'Причина отмены…'), Object.entries(S.revertReasons).map(([v, t]) => h('option', { value: v }, t)));
-  return h('div', { class: 'card' }, h('div', { class: 'row top' }, h('div', { class: 'grow' }, k.text), h('span', { class: `chip ${k.scope === 'all' ? 'acc' : ''}` }, k.scope === 'all' ? 'для всех' : `роль: ${r ? r.title : '—'}`)),
+  return h('div', { class: 'card' }, h('div', { class: 'row top' }, h('div', { class: 'grow' }, k.text), h('span', { class: `chip ${k.scope === 'all' ? 'acc' : ''}` }, k.scope === 'all' ? 'для всех' : k.scope === 'project' ? `только проект «${p ? p.name : '—'}»` : `роль: ${r ? r.title : '—'}`)),
     h('div', { class: 'small muted', style: 'margin-top:4px' }, `${new Date(k.createdAt).toLocaleString('ru')}${p ? ` · из проекта «${p.name}»` : ''}${k.source === 'import' ? ' · перенесено из файла' : ''}${k.status === 'reverted' ? ` · отменено: ${S.revertReasons[k.revertReason] || k.revertReason || ''}` : ''}`),
     k.basis ? h('details', {}, h('summary', {}, 'На чём основано'), h('div', { class: 'pre small' }, k.basis)) : null,
     h('div', { class: 'row', style: 'margin-top:8px' }, k.status === 'active'

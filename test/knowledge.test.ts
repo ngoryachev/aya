@@ -115,4 +115,33 @@ describe('learning from the owner', () => {
     expect(other.team.knowledge.importSetup(file)).toMatchObject({ globalMemory: 0, roleMemory: 0, rolePrompts: 0, knowledge: 0, lessons: 0, lessonsWithoutPerson: 0 });
     expect(() => other.team.knowledge.importSetup({ format: 'other' } as never)).toThrow(/aya-setup/);
   });
+  it('keeps what is learnt in an isolated project inside it, and does not give it the rules learnt elsewhere', async () => {
+    const { c, project, pm, seen, prompt } = await taught();
+    const own = createProject(c.team, { name: 'Своё', goal: 'Личные дела', executor: 'fake', isolated: true, team: [{ alias: 'Рита', role: 'pm' }], start: false });
+    const rita = c.team.agents(own.id)[0]!;
+    c.team.emit({ type: 'intervention.note', projectId: own.id, actor: { kind: 'owner' }, summary: 'note', payload: { agentId: rita.id, text: 'По субботам мне не пиши.' } });
+    // the model is asked twice, and each time sees only the feedback of its own side
+    c.team.knowledge.think = async (system, p) => {
+      seen.push(p);
+      return p.includes('По субботам') ? JSON.stringify([{ scope: 'all', text: 'Не пиши владельцу по субботам.', basis: [1] }]) : JSON.stringify([{ scope: 'all', text: 'Не давай людям непрошеных советов в сообщениях.', basis: [1] }]);
+    };
+    const r = await c.team.knowledge.learn();
+    expect(r.read).toBe(3); expect(r.added).toHaveLength(2);
+    expect(seen).toHaveLength(2);
+    const ownPass = seen.find((p) => p.includes('По субботам'))!; const commonPass = seen.find((p) => !p.includes('По субботам'))!;
+    expect(ownPass).not.toContain('Не пиши специалисту'); expect(commonPass).toContain('Не пиши специалисту');
+    // asked to be for everyone, the rule of the isolated project stays in it
+    expect(c.team.knowledge.list().find((k) => k.text.includes('субботам'))).toMatchObject({ scope: 'project', projectId: own.id, roleId: null });
+    const ritaPrompt = c.runtime.systemPrompt(rita, c.team.role(rita.roleId), c.team.project(own.id));
+    expect(ritaPrompt).toContain('Не пиши владельцу по субботам');
+    expect(ritaPrompt).not.toContain('Не давай людям непрошеных советов');   // learnt elsewhere
+    expect(prompt(pm)).not.toContain('субботам');   // the PM of the other project, of the same role, does not get it
+    expect(prompt(pm)).toContain('Не давай людям непрошеных советов');
+    // the owner's own memory reaches everyone, the isolated project too
+    c.team.setGlobalMemory('Пиши коротко.');
+    expect(c.runtime.systemPrompt(rita, c.team.role(rita.roleId), c.team.project(own.id))).toContain('Пиши коротко.');
+    // a project rule does not travel to another machine with the setup
+    expect(JSON.stringify(c.team.knowledge.exportSetup())).not.toContain('субботам');
+    expect(project.isolated).toBe(false);
+  });
 });

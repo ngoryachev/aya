@@ -2,7 +2,7 @@ import { newId, now } from './db.js';
 import type { Agent, DecisionClass, Node, Persona, Project, Role } from './types.js';
 import { OWNER, TeamError, type Actor, type Team } from './team.js';
 
-const ROLES: (Omit<Role, 'id' | 'tools' | 'model' | 'memory'>)[] = [
+const ROLES: (Omit<Role, 'id' | 'tools' | 'model' | 'memory' | 'mcp'>)[] = [
   { name: 'pm', title: 'ПМ', prompt: 'pm.md', responsibilities: 'Отвечает за продукт: что делаем и в каком порядке. Ведёт задачи, связь с трекером компании, пакеты для тестировщиков.', canDecide: ['process'] },
   { name: 'techlead', title: 'Техлид', prompt: 'techlead.md', responsibilities: 'Решает, кто и как делает задачу. Отвечает на чекпоинты исполнителя, принимает технические решения внутри задачи.', canDecide: ['process', 'api', 'architecture'] },
   { name: 'architect', title: 'Архитектор', prompt: 'architect.md', responsibilities: 'Отвечает за решения, общие для многих задач: структура, контракты, модель данных, выбор технологий.', canDecide: ['architecture', 'api', 'data', 'infra'] },
@@ -16,7 +16,7 @@ export const builtinPrompt = (name: string): string | null => ROLES.find((r) => 
 /** Built-in roles, the local node and the owner's card. Safe to call on every start. */
 export function ensureBasics(team: Team, ownerName = 'Владелец') {
   const { db } = team;
-  for (const r of ROLES) if (!db.one<Role>('roles', 'name = ?', r.name)) db.insert('roles', { id: newId('role'), ...r, tools: [], model: null, memory: '' } satisfies Role);
+  for (const r of ROLES) if (!db.one<Role>('roles', 'name = ?', r.name)) db.insert('roles', { id: newId('role'), ...r, tools: [], model: null, memory: '', mcp: [] } satisfies Role);
   if (!db.one<Node>('nodes', "kind = 'local'")) db.insert('nodes', { id: 'local', name: 'Основной узел', kind: 'local', address: null, status: 'online' } satisfies Node);
   if (!team.owner()) createPersona(team, { name: ownerName, title: 'Владелец', expertise: 'Все решения, которые не закрыты экспертами', isOwner: true });
 }
@@ -45,7 +45,7 @@ const DEFAULT_TEAM: { alias: string; role: string; boss?: string }[] = [
 
 export interface ProjectInput {
   name: string; goal: string; repoPath?: string | null; executor?: string; pipeline?: string | null; trackerProject?: string | null; baseBranch?: string | null; ghUser?: string | null;
-  budgetUsd?: number | null; mergeBy?: 'owner' | 'techlead'; team?: { alias: string; role: string; boss?: string }[]; start?: boolean;
+  budgetUsd?: number | null; mergeBy?: 'owner' | 'techlead'; isolated?: boolean; team?: { alias: string; role: string; boss?: string }[]; start?: boolean;
 }
 
 /** A project with its team: PM, tech lead, architect, two developers of one full-stack role. */
@@ -53,7 +53,7 @@ export function createProject(team: Team, input: ProjectInput): Project {
   ensureBasics(team);
   const p: Project = {
     id: newId('prj'), name: input.name.trim(), goal: input.goal, repoPath: input.repoPath ?? null, executor: input.executor ?? 'sdlc', pipeline: input.pipeline ?? null,
-    trackerProject: input.trackerProject ?? null, baseBranch: input.baseBranch?.trim() || null, ghUser: input.ghUser?.trim() || null, policy: { denyPatterns: [], maxChars: 4000, allowCode: false }, status: 'active', memory: '', budgetUsd: input.budgetUsd ?? null, createdAt: now(), mergeBy: input.mergeBy ?? 'owner', signature: 'full', repos: [], acceptance: 'people', mergeMethod: 'rebase', reviewChannel: null, writeChannels: null, integrationBranches: null, reviewers: null, announceSince: null,
+    trackerProject: input.trackerProject ?? null, baseBranch: input.baseBranch?.trim() || null, ghUser: input.ghUser?.trim() || null, policy: { denyPatterns: [], maxChars: 4000, allowCode: false }, status: 'active', memory: '', budgetUsd: input.budgetUsd ?? null, createdAt: now(), mergeBy: input.mergeBy ?? 'owner', signature: 'full', repos: [], acceptance: 'people', mergeMethod: 'rebase', reviewChannel: null, writeChannels: null, integrationBranches: null, reviewers: null, announceSince: null, isolated: input.isolated ?? false, telegram: null,
   };
   if (!p.name) throw new TeamError('у проекта должно быть название');
   team.db.insert('projects', p);

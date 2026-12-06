@@ -202,8 +202,10 @@ export class Runtime {
             project.baseBranch ? `Ветка проекта: ${project.baseBranch}. Работа начинается от неё и сливается в неё.${this.opts.workspaces ? '' : ' Файлы на диске могут быть на другой ветке: то, что ты читаешь, не обязательно совпадает с веткой проекта.'}` : '']),
         project.trackerProject ? `Задачи проекта в трекере компании: ${project.trackerProject} (tracker_list показывает открытые, tracker_get — задачу целиком с комментариями)` : '',
         `Исполнитель: ${project.executor}`].filter(Boolean).join('\n'),
-      ((own) => (own ? `# Правила владельца для всех проектов\n\n${own}` : ''))([team.globalMemory(), team.knowledge.rules('all')].filter(Boolean).join('\n')),
-      ((mem) => (mem ? `# Память роли «${role.title}» (общая для всех проектов)\n\n${mem}` : ''))([role.memory, team.knowledge.rules('role', role.id)].filter(Boolean).join('\n')),
+      // an isolated project reads the owner's own rules, but not what was learnt from the other projects
+      ((own) => (own ? `# Правила владельца для всех проектов\n\n${own}` : ''))([team.globalMemory(), project.isolated ? '' : team.knowledge.rules('all')].filter(Boolean).join('\n')),
+      ((mem) => (mem ? `# Память роли «${role.title}» (общая для всех проектов)\n\n${mem}` : ''))([role.memory, project.isolated ? '' : team.knowledge.rules('role', role.id)].filter(Boolean).join('\n')),
+      ((own) => (own ? `# Правила, выученные в этом проекте\n\n${own}` : ''))(team.knowledge.rules('project', project.id)),
       project.memory ? `# Память проекта\n\n${project.memory}` : '',
       agent.memory ? `# Твоя память\n\n${agent.memory}` : '',
       withDigest ? this.digest(agent) : '',

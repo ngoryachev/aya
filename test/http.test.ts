@@ -29,6 +29,31 @@ describe('http', () => {
     expect((await call('GET', '/state')).json.globalMemory).toBe('Общее правило.');
   });
 
+  it('creates a role of the owner\'s own with outside tool servers, and an isolated project with its bot', async () => {
+    const { call, team, runtime } = setup();
+    const role = { name: 'assistant', title: 'Помощник', responsibilities: 'Ведёт дела владельца.', prompt: 'Ты помощник владельца.', tools: ['owner_report', 'remind_me', 'memory_append'],
+      mcp: [{ name: 'mail', command: 'mail-server', args: ['--stdio'], env: { MAIL_TOKEN: '${MAIL_TOKEN}' }, tools: ['search', 'draft_create'] }] };
+    expect((await call('POST', '/roles', { ...role, tools: ['no_such_tool'] })).status).toBe(400);
+    expect((await call('POST', '/roles', { ...role, mcp: [{ ...role.mcp[0], name: 'team' }] })).status).toBe(400);
+    expect((await call('POST', '/roles', { ...role, mcp: [{ ...role.mcp[0], tools: [] }] })).status).toBe(400);
+    expect((await call('POST', '/roles', { ...role, prompt: 'assistant.md' })).status).toBe(400);
+    const made = await call('POST', '/roles', role);
+    expect(made.status).toBe(201);
+    expect((await call('POST', '/roles', role)).status).toBe(400);   // the name is taken
+    const p = await call('POST', '/projects', { name: 'Своё', goal: 'Личные дела', executor: 'fake', isolated: true, team: [{ alias: 'Рита', role: 'assistant' }], start: false });
+    expect(p.status).toBe(201); expect(p.json.isolated).toBe(true);
+    const rita = team.agents(p.json.id)[0]!;
+    expect(team.role(rita.roleId)).toMatchObject({ name: 'assistant', mcp: [{ name: 'mail', tools: ['search', 'draft_create'], env: { MAIL_TOKEN: '${MAIL_TOKEN}' } }] });
+    const prompt = runtime.systemPrompt(rita, team.role(rita.roleId), team.project(p.json.id));
+    expect(prompt).toContain('Ты помощник владельца.'); expect(prompt).toContain('Ведёт дела владельца.');
+    // the bot: the token is named, never stored
+    expect((await call('PATCH', `/projects/${p.json.id}`, { telegram: { tokenEnv: '123:abc', chatId: '1' } })).status).toBe(400);
+    expect((await call('PATCH', `/projects/${p.json.id}`, { telegram: { tokenEnv: 'AYA_OWN_BOT', chatId: '42' } })).json.telegram).toEqual({ tokenEnv: 'AYA_OWN_BOT', chatId: '42' });
+    expect((await call('PATCH', `/projects/${p.json.id}`, { telegram: null, isolated: false })).json).toMatchObject({ telegram: null, isolated: false });
+    // the role's servers and tools can be changed later
+    expect((await call('PATCH', `/roles/${made.json.id}`, { mcp: [], tools: ['owner_report'], title: 'Ассистент' })).json).toMatchObject({ mcp: [], tools: ['owner_report'], title: 'Ассистент' });
+  });
+
   it('refuses requests without the token', async () => {
     const { call } = setup();
     expect((await call('GET', '/state', undefined, false)).status).toBe(401);
