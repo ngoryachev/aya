@@ -87,9 +87,25 @@ function attention() {
 // ------------------------------------------------------------------ shell
 const PAGES = [['overview', 'Обзор'], ['inbox', 'Поручения'], ['decisions', 'Решения'], ['messages', 'Сообщения'], ['tasks', 'Задачи'], ['team', 'Команда'], ['style', 'Стиль общения'], ['autonomy', 'Автономия'], ['knowledge', 'Знания'], ['feed', 'Лента'], ['world', 'Внешний мир']];
 
+// ------------------------------------------------------------------ theme: Paperclip's way, a manual switch over the system's choice
+const THEME_KEY = 'aya.theme';
+const storedTheme = () => { try { const t = localStorage.getItem(THEME_KEY); return t === 'light' || t === 'dark' ? t : null; } catch { return null; } };
+const themeNow = () => (document.documentElement.classList.contains('dark') ? 'dark' : 'light');
+const themeLabel = () => (themeNow() === 'dark' ? '☀ Светлая тема' : '☾ Тёмная тема');
+function applyTheme(t) {
+  const root = document.documentElement; root.classList.toggle('dark', t === 'dark'); root.style.colorScheme = t;
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', t === 'dark' ? '#171717' : '#ffffff');
+  const b = $('#theme'); if (b) b.textContent = themeLabel();
+}
+function toggleTheme() { const t = themeNow() === 'dark' ? 'light' : 'dark'; try { localStorage.setItem(THEME_KEY, t); } catch { /* storage is off: the switch lasts until reload */ } applyTheme(t); }
+// until the owner picks a theme the page follows the system, also when it changes while the page is open
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', (e) => { if (!storedTheme()) applyTheme(e.matches ? 'dark' : 'light'); });
+
 function render() {
   const att = attention();
-  $('#nav').replaceChildren(h('div', { class: 'brand' }, 'aya'), ...PAGES.map(([id, title]) => h('a', { href: `#${id}`, class: route === id ? 'on' : '' }, title, att[id] ? h('span', { class: 'badge' }, att[id]) : null)));
+  if (REQ) att.inbox = inboxItems().filter((it) => !it.src.read).length;
+  $('#nav').replaceChildren(h('div', { class: 'brand' }, 'aya'), ...PAGES.map(([id, title]) => h('a', { href: `#${id}`, class: route === id ? 'on' : '' }, title, att[id] ? h('span', { class: 'badge', title: id === 'inbox' ? 'не прочитано' : null }, att[id]) : null)),
+    h('div', { class: 'navfoot' }, h('button', { id: 'theme', class: 'ghost theme-toggle', title: 'Тема запоминается в этом браузере', onclick: toggleTheme }, themeLabel())));
   const p = S.projects.find((x) => x.id === S.projectId);
   $('#top').replaceChildren(
     S.projects.length ? h('select', { onchange: (e) => { localStorage.setItem('aya.project', e.target.value); load(true); } }, S.projects.map((x) => h('option', { value: x.id, selected: x.id === S.projectId }, x.name))) : h('span', { class: 'muted' }, 'Проектов пока нет'),
@@ -105,7 +121,11 @@ function render() {
   );
   const page = $('#page');
   const view = route === 'new' || !S.projectId ? newProject : (VIEWS[route] || VIEWS.overview);
+  page.className = view === VIEWS.inbox ? 'wide' : '';
+  // the inbox search is redrawn with the list: whoever redraws, typing goes on where it was
+  const q = document.activeElement?.id === 'inbox-q' ? document.activeElement.selectionStart : null;
   page.replaceChildren(...[view()].flat(Infinity).filter(Boolean));
+  if (q != null) { const el = $('#inbox-q'); if (el) { el.focus(); el.setSelectionRange(q, q); } }
 }
 
 window.addEventListener('hashchange', () => { route = location.hash.slice(1) || 'overview'; dirty = false; render(); if (route === 'feed') loadFeed(); if (route === 'inbox') loadRequests(); });
@@ -239,37 +259,29 @@ const VIEWS = {
 
   inbox() {
     if (!REQ) return [h('h1', {}, 'Поручения'), empty('Загружаю…')];
-    const L = { queued: ['в очереди', ''], running: ['в работе', 'acc'], done: ['есть ответ', 'ok'], failed: ['сбой', 'bad'], aborted: ['прервано', 'warn'] };
-    const KIND = { decision: 'решение', message: 'сообщение на одобрение', contact: 'контакт на утверждение', merge: 'слияние', person: 'карточка человека' };
-    const all = REQ.assignments; const shown = reqProject ? all.filter((x) => x.projectId === reqProject) : all;
-    const projects = [...new Map(all.map((x) => [x.projectId, x.project])).entries()];
-    const stat = (n, l, attn) => h('div', { class: `card stat ${attn ? 'attn' : ''}` }, h('div', { class: 'n' }, n), h('div', { class: 'l' }, l));
-    const go = (w) => { localStorage.setItem('aya.project', w.projectId); location.hash = `#${w.page}`; load(true); };
-    const row = (x) => { const [label, chip] = L[x.status] || [x.status, '']; const ask = x.text.replace(/^\s*(Задача от владельца|Ответ владельца|Решение владельца)[^.:]*[.:]\s*/, '');
-          const gist = (x.answer.split('\n').map((l) => l.replace(/^[#>*\-\s]+/, '').replace(/[*`]/g, '').trim()).find((l) => l.length > 20) || '').slice(0, 220);
-          const d = h('details', { class: 'card', open: reqOpen.has(x.id) }, h('summary', { style: 'cursor:pointer' }, h('button', { style: 'float:right;margin-left:8px', title: x.pinned ? 'Убрать из закреплённых' : 'Держать наверху, чтобы не уходило в историю', onclick: (e) => { e.preventDefault(); e.stopPropagation(); actHere('POST', `/assignments/${x.id}/pin`, { pinned: !x.pinned }, x.pinned ? 'Откреплено' : 'Закреплено'); } }, x.pinned ? 'Открепить' : 'Закрепить'), h('span', { class: `chip ${chip}` }, label), ' ', h('span', { class: 'chip acc' }, x.project), ' ', h('b', {}, x.agent), h('span', { class: 'muted small' }, ` ${x.role} · ${new Date(x.createdAt).toLocaleString('ru')}${x.answeredAt ? ` → ${time(x.answeredAt)}` : ''}${x.costUsd ? ` · $${x.costUsd.toFixed(2)}` : ''}`),
-              h('div', { style: 'margin-top:6px' }, ask.length > 200 ? `${ask.slice(0, 200)}…` : ask), gist ? h('div', { class: 'muted small', style: 'margin-top:4px' }, `→ ${gist}`) : null),
-            h('div', { class: 'quote small pre' }, x.text), x.error ? h('div', { class: 'chip bad' }, x.error.slice(0, 300)) : null, x.answer ? md(x.answer) : empty('Ответа ещё нет.'));
-          d.addEventListener('toggle', () => { if (d.open) reqOpen.add(x.id); else reqOpen.delete(x.id); });
-          return d; };
-    const pinned = shown.filter((x) => x.pinned);
+    const all = inboxItems(); const q = inboxF.q.trim().toLowerCase();
+    const pass = (it, skip) => (skip === 'kind' || !inboxF.kind || it.kind === inboxF.kind) && (!inboxF.agent || it.agent === inboxF.agent) && (!inboxF.project || it.projectId === inboxF.project)
+      && (!q || `${it.agent}\n${it.project}\n${it.gist}\n${it.text}`.toLowerCase().includes(q));
+    const base = all.filter((it) => pass(it, 'kind')); const shown = base.filter((it) => pass(it));
+    const unread = (xs) => xs.filter((it) => !it.src.read).length;
+    const sel = shown.find((it) => it.key === inboxSel) || null;
+    const agents = [...new Set(all.map((it) => it.agent).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ru'));
+    const projects = [...new Map(all.filter((it) => it.projectId).map((it) => [it.projectId, it.project])).entries()];
+    const kindChip = (id, label) => { const xs = id ? base.filter((it) => it.kind === id) : base; const u = unread(xs);
+      return h('button', { class: `fchip ${inboxF.kind === id ? 'on' : ''}`, onclick: () => { inboxF.kind = id; render(); } }, label, h('span', { class: 'n' }, xs.length), u ? h('span', { class: 'u', title: 'непрочитано' }, u) : null); };
+    const search = h('input', { type: 'search', id: 'inbox-q', placeholder: 'Поиск по агенту, проекту, тексту', value: inboxF.q, oninput: (e) => { inboxF.q = e.target.value; render(); } });
+    const pick = (key, label, opts) => h('select', { title: label, onchange: (e) => { inboxF[key] = e.target.value; render(); } }, h('option', { value: '' }, label), opts.map(([v, t]) => h('option', { value: v, selected: inboxF[key] === v }, t)));
+    const toRead = shown.filter((it) => !it.src.read);
+    const asg = REQ.assignments;
     return [h('h1', {}, 'Поручения'),
-      h('p', { class: 'muted' }, 'Всё, что ты поручил агентам во всех проектах, и что они ответили. Строка раскрывается в полный ответ. Сверху то, что стоит, пока ты не решишь.'),
-      h('div', { class: 'grid' }, stat(all.length, 'поручений всего'), stat(all.filter((x) => x.status === 'done').length, 'с ответом'), stat(all.filter((x) => x.status === 'running' || x.status === 'queued').length, 'в работе'),
-        stat(REQ.waiting.length, 'ждёт тебя', REQ.waiting.length > 0), stat(REQ.gaps.length, 'нечем сделать', REQ.gaps.length > 0), stat(`$${all.reduce((n, x) => n + (x.costUsd || 0), 0).toFixed(2)}`, 'стоили ответы')),
-      ...(REQ.waiting.length ? section('Ждёт тебя', REQ.waiting.length, REQ.waiting.map((w) => waitingCard(w, KIND, go))) : []),
-      ...(REQ.reports.length ? section('Команда сообщает', REQ.reports.length, h('details', { open: true }, h('summary', {}, `Последнее: ${new Date(REQ.reports[0].at).toLocaleString('ru')}`),
-        REQ.reports.map((r) => h('div', { class: 'card' }, h('div', { class: 'row' }, h('span', { class: 'chip acc' }, r.project), h('b', {}, r.agent), h('span', { class: 'muted small' }, new Date(r.at).toLocaleString('ru')), h('span', { class: 'grow' }), h('button', { title: 'Убрать из списка: разобрано или больше не нужно', onclick: () => actHere('POST', `/reports/${r.id}/settle`, {}, 'Снято') }, 'Разобрано')), h('div', { class: 'pre', style: 'margin-top:6px' }, r.text))))) : []),
-      ...(REQ.gaps.length ? section('Команде нечем это сделать', REQ.gaps.length, h('p', { class: 'muted small' }, 'Здесь не вопросы к тебе, а то, чего не хватает самой aya: инструмента, параметра или доступа. Когда это добавлено, закрой запись: агентов разбудят, и работа продолжится.'),
-        REQ.gaps.map((g) => { const note = watch(h('input', { type: 'text', class: 'wide', placeholder: 'Что изменилось (агенты это прочитают)' }));
-          return h('div', { class: 'card attn' }, h('div', { class: 'row' }, h('span', { class: 'chip acc' }, g.project), h('span', { class: 'muted small' }, `${g.agent} · ${new Date(g.createdAt).toLocaleString('ru')}`)),
-            h('div', { style: 'margin-top:6px' }, h('b', {}, g.what)), h('div', { class: 'small' }, `Не хватает: ${g.needed}`), g.task ? h('div', { class: 'small muted' }, `Задача: ${g.task}`) : null,
-            h('div', { class: 'row', style: 'margin-top:8px' }, h('div', { class: 'grow' }, note), h('button', { onclick: () => actHere('POST', `/gaps/${g.id}/close`, { note: note.value || undefined }, 'Закрыто, агенты разбужены') }, 'Закрыть'))); })) : []),
-      ...(REQ.atExecutor.length ? section('Сейчас у исполнителя', REQ.atExecutor.length, REQ.atExecutor.map((t) => h('div', { class: 'card row' }, h('span', { class: 'chip acc' }, t.project), h('span', { class: 'chip' }, t.executorStatus || ''), h('span', { class: 'grow' }, t.title), t.executorUrl ? h('a', { href: t.executorUrl, target: '_blank', rel: 'noopener' }, 'Открыть в sdlc') : null))) : []),
-      ...(pinned.length ? section('Закреплённые', pinned.length, pinned.map(row)) : []),
-      ...section('Поручения и ответы', shown.length - pinned.length,
-        h('div', { class: 'row' }, [['', `Все (${all.length})`], ...projects.map(([id, name]) => [id, `${name} (${all.filter((x) => x.projectId === id).length})`])].map(([id, label]) => h('button', { class: id === reqProject ? 'primary' : '', onclick: () => { reqProject = id; render(); } }, label))),
-        shown.filter((x) => !x.pinned).length ? shown.filter((x) => !x.pinned).map(row) : empty(shown.length ? 'Остальных нет: всё закреплено.' : 'Поручений пока не было. Написать агенту можно на странице «Команда».')),
+      h('p', { class: 'muted' }, `Всё, что ты поручил агентам во всех проектах, что они сообщили сами и что ждёт тебя. Письмо открывается справа. Поручений: ${asg.length}, с ответом ${asg.filter((x) => x.status === 'done').length}, в работе ${asg.filter((x) => x.status === 'running' || x.status === 'queued').length}; ответы стоили $${asg.reduce((n, x) => n + (x.costUsd || 0), 0).toFixed(2)}.`),
+      ...(REQ.atExecutor.length ? section('Сейчас у исполнителя', REQ.atExecutor.length, h('div', { class: 'executor-strip' }, REQ.atExecutor.map((t) => h('div', { class: 'card row' }, h('span', { class: 'chip acc' }, t.project), h('span', { class: 'chip' }, t.executorStatus || ''), h('span', { class: 'grow' }, t.title), t.executorUrl ? h('a', { href: t.executorUrl, target: '_blank', rel: 'noopener' }, 'Открыть в sdlc') : null)))) : []),
+      h('div', { class: 'inbox-bar' }, kindChip('', 'Все'), INBOX_KINDS.map(([id, label]) => kindChip(id, label)), h('span', { class: 'grow' }),
+        pick('agent', 'Все агенты', agents.map((a) => [a, a])), pick('project', 'Все проекты', projects), search,
+        h('button', { class: 'sm', disabled: !toRead.length, title: 'Отметить прочитанным всё, что сейчас в списке', onclick: () => { toRead.forEach((it) => { it.src.read = true; }); markRead(toRead, true); render(); } }, 'Прочитано всё')),
+      h('div', { class: 'inbox' },
+        h('div', { class: 'inbox-list' }, shown.length ? shown.map((it) => inboxRow(it, it.key === inboxSel)) : empty(all.length ? 'Под фильтр ничего не подходит.' : 'Пока пусто. Написать агенту можно на странице «Команда».')),
+        h('div', { class: 'inbox-view' }, sel ? inboxView(sel) : empty(shown.length ? 'Выбери письмо слева.' : ''))),
     ];
   },
 
@@ -572,7 +584,7 @@ function personaCard(p) {
 }
 
 // ------------------------------------------------------------------ live updates
-let REQ = null; let reqProject = ''; const reqOpen = new Set();
+let REQ = null;
 /** Does something from the dashboard and shows the result there: the page stays where the owner is. */
 async function actHere(method, path, body, okText) { await api(method, path, body); if (okText) toast(okText); REQ = await api('GET', '/assignments'); await load(true); }
 
@@ -616,6 +628,78 @@ function waitingCard(w, KIND, go) {
   return h('div', { class: 'card attn' }, head, h('div', { style: 'margin-top:6px' }, `Контакт: ${w.title}`),
     h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: () => actHere('POST', '/contacts', { agentId: w.agentId, personaId: w.personaId, status: 'approved' }, 'Контакт утверждён') }, 'Утвердить'),
       h('button', { onclick: () => actHere('POST', '/contacts', { agentId: w.agentId, personaId: w.personaId, status: 'denied' }, 'Контакт отклонён') }, 'Отклонить')));
+}
+
+// ------------------------------------------------------------------ the assignments page as a mailbox
+let inboxSel = null;                                            // "kind:id" of the open item
+const inboxF = { kind: '', agent: '', project: '', q: '' };     // the filters, kept across re-renders
+const INBOX_KINDS = [['assignment', 'Поручения'], ['report', 'Команда сообщает'], ['waiting', 'Ждёт тебя'], ['gap', 'Нечем сделать']];
+const WAIT_KIND = { decision: 'решение', message: 'сообщение на одобрение', contact: 'контакт на утверждение', merge: 'слияние', person: 'карточка человека' };
+const ASG_STATUS = { queued: ['в очереди', ''], running: ['в работе', 'acc'], done: ['есть ответ', 'ok'], failed: ['сбой', 'bad'], aborted: ['прервано', 'warn'] };
+const oneLine = (t) => (t || '').replace(/\s+/g, ' ').trim();
+const askOf = (x) => x.text.replace(/^\s*(Задача от владельца|Ответ владельца|Решение владельца)[^.:]*[.:]\s*/, '');
+const answerGist = (x) => (x.answer.split('\n').map((l) => l.replace(/^[#>*\-\s]+/, '').replace(/[*`]/g, '').trim()).find((l) => l.length > 20) || '').slice(0, 220);
+const goTo = (w) => { localStorage.setItem('aya.project', w.projectId); location.hash = `#${w.page}`; load(true); };
+
+/** Everything on the page as one list of letters, pinned assignments first, then the newest. */
+function inboxItems() {
+  if (!REQ) return [];
+  const out = [];
+  for (const x of REQ.assignments) { const g = answerGist(x); out.push({ key: `assignment:${x.id}`, kind: 'assignment', readKind: 'assignment', readId: x.id, agent: x.agent, project: x.project, projectId: x.projectId, at: x.answeredAt || x.createdAt, gist: oneLine(g ? `${askOf(x)} → ${g}` : askOf(x)), text: `${x.text}\n${x.answer}\n${x.error || ''}`, pinned: x.pinned, src: x }); }
+  for (const r of REQ.reports) out.push({ key: `report:${r.id}`, kind: 'report', readKind: 'report', readId: String(r.id), agent: r.agent, project: r.project, projectId: r.projectId, at: r.at, gist: oneLine(r.text), text: r.text, src: r });
+  for (const w of REQ.waiting) { const id = w.id ?? `${w.agentId}:${w.personaId}`; out.push({ key: `${w.kind}:${id}`, kind: 'waiting', sub: w.kind, readKind: w.kind, readId: id, agent: w.by || (w.kind === 'contact' ? w.title.split(' → ')[0] : ''), project: w.project, projectId: w.projectId, at: w.at, gist: oneLine(w.title), text: [w.title, w.context, w.draft, w.why, w.expertise].filter(Boolean).join('\n'), src: w }); }
+  for (const g of REQ.gaps) out.push({ key: `gap:${g.id}`, kind: 'gap', readKind: 'gap', readId: g.id, agent: g.agent, project: g.project, projectId: g.projectId, at: g.createdAt, gist: oneLine(g.what), text: `${g.what}\n${g.needed}\n${g.task || ''}`, src: g });
+  return out.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || String(b.at || '').localeCompare(String(a.at || '')));
+}
+
+/** The read mark lives on the server. It is not an action of the page: it neither waits for one nor holds the buttons. */
+async function markRead(items, read) {
+  const list = items.map((it) => ({ kind: it.readKind, id: it.readId }));
+  if (!list.length) return;
+  try {
+    const r = await fetch('/api/read', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(list.length === 1 ? { ...list[0], read } : { items: list, read }) });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.status);
+  } catch (e) { toast(`Не удалось отметить: ${e.message}`, true); await loadRequests().catch(() => {}); }
+}
+
+function inboxTag(it) {
+  if (it.kind === 'waiting') return h('span', { class: 'chip warn' }, WAIT_KIND[it.sub] || it.sub);
+  if (it.kind === 'report') return h('span', { class: 'chip acc' }, 'сообщает');
+  if (it.kind === 'gap') return h('span', { class: 'chip bad' }, 'нечем сделать');
+  const [label, chip] = ASG_STATUS[it.src.status] || [it.src.status, '']; return h('span', { class: `chip ${chip}` }, label);
+}
+
+function inboxRow(it, on) {
+  return h('div', { class: `inbox-row ${it.src.read ? '' : 'unread'} ${on ? 'on' : ''}`, tabindex: '0', role: 'button', 'aria-current': on ? 'true' : null,
+    onclick: () => openItem(it), onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openItem(it); } } },
+    h('span', { class: 'dot', title: it.src.read ? null : 'не прочитано' }), h('span', { class: 'who' }, it.agent || '—'), h('span', { class: 'when' }, date(it.at)),
+    h('div', { class: 'tags' }, inboxTag(it), h('span', { class: 'chip outline' }, it.project || 'без проекта'), it.pinned ? h('span', { class: 'chip' }, 'закреплено') : null),
+    h('div', { class: 'gist' }, it.gist || '—'));
+}
+
+/** Opening a letter marks it read, at once on the page and then on the server. */
+function openItem(it) {
+  inboxSel = it.key; dirty = false;
+  if (!it.src.read) { it.src.read = true; markRead([it], true); }
+  render();
+}
+
+/** The open letter with every action it had before the page became a mailbox. */
+function inboxView(it) {
+  const x = it.src;
+  // a waiting card names its project and kind itself
+  const head = h('div', { class: 'inbox-head' }, it.kind === 'waiting' ? null : [inboxTag(it), h('span', { class: 'chip acc' }, it.project || 'без проекта'), h('b', {}, it.agent || '')], h('span', { class: 'muted small' }, date(it.at)), h('span', { class: 'grow' }),
+    it.kind === 'assignment' ? h('button', { class: 'sm', title: x.pinned ? 'Убрать из закреплённых' : 'Держать наверху, чтобы не уходило в историю', onclick: () => actHere('POST', `/assignments/${x.id}/pin`, { pinned: !x.pinned }, x.pinned ? 'Откреплено' : 'Закреплено') }, x.pinned ? 'Открепить' : 'Закрепить') : null,
+    h('button', { class: 'sm', disabled: !x.read, onclick: () => { x.read = false; markRead([it], false); render(); } }, 'Отметить непрочитанным'));
+  if (it.kind === 'waiting') return [head, waitingCard(x, WAIT_KIND, goTo)];
+  if (it.kind === 'report') return [head, h('div', { class: 'pre' }, x.text),
+    h('div', { class: 'row', style: 'margin-top:16px' }, h('button', { title: 'Убрать из списка: разобрано или больше не нужно', onclick: () => actHere('POST', `/reports/${x.id}/settle`, {}, 'Снято') }, 'Разобрано'))];
+  if (it.kind === 'gap') { const note = watch(h('input', { type: 'text', class: 'wide', placeholder: 'Что изменилось (агенты это прочитают)' }));
+    return [head, h('p', { class: 'muted small' }, 'Здесь не вопрос к тебе, а то, чего не хватает самой aya: инструмента, параметра или доступа. Когда это добавлено, закрой запись: агентов разбудят, и работа продолжится.'),
+      h('h3', {}, x.what), h('div', { class: 'small' }, `Не хватает: ${x.needed}`), x.task ? h('div', { class: 'small muted' }, `Задача: ${x.task}`) : null,
+      h('div', { class: 'row', style: 'margin-top:12px' }, h('div', { class: 'grow' }, note), h('button', { onclick: () => actHere('POST', `/gaps/${x.id}/close`, { note: note.value || undefined }, 'Закрыто, агенты разбужены') }, 'Закрыть'))]; }
+  return [head, h('div', { class: 'small muted' }, `${x.agent} · ${x.role} · поручено ${new Date(x.createdAt).toLocaleString('ru')}${x.answeredAt ? ` · ответ ${new Date(x.answeredAt).toLocaleString('ru')}` : ''}${x.costUsd ? ` · $${x.costUsd.toFixed(2)}` : ''}`),
+    h('div', { class: 'quote small pre' }, x.text), x.error ? h('div', { class: 'chip bad' }, x.error.slice(0, 300)) : null, x.answer ? md(x.answer) : empty('Ответа ещё нет.')];
 }
 
 async function loadRequests() { REQ = await api('GET', '/assignments'); if (route === 'inbox') render(); }

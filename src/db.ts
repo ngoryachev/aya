@@ -189,6 +189,10 @@ const MIGRATIONS: string[] = [
   ALTER TABLE projects ADD COLUMN telegram TEXT;
   ALTER TABLE roles ADD COLUMN mcp TEXT NOT NULL DEFAULT '[]';
   `,
+  // what the owner has already opened on the assignments page: a mark per item, so a new one stands out
+  `
+  CREATE TABLE read_marks (kind TEXT NOT NULL, item_id TEXT NOT NULL, read_at TEXT NOT NULL, PRIMARY KEY (kind, item_id));
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */

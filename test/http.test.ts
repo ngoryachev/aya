@@ -136,6 +136,71 @@ describe('http', () => {
     expect((await call('GET', '/assignments')).json.waiting.some((x: any) => x.id === d.id)).toBe(false);
   });
 
+  it('marks items read and unread through /api/read', async () => {
+    const { call, team, runtime, runner } = setup();
+    runner.scripts = {};
+    const p = (await call('POST', '/projects', { name: 'Демо', goal: 'цель', executor: 'fake', start: false })).json;
+    const pm = team.pm(p.id)!; const lead = team.lead(p.id)!;
+    const d = team.decisions.propose({ projectId: p.id, agentId: lead.id, title: 'Кэш', context: 'нужен ли', options: [{ key: 'A', label: 'Да' }, { key: 'B', label: 'Нет' }], recommendation: 'A', rationale: '', klass: 'process', reversible: true, importance: 'low', confidence: 0.5, proposedPivotal: false, proposedDecider: { kind: 'owner' } });
+    team.emit({ type: 'agent.report', projectId: p.id, actor: { kind: 'agent', id: pm.id }, summary: 'отчёт', payload: { text: 'Сборка зелёная.' } });
+    const { gap } = team.reportGap(lead.id, { what: 'Нет доступа к логам', needed: 'токен' });
+    const per = createPersona(team, { name: 'Ира' });
+    team.gateway.setContact(pm.id, per.id, 'pending');
+    await call('POST', `/agents/${pm.id}/note`, { text: 'Выясни статус.' });
+    await runtime.settle();
+    const get = async () => (await call('GET', '/assignments')).json;
+    let r = await get();
+    const asg = r.assignments[0]; const rep = r.reports[0];
+    const contact = r.waiting.find((w: any) => w.kind === 'contact');
+    expect(asg.status).toBe('done'); expect(contact).toBeTruthy();
+    for (const x of [...r.waiting, ...r.assignments, ...r.reports, ...r.gaps]) expect(x.read).toBe(false);
+    // one item
+    expect((await call('POST', '/read', { kind: 'decision', id: d.id, read: true })).status).toBe(200);
+    r = await get();
+    expect(r.waiting.find((w: any) => w.id === d.id).read).toBe(true);
+    expect(r.gaps[0].read).toBe(false);
+    // several at once, the contact by its pair of ids
+    const items = [{ kind: 'report', id: String(rep.id) }, { kind: 'gap', id: gap.id }, { kind: 'assignment', id: asg.id }, { kind: 'contact', id: `${pm.id}:${per.id}` }];
+    expect((await call('POST', '/read', { items, read: true })).json).toMatchObject({ ok: true, count: 4 });
+    r = await get();
+    expect([r.reports[0].read, r.gaps[0].read, r.assignments[0].read, r.waiting.find((w: any) => w.kind === 'contact').read]).toEqual([true, true, true, true]);
+    // and back
+    await call('POST', '/read', { items, read: false });
+    await call('POST', '/read', { kind: 'decision', id: d.id, read: false });
+    r = await get();
+    for (const x of [...r.waiting, ...r.assignments, ...r.reports, ...r.gaps]) expect(x.read).toBe(false);
+    // what is refused
+    expect((await call('POST', '/read', { kind: 'bogus', id: 'x', read: true })).status).toBe(400);
+    expect((await call('POST', '/read', { kind: 'gap', id: gap.id })).status).toBe(400);
+    expect((await call('POST', '/read', { items: [], read: true })).status).toBe(400);
+    expect((await call('POST', '/read', { kind: 'gap', id: gap.id, read: true }, false)).status).toBe(401);
+    expect((await get()).gaps[0].read).toBe(false);
+  });
+
+  it('a new answer makes a read assignment unread again', async () => {
+    const { call, team, runtime, runner, db } = setup();
+    runner.scripts = {};
+    const p = (await call('POST', '/projects', { name: 'Демо', goal: 'цель', executor: 'fake', start: false })).json;
+    const pm = team.pm(p.id)!;
+    await call('PATCH', `/agents/${pm.id}`, { status: 'paused' });   // the answer waits until the owner has opened the assignment
+    await call('POST', `/agents/${pm.id}/note`, { text: 'Выясни статус.' });
+    await runtime.settle();
+    // opened while it still waits for the answer
+    const [queued] = (await call('GET', '/assignments')).json.assignments;
+    expect(queued).toMatchObject({ status: 'queued', read: false });
+    await call('POST', '/read', { kind: 'assignment', id: queued.id, read: true });
+    expect((await call('GET', '/assignments')).json.assignments[0].read).toBe(true);
+    db.run('UPDATE read_marks SET read_at = ?', '2000-01-01T00:00:00.000Z');   // opened long before the answer comes
+    db.run('UPDATE wakeups SET created_at = ?', '1999-01-01T00:00:00.000Z');
+    expect((await call('GET', '/assignments')).json.assignments[0].read).toBe(true);
+    await call('PATCH', `/agents/${pm.id}`, { status: 'idle' });
+    await runtime.settle();
+    const [answered] = (await call('GET', '/assignments')).json.assignments;
+    expect(answered).toMatchObject({ status: 'done', read: false });
+    await call('POST', '/read', { kind: 'assignment', id: answered.id, read: true });
+    expect((await call('GET', '/assignments')).json.assignments[0].read).toBe(true);
+  });
+
   it('pauses an agent and holds its work', async () => {
     const { call, team, runtime, runner } = setup();
     let turns = 0; runner.scripts = { pm: async () => { turns++; } };

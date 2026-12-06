@@ -100,9 +100,30 @@ export function createHttpApp(team: Team, runtime: Runtime) {
     db.setSetting('assignments.pinned', JSON.stringify(b.pinned ? [...new Set([...pins(), id])] : pins().filter((x) => x !== id)));
     return c.json({ ok: true, pinned: b.pinned });
   });
+  // what the owner has opened on the assignments page; an item without a mark is new to him
+  const READ_KINDS = ['assignment', 'report', 'gap', 'decision', 'message', 'merge', 'person', 'contact'] as const;
+  const readItem = z.object({ kind: z.enum(READ_KINDS), id: z.string().min(1).max(200) });
+  const readBody = z.union([readItem.extend({ read: z.boolean() }).strict(), z.object({ items: z.array(readItem).min(1).max(1000), read: z.boolean() }).strict()]);
+  app.post('/api/read', async (c) => {
+    const b = readBody.parse(await c.req.json());
+    const items = 'items' in b ? b.items : [{ kind: b.kind, id: b.id }];
+    const at = now();
+    db.raw.exec('BEGIN');
+    try {
+      for (const x of items) {
+        if (b.read) db.run('INSERT INTO read_marks (kind, item_id, read_at) VALUES (?, ?, ?) ON CONFLICT(kind, item_id) DO UPDATE SET read_at = excluded.read_at', x.kind, x.id, at);
+        else db.run('DELETE FROM read_marks WHERE kind = ? AND item_id = ?', x.kind, x.id);
+      }
+      db.raw.exec('COMMIT');
+    } catch (e) { db.raw.exec('ROLLBACK'); throw e; }
+    return c.json({ ok: true, read: b.read, count: items.length });
+  });
   /** The owner's assignments of every project in one list: what a page outside the console shows. */
   app.get('/api/assignments', (c) => {
     const projects = db.all<Project>('projects'); const all = db.all<Agent>('agents');
+    const marks = new Map(db.query<{ kind: string; itemId: string; readAt: string }>('SELECT kind, item_id itemId, read_at readAt FROM read_marks').map((m) => [`${m.kind}:${m.itemId}`, m.readAt]));
+    // an assignment is read only if it was opened after its answer came: a new answer makes it new again
+    const assignmentRead = (x: { id: string; answeredAt: string | null; createdAt: string }) => { const m = marks.get(`assignment:${x.id}`); return !!m && m >= (x.answeredAt ?? x.createdAt); };
     const name = (id: string) => projects.find((p) => p.id === id)?.name ?? '';
     // what stands still until the owner acts, in any project
     const waiting = [
@@ -119,12 +140,12 @@ export function createHttpApp(team: Team, runtime: Runtime) {
         by: t.assigneeId ? all.find((a) => a.id === t.assigneeId)?.alias ?? '' : '', into: t.workBase ?? p.baseBranch ?? 'основная ветка', accepted: t.status === 'done' }))),
       ...team.personProposals('proposed').map((x) => ({ projectId: x.projectId, project: name(x.projectId), kind: 'person' as const, page: 'personas', id: x.id, title: `${x.name}${x.title ? `, ${x.title}` : ''}`, at: x.createdAt, by: all.find((y) => y.id === x.agentId)?.alias ?? '', expertise: x.expertise, why: x.why, source: x.source, address: x.address, similarTo: x.similarTo })),
       ...team.gateway.contacts().filter((x) => x.status === 'pending').map((x) => { const a = all.find((y) => y.id === x.agentId); return a ? { projectId: a.projectId, project: name(a.projectId), kind: 'contact' as const, page: 'messages', agentId: x.agentId, personaId: x.personaId, title: `${a.alias} → ${team.persona(x.personaId).name}`, at: x.createdAt } : null; }).filter((x): x is NonNullable<typeof x> => !!x),
-    ];
-    return c.json({ exportedAt: new Date().toISOString(), waiting, assignments: assignmentsOf(all).map((x) => { const a = all.find((y) => y.id === x.agentId)!; return { ...x, agent: a.alias, role: team.role(a.roleId).title, projectId: a.projectId, project: name(a.projectId) }; }),
+    ].map((w) => ({ ...w, read: marks.has(`${w.kind}:${'id' in w ? w.id : `${w.agentId}:${w.personaId}`}`) }));
+    return c.json({ exportedAt: new Date().toISOString(), waiting, assignments: assignmentsOf(all).map((x) => { const a = all.find((y) => y.id === x.agentId)!; return { ...x, agent: a.alias, role: team.role(a.roleId).title, projectId: a.projectId, project: name(a.projectId), read: assignmentRead(x) }; }),
       // what the teams had no means to do: things to add to the tool, not questions to answer
-      gaps: team.gaps(undefined, 'open').map((g) => ({ ...g, project: name(g.projectId), agent: all.find((a) => a.id === g.agentId)?.alias ?? '', task: g.taskId ? db.get<Task>('tasks', g.taskId)?.title ?? null : null })),
+      gaps: team.gaps(undefined, 'open').map((g) => ({ ...g, project: name(g.projectId), agent: all.find((a) => a.id === g.agentId)?.alias ?? '', task: g.taskId ? db.get<Task>('tasks', g.taskId)?.title ?? null : null, read: marks.has(`gap:${g.id}`) })),
       // what the agents wanted the owner to know at once, the latest first
-      reports: team.openReports().map((e) => ({ id: e.id, at: e.ts, projectId: e.projectId, project: e.projectId ? name(e.projectId) : '', agent: all.find((a) => a.id === e.actorId)?.alias ?? '', text: e.payload.text ?? '' })),
+      reports: team.openReports().map((e) => ({ id: e.id, at: e.ts, projectId: e.projectId, project: e.projectId ? name(e.projectId) : '', agent: all.find((a) => a.id === e.actorId)?.alias ?? '', text: e.payload.text ?? '', read: marks.has(`report:${String(e.id)}`) })),
       // work that is with the executor right now: the owner may want to look at it there
       atExecutor: db.all<Task>('tasks', "executor_ref IS NOT NULL AND status = 'in_progress'").map((t) => ({ projectId: t.projectId, project: name(t.projectId), taskId: t.id, title: t.title, executorStatus: t.executorStatus, executorUrl: team.exec.pageUrl(t) })) });
   });

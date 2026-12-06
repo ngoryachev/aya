@@ -14,6 +14,9 @@ const pm: Script = async (w, call) => {
     const a = await call('task_create', { title: 'Модель данных заказов', description: 'Спроектировать хранение заказов и позиций. Критерий готовности: миграция и тесты.' });
     const b = await call('task_create', { title: 'API заказов', description: 'Эндпоинты создания и чтения заказа.', depends_on: [a.id] });
     await call('task_create', { title: 'Экспорт заказов в CSV', description: 'Выгрузка за период.', depends_on: [b.id] });
+    // demo only: what the PM tells the owner at once, and what the team has no means for
+    await call('owner_report', { text: 'Разобрал цель на три задачи: модель данных, API и выгрузку в CSV. API ждёт модель, выгрузка ждёт API. Срок первой версии по оценке команды: две недели.' });
+    await call('gap_report', { what: 'Оценить объём заказов в боевой базе, чтобы выбрать формат выгрузки', needed: 'Доступа на чтение к боевой базе заказов или её свежей копии: у команды нет ни того, ни другого' });
   }
   if (w.reason === 'external_issue') await call('task_create', { title: `Задача из трекера ${w.payload.key}`, description: 'Перенесена из трекера компании.', external_key: w.payload.key });
   if (w.reason === 'tasks_to_package') {
@@ -28,9 +31,14 @@ const pm: Script = async (w, call) => {
 };
 const techlead: Script = async (w, call) => {
   if (w.reason === 'tasks_to_assign') { let i = 0; for (const t of await call('task_list', { status: 'open' })) if (t.ready && !t.assignee) await call('task_assign', { task_id: t.id, assignee: i++ % 2 ? 'Дима' : 'Даша' }); }
+  if (w.reason === 'owner_note') await call('owner_report', { text: 'Сборка в CI стала идти 14 минут вместо 6: тесты базы гоняются без кэша. Предлагаю вынести их в отдельный этап, это решение за мной, если не возражаешь.' });
   if (w.reason === 'checkpoint') await call('checkpoint_answer', { checkpoint_id: w.payload.checkpointId, decision: 'approve', comment: 'План покрывает задачу, лишнего нет.', rationale: 'План соответствует описанию задачи и принятому решению по формату идентификаторов.', ...self });
 };
 const developer: Script = async (w, call) => {
+  if (w.reason === 'owner_note') {
+    await call('owner_report', { text: 'Нашла в репозитории старую миграцию заказов, которая не откатывается: она удаляет колонку без резервной копии. Новую миграцию сделала обратимой, а старую лучше не трогать до решения по формату идентификаторов.' });
+    await call('gap_report', { what: 'Проверить откат миграции на настоящих данных заказов', needed: 'Снимка боевой базы или стенда с обезличенными данными: на пустой схеме потерю данных не увидеть' });
+  }
   if (w.reason === 'task_assigned') {
     const t = await call('task_get', { task_id: w.payload.taskId });
     if (t.title.startsWith('Модель данных')) {
@@ -39,6 +47,7 @@ const developer: Script = async (w, call) => {
       return;
     }
     await call('task_intake', { task_id: t.id, ready: true, gaps: [] });
+    if (t.title.startsWith('API')) await call('gap_report', { what: 'Прогнать нагрузочный тест API заказов перед сдачей', needed: 'Инструмента нагрузочного тестирования (k6 или похожего) и стенда, где его можно запускать', task_id: t.id });
     await call('executor_start', { task_id: t.id, prompt: t.description });
   }
   if (w.reason === 'decision_send_package') {
@@ -55,12 +64,35 @@ const developer: Script = async (w, call) => {
   }
 };
 c.runner.scripts = { pm, techlead, developer };
+// demo only: the answers to the owner's assignments read like an agent's answer, with markdown
+const ANSWERS: Record<string, string> = {
+  pm: '## Статус фиксов\n\nПо трём задачам проекта:\n\n| Задача | Статус | Кто |\n|---|---|---|\n| Модель данных заказов | ждёт решения по идентификаторам | Даша |\n| API заказов | в работе у исполнителя | Дима |\n| Экспорт в CSV | ждёт API | — |\n\n**Риск:** решение по формату идентификаторов задерживает модель. Олег обычно отвечает за сутки.\n\n- если ответа не будет к утру, напомню ему\n- после решения модель займёт около дня',
+  techlead: '## Ревью API заказов\n\nПосмотрел план исполнителя и первые коммиты.\n\n1. Схема ответа совпадает с описанием задачи.\n2. Нет пагинации в списке заказов: попросил добавить `limit` и `cursor`.\n3. Тесты покрывают создание и чтение, ошибок валидации пока нет.\n\nИтог: **можно продолжать**, замечания уйдут исполнителю в следующей итерации.',
+  developer: 'Проверила миграцию на копии схемы: применяется за 2 секунды, откат тоже работает. Индекс по `created_at` добавила, без него выгрузка за период шла полным просмотром таблицы.',
+};
+const run = c.runner.run.bind(c.runner);
+c.runner.run = async (spec) => { const r = await run(spec); return spec.wakeups.some((w) => w.reason === 'owner_note') ? { ...r, costUsd: 0.04, text: ANSWERS[spec.role.name] ?? r.text } : r; };
 
 createPersona(c.team, { name: 'Олег Петров', title: 'Архитектор платформы', expertise: 'Контракты API, модель данных, интеграции', address: '@oleg', classesRequired: ['api', 'data'], classesAdvisory: ['architecture'], responseHours: 24, notes: 'Предпочитает короткие сообщения на «ты».' });
 createPersona(c.team, { name: 'Тестировщики', title: 'Канал тестирования', expertise: 'Приёмка готовых изменений', address: '#qa-orders' });
 createPersona(c.team, { name: 'Анна Соколова', title: 'Дизайнер продукта', expertise: 'Интерфейс, тексты, сценарии', address: '@anna', classesAdvisory: ['product'] });
 (c.team.gateway.tracker as any).create({ key: 'DEMO-7', project: 'DEMO', title: 'Заказы: первая версия', description: 'Нужны хранение, API и выгрузка заказов.' });
-createProject(c.team, { name: 'Сервис заказов', goal: 'Сделать первую версию сервиса заказов: модель данных, API и выгрузку в CSV.', repoPath: process.cwd(), executor: 'fake', trackerProject: 'DEMO' });
+const project = createProject(c.team, { name: 'Сервис заказов', goal: 'Сделать первую версию сервиса заказов: модель данных, API и выгрузку в CSV.', repoPath: process.cwd(), executor: 'fake', trackerProject: 'DEMO' });
 c.team.exec.startTicker(1500);
+
+// demo only: something of every kind on the assignments page
+const pmId = c.team.pm(project.id)!.id; const leadId = c.team.lead(project.id)!.id;
+const dev = c.team.agents(project.id).find((a) => a.alias === 'Даша')!;
+c.team.ownerNote(pmId, 'Задача от владельца. Выясни статус фиксов по проекту и что нас задерживает.');
+c.team.ownerNote(leadId, 'Посмотри, как идёт API заказов, и скажи, нет ли там проблем.');
+c.team.ownerNote(dev.id, 'Проверь, что миграция заказов откатывается без потери данных.');
+c.team.decisions.propose({ projectId: project.id, agentId: leadId, title: 'Хранить ли удалённые заказы', context: 'Пользователь может удалить заказ. Можно стирать запись или помечать её удалённой: мягкое удаление сохраняет историю для поддержки, жёсткое проще и не держит лишних данных.', options: [{ key: 'A', label: 'Помечать удалённым', consequences: 'История сохраняется, в запросах нужен фильтр.' }, { key: 'B', label: 'Удалять запись', consequences: 'Проще, но поддержка не увидит удалённые заказы.' }], recommendation: 'A', rationale: 'Поддержке нужна история заказов.', klass: 'data', reversible: false, importance: 'medium', confidence: 0.7, proposedPivotal: false, proposedDecider: { kind: 'owner' } });
+const anna = c.team.db.one<{ id: string }>('personas', 'name = ?', 'Анна Соколова')!;
+const oleg = c.team.db.one<{ id: string }>('personas', 'name = ?', 'Олег Петров')!;
+c.team.gateway.setContact(pmId, anna.id, 'approved');
+c.team.gateway.submit({ agentId: pmId, personaId: anna.id, kind: 'question', text: 'Анна, привет! Для выгрузки заказов в CSV нужен экран выбора периода. Есть ли уже макет, или сделать по образцу отчётов?' })
+  .then(() => c.team.gateway.submit({ agentId: pmId, personaId: anna.id, kind: 'status', text: 'Анна, коротко о заказах: модель данных ждёт решения по идентификаторам, API в работе. Макет экрана заказов понадобится через неделю.' }))
+  .catch((e) => console.error('demo: message', e));
+c.team.gateway.setContact(leadId, oleg.id, 'pending');
 
 serve({ fetch: createHttpApp(c.team, c.runtime).fetch, port, hostname: '127.0.0.1' }, () => console.log(`demo: http://127.0.0.1:${port}/?t=${ensureToken(c.team)}`));

@@ -4,7 +4,19 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>aya</title>
+<meta name="theme-color" content="#ffffff">
 <link rel="stylesheet" href="/style.css">
+<script>
+  // the theme before the first paint, as Paperclip does it: the owner's choice, else the system's
+  (() => {
+    let theme = null;
+    try { theme = localStorage.getItem('aya.theme'); } catch { /* storage is off */ }
+    if (theme !== 'light' && theme !== 'dark') theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    document.documentElement.style.colorScheme = theme;
+    document.querySelector('meta[name="theme-color"]').setAttribute('content', theme === 'dark' ? '#171717' : '#ffffff');
+  })();
+</script>
 </head>
 <body>
 <div id="app">
