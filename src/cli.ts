@@ -11,6 +11,7 @@ import { createHttpApp, ensureToken } from './http.js';
 import { ensureBasics } from './seed.js';
 import { OwnerNotifier, TelegramTarget } from './notify.js';
 import { ProjectBots } from './bots.js';
+import { Secrets } from './secrets.js';
 import { SlackConnector } from './connector.js';
 import { JiraTracker } from './jira.js';
 import { Workspaces } from './workspace.js';
@@ -28,6 +29,8 @@ async function main() {
   try { executors.sdlc = SdlcExecutor.fromLocalConfig(); } catch (e) { console.warn(`[aya] sdlc is not available as an executor: ${e instanceof Error ? e.message : String(e)}`); }
 
   const team = new Team({ db: new Db(path.join(home, 'aya.db')), executors });
+  // the owner's keys: written in the console, read by the project bots and the role tool servers
+  team.secrets = new Secrets(process.env.AYA_SECRETS_FILE ?? path.join(home, 'secrets.env'));
   ensureBasics(team);
   // the gateway reads and writes Slack through the owner's own connector, in a service session
   const slack = new SlackConnector({ model: arg('model', process.env.AYA_MODEL) ?? null });

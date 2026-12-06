@@ -22,7 +22,7 @@ const klass = z.enum(DECISION_CLASSES);
 const decider = z.object({ kind: z.enum(['self', 'agent', 'persona', 'owner']), id: z.string().nullable().optional() });
 const scope = z.enum(['all', 'role', 'persona']);
 /** A bot of a project: the name of the variable that holds its token, and the one chat it listens to. */
-const projectTelegram = z.object({ tokenEnv: z.string().regex(/^[A-Z][A-Z0-9_]*$/, 'имя переменной окружения, вида AYA_BOT_TOKEN'), chatId: z.string().regex(/^-?\d+$/, 'числовой идентификатор чата') });
+const projectTelegram = z.object({ tokenEnv: z.string().regex(/^[A-Z][A-Z0-9_]*$/, 'имя ключа, вида OWN_BOT_TOKEN'), chatId: z.string().regex(/^-?\d+$/, 'числовой идентификатор чата') });
 /** An outside tool server of a role. `team` is the name of aya's own server and cannot be taken. */
 const roleMcp = z.object({
   name: z.string().regex(/^[a-z][a-z0-9_-]{0,30}$/, 'латинские строчные буквы, цифры, «-» и «_»').refine((n) => n !== 'team', 'имя team занято инструментами команды'),
@@ -241,6 +241,21 @@ export function createHttpApp(team: Team, runtime: Runtime) {
   app.get('/api/agents/:id/runs', (c) => c.json({ runs: team.db.all<AgentRun>('agent_runs', 'agent_id = ? ORDER BY started_at DESC LIMIT 50', c.req.param('id')) }));
   app.patch('/api/agents/:id/memory', async (c) => { const a = team.agent(c.req.param('id')); const b = z.object({ memory: z.string() }).parse(await c.req.json()); team.db.update('agents', a.id, { memory: b.memory }); team.emit({ type: 'memory.edited', projectId: a.projectId, actor: OWNER, summary: `Владелец поправил память ${a.alias}` }); return c.json({ ok: true }); });
 
+  // the owner's keys: names come out, values only go in
+  app.get('/api/secrets', (c) => c.json({ names: team.secrets?.names() ?? [], file: !!team.secrets }));
+  app.put('/api/secrets/:name', async (c) => {
+    if (!team.secrets) throw new TeamError('хранилище ключей не подключено');
+    const b = z.object({ value: z.string() }).parse(await c.req.json());
+    team.secrets.set(c.req.param('name'), b.value);
+    team.emit({ type: 'secret.set', actor: OWNER, summary: `Ключ ${c.req.param('name')} сохранён`, payload: { name: c.req.param('name') } });
+    return c.json({ ok: true });
+  });
+  app.delete('/api/secrets/:name', (c) => {
+    if (!team.secrets) throw new TeamError('хранилище ключей не подключено');
+    if (!team.secrets.remove(c.req.param('name'))) throw new TeamError('такого ключа нет', 404);
+    team.emit({ type: 'secret.removed', actor: OWNER, summary: `Ключ ${c.req.param('name')} удалён`, payload: { name: c.req.param('name') } });
+    return c.json({ ok: true });
+  });
   app.post('/api/knowledge/learn', async (c) => { const r = await team.knowledge.learn(); return c.json({ read: r.read, added: r.added.length }); });
   app.post('/api/knowledge/:id/revert', async (c) => { const b = z.object({ reason: z.string() }).parse(await c.req.json()); return c.json(team.knowledge.revert(c.req.param('id'), b.reason)); });
   app.post('/api/knowledge/:id/restore', (c) => c.json(team.knowledge.restore(c.req.param('id'))));

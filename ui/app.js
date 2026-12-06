@@ -200,6 +200,7 @@ const VIEWS = {
     return [h('h1', {}, 'Команда'), ...section('Агенты', S.agents.length, h('p', { class: 'muted small' }, 'Вложенность показывает подчинение. Наверху владелец.'), tree(null, 0)),
       h('details', {}, h('summary', {}, 'Добавить агента'), agentForm()),
       ...section('Роли', S.roles.length, h('p', { class: 'muted small' }, 'Роль общая для всех проектов: её текст и память получает каждый агент этой роли.'), S.roles.map(roleCard), h('details', {}, h('summary', {}, 'Добавить роль'), roleForm())),
+      ...section('Ключи', null, secretsCard()),
       ...section('Расписания', S.schedules.length, h('p', { class: 'muted small' }, 'Агент спит, пока его не разбудит событие. Расписание будит его по часам с твоим поручением. Время местное для машины, где работает сервис.'), S.schedules.map(scheduleCard), h('details', {}, h('summary', {}, 'Добавить расписание'), scheduleForm())),
       ...section('Люди', S.personas.length, S.personas.map(personaCard), h('details', {}, h('summary', {}, 'Добавить человека'), personaForm(null)))];
   },
@@ -450,14 +451,24 @@ function globalMemory() {
     h('button', { style: 'margin-top:6px', onclick: () => act('PUT', '/memory', { memory: memory.value }, 'Память сохранена') }, 'Сохранить'));
 }
 
+function secretsCard() {
+  const box = h('div', {}, h('p', { class: 'muted small' }, 'Загружаю…'));
+  const name = watch(h('input', { type: 'text', placeholder: 'ИМЯ_КЛЮЧА' })); const value = watch(h('input', { type: 'password', class: 'wide', placeholder: 'значение', autocomplete: 'off' }));
+  const load = () => api('GET', '/secrets').then((r) => box.replaceChildren(r.names.length ? h('div', { class: 'row' }, r.names.map((n) => h('span', { class: 'chip' }, n, ' ', h('a', { href: '#', onclick: (e) => { e.preventDefault(); if (confirm(`Удалить ключ ${n}?`)) act('DELETE', `/secrets/${encodeURIComponent(n)}`, undefined, 'Удалён').then(load); } }, '×')))) : h('p', { class: 'muted small' }, 'Ключей пока нет.'))).catch((e) => box.replaceChildren(h('p', { class: 'muted small' }, String(e.message || e))));
+  load();
+  return h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Токены ботов и секреты внешних инструментов. Значение после сохранения не показывается никому, агенты видят только имена. В проекте и роли ключ указывается по имени, в настройках сервера — как ${ИМЯ}.'), box,
+    h('div', { class: 'row', style: 'margin-top:8px' }, name, h('div', { class: 'grow' }, value),
+      h('button', { class: 'primary', onclick: () => name.value.trim() && value.value && act('PUT', `/secrets/${encodeURIComponent(name.value.trim())}`, { value: value.value }, 'Ключ сохранён').then(() => { value.value = ''; load(); }) }, 'Сохранить')));
+}
+
 function projectPrivacy(p) {
   const isolated = h('input', { type: 'checkbox', checked: !!p.isolated });
-  const tokenEnv = watch(h('input', { type: 'text', value: p.telegram?.tokenEnv || '', placeholder: 'переменная с токеном, например AYA_OWN_BOT' }));
+  const tokenEnv = watch(h('input', { type: 'text', value: p.telegram?.tokenEnv || '', placeholder: 'имя ключа с токеном, например OWN_BOT_TOKEN' }));
   const chatId = watch(h('input', { type: 'text', value: p.telegram?.chatId || '', placeholder: 'id чата, например 123456789' }));
   return h('div', { class: 'card' },
     h('label', { class: 'row' }, isolated, h('span', {}, 'Изолированный проект'), h('button', { onclick: () => act('PATCH', `/projects/${p.id}`, { isolated: isolated.checked }, 'Сохранено') }, 'Сохранить')),
     h('p', { class: 'muted small' }, 'Что выучено из твоих замечаний здесь, остаётся правилом этого проекта и не уходит другим командам. Агенты проекта не читают правила, выученные в других проектах; твою общую память читают.'),
-    h('p', { class: 'muted small', style: 'margin-top:10px' }, 'Свой Telegram-бот: что ты пишешь ему, получает старший агент проекта; новости проекта идут туда, а не в общий чат. Токен в базу не пишется: укажи переменную окружения сервиса, где он лежит.'),
+    h('p', { class: 'muted small', style: 'margin-top:10px' }, 'Свой Telegram-бот: что ты пишешь ему, получает старший агент проекта; новости проекта идут туда, а не в общий чат. Токен в базу проекта не пишется: сохрани его в «Ключах» (страница «Команда») и укажи здесь имя ключа.'),
     h('div', { class: 'row' }, h('div', { class: 'grow' }, tokenEnv), chatId,
       h('button', { onclick: () => act('PATCH', `/projects/${p.id}`, { telegram: tokenEnv.value.trim() && chatId.value.trim() ? { tokenEnv: tokenEnv.value.trim(), chatId: chatId.value.trim() } : null }, 'Сохранено') }, 'Сохранить')));
 }

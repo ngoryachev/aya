@@ -26,7 +26,7 @@ describe('a project\'s own Telegram bot', () => {
     const work = createProject(c.team, { name: 'Работа', goal: 'x', executor: 'fake', start: false });
     const own = createProject(c.team, { name: 'Своё', goal: 'x', executor: 'fake', start: false, team: [{ alias: 'Рита', role: 'pm' }, { alias: 'Помощник', role: 'developer', boss: 'Рита' }] });
     c.team.db.update('projects', own.id, { telegram: { tokenEnv: 'OWN_BOT', chatId: '42' } });
-    const bots = new ProjectBots(c.team, 'http://aya.test', t.api, { OWN_BOT: 'tok' });
+    const bots = new ProjectBots(c.team, 'http://aya.test', t.api, (n) => ({ OWN_BOT: 'tok' } as Record<string, string>)[n]);
     const general = new OwnerNotifier(c.team, { send: async (x) => { common.push(x); } }, 'http://aya.test', 10, { only: (id) => !bots.hasBot(id) });
     bots.sync();
     expect(bots.hasBot(own.id)).toBe(true); expect(bots.hasBot(work.id)).toBe(false);
@@ -70,7 +70,7 @@ describe('a project\'s own Telegram bot', () => {
     const c = makeTeam(); const t = fakeApi();
     const p = createProject(c.team, { name: 'Своё', goal: 'x', executor: 'fake', start: false });
     c.team.db.update('projects', p.id, { telegram: { tokenEnv: 'MISSING_BOT', chatId: '42' } });
-    const bots = new ProjectBots(c.team, 'http://aya.test', t.api, {});
+    const bots = new ProjectBots(c.team, 'http://aya.test', t.api, () => undefined);
     bots.sync();
     expect(bots.hasBot(p.id)).toBe(false); expect(t.offsets).toHaveLength(0);
   });
