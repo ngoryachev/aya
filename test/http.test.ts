@@ -177,6 +177,36 @@ describe('http', () => {
     expect((await get()).gaps[0].read).toBe(false);
   });
 
+  it('keys a message waiting for approval by its own kind, and refuses malformed read bodies', async () => {
+    const { call, team, runner } = setup();
+    runner.scripts = {};
+    const p = (await call('POST', '/projects', { name: 'Демо', goal: 'цель', executor: 'fake', start: false })).json;
+    const pm = team.pm(p.id)!;
+    const per = createPersona(team, { name: 'Олег' });
+    team.gateway.setContact(pm.id, per.id, 'approved');
+    const { toolsFor, callTool } = await import('../src/tools.js');
+    const send = toolsFor('pm', []).find((x) => x.name === 'message_send')!;
+    const sent = JSON.parse((await callTool(send, { team, agent: pm }, { persona: 'Олег', kind: 'question', text: 'Вопрос' })).text);
+    expect(sent.status).toBe('pending_approval');
+    const msg = () => call('GET', '/assignments').then((r) => r.json.waiting.find((w: any) => w.kind === 'message'));
+    const first = await msg(); const id = first.id as string;
+    expect(first.read).toBe(false);
+    // the same id under another kind is another item
+    await call('POST', '/read', { kind: 'decision', id, read: true });
+    expect((await msg()).read).toBe(false);
+    await call('POST', '/read', { kind: 'message', id, read: true });
+    // marking twice is harmless, and unmarking what was never marked too
+    expect((await call('POST', '/read', { kind: 'message', id, read: true })).status).toBe(200);
+    expect((await msg()).read).toBe(true);
+    expect((await call('POST', '/read', { kind: 'gap', id: 'never-marked', read: false })).status).toBe(200);
+    // malformed bodies change nothing
+    for (const bad of [{ kind: 'message', id: '', read: false }, { kind: 'message', id, read: 'false' }, { kind: 'message', id, read: false, extra: 1 },
+      { items: [{ kind: 'message', id }, { kind: 'nope', id: 'x' }], read: false }, { items: [{ kind: 'message', id }], read: false, kind: 'message', id }, {}]) {
+      expect((await call('POST', '/read', bad)).status).toBe(400);
+    }
+    expect((await msg()).read).toBe(true);
+  });
+
   it('a new answer makes a read assignment unread again', async () => {
     const { call, team, runtime, runner, db } = setup();
     runner.scripts = {};
