@@ -1,3 +1,4 @@
+import type { Secrets } from './secrets.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Db, newId, now } from './db.js';
@@ -31,6 +32,10 @@ export interface TeamOptions {
  */
 export class Team {
   readonly db: Db;
+  /** The owner's keys (bot tokens, secrets of role tool servers); set by the service. */
+  secrets: Secrets | null = null;
+  /** A key by name: from the owner's keys, else from the service's environment. */
+  secret(name: string): string | undefined { return this.secrets ? this.secrets.get(name) : process.env[name]; }
   readonly decisions: Decisions;
   readonly gateway: Gateway;
   readonly exec: ExecutorSync;

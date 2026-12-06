@@ -31,13 +31,13 @@ function cleanEnv(): Record<string, string | undefined> {
 /**
  * The outside tool servers of the agent's role and the tools it may call on them. Only the listed tools are allowed:
  * the session runs without asking, so the rest of a server is refused. A `${NAME}` in a variable is taken from the
- * service's environment, so a secret is kept there and not in the database.
+ * owner's keys (or the service's environment), so a secret is not kept in the database.
  */
-export function roleServers(list: RoleMcpServer[]): { servers: Record<string, McpStdioServerConfig>; allowed: string[] } {
+export function roleServers(list: RoleMcpServer[], secret: (name: string) => string | undefined = (n) => process.env[n]): { servers: Record<string, McpStdioServerConfig>; allowed: string[] } {
   const servers: Record<string, McpStdioServerConfig> = {}; const allowed: string[] = [];
   for (const m of list) {
     if (m.name === 'team') continue;
-    const env = Object.fromEntries(Object.entries(m.env ?? {}).map(([k, v]) => [k, v.replace(/\$\{([A-Z0-9_]+)\}/gi, (_, n: string) => process.env[n] ?? '')]));
+    const env = Object.fromEntries(Object.entries(m.env ?? {}).map(([k, v]) => [k, v.replace(/\$\{([A-Z0-9_]+)\}/gi, (_, n: string) => secret(n) ?? '')]));
     // a server written by somebody else gets what it needs to start and what the role gave it, not the service's secrets
     const base = Object.fromEntries(['PATH', 'HOME', 'LANG', 'TZ'].filter((k) => process.env[k]).map((k) => [k, process.env[k]!]));
     servers[m.name] = { type: 'stdio', command: m.command, args: m.args ?? [], env: { ...base, ...env } };
@@ -68,7 +68,7 @@ export class SdkRunner implements AgentRunner {
     async function* input(): AsyncGenerator<SDKUserMessage> { yield userMessage(spec.prompt); await finished; }
 
     const ws = spec.workspace ?? null;
-    const outside = roleServers(spec.role.mcp ?? []);
+    const outside = roleServers(spec.role.mcp ?? [], (n) => spec.ctx.team.secret(n));
     const builtIn = ws ? [...SHELL, ...(ws.write ? EDIT : [])] : SEALED.tools;
     const result: RunResult = { sessionId: spec.resume, costUsd: 0, turns: 0, text: '' };
     try {

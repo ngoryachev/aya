@@ -23,13 +23,13 @@ export const telegramApi: BotApi = {
  * A project may have its own Telegram bot. What the owner writes there goes to the project's head agent as the
  * owner's word, and what the project's team has for the owner goes there instead of the common chat: answers and
  * reports whole. Only the one chat set for the project is listened to; anything else the bot gets is dropped.
- * The token is never stored: the project names the variable of the service that holds it.
+ * The token is not in the database: the project names the owner's key (or variable of the service) that holds it.
  */
 export class ProjectBots {
   private running = new Map<string, { key: string; stop: AbortController; notifier: OwnerNotifier }>();
   private timer: NodeJS.Timeout | null = null;
 
-  constructor(private team: Team, private publicUrl: string, private api: BotApi = telegramApi, private env: NodeJS.ProcessEnv = process.env) {}
+  constructor(private team: Team, private publicUrl: string, private api: BotApi = telegramApi, private secret: (name: string) => string | undefined = (n) => team.secret(n)) {}
 
   /** The projects whose bot can work: set up, with its token in the environment. The owner's common chat leaves them out. */
   hasBot = (projectId: string | null): boolean => !!projectId && this.running.has(projectId);
@@ -46,17 +46,17 @@ export class ProjectBots {
   /** Starts the bots that were set up and stops the ones that were taken off or changed. */
   sync() {
     const want = new Map<string, Project>();
-    for (const p of this.team.db.all<Project>('projects', 'telegram IS NOT NULL')) if (p.telegram && this.env[p.telegram.tokenEnv]) want.set(p.id, p);
-    for (const id of [...this.running.keys()]) { const p = want.get(id); if (!p || this.running.get(id)!.key !== key(p)) this.drop(id); }
+    for (const p of this.team.db.all<Project>('projects', 'telegram IS NOT NULL')) if (p.telegram && this.secret(p.telegram.tokenEnv)) want.set(p.id, p);
+    for (const id of [...this.running.keys()]) { const p = want.get(id); if (!p || this.running.get(id)!.key !== key(p, this.secret(p.telegram!.tokenEnv)!)) this.drop(id); }
     for (const p of want.values()) if (!this.running.has(p.id)) this.run(p);
   }
 
   private run(p: Project) {
-    const { tokenEnv, chatId } = p.telegram!; const token = this.env[tokenEnv]!;
+    const { tokenEnv, chatId } = p.telegram!; const token = this.secret(tokenEnv)!;
     const stop = new AbortController();
     const target = this.api.target(token, chatId);
     const notifier = new OwnerNotifier(this.team, target, this.publicUrl, 3000, { only: (id) => id === p.id, full: true });
-    this.running.set(p.id, { key: key(p), stop, notifier });
+    this.running.set(p.id, { key: key(p, token), stop, notifier });
     void this.listen(p.id, token, chatId, target, stop.signal);
   }
   private drop(id: string) { const r = this.running.get(id); if (!r) return; r.stop.abort(); r.notifier.close(); this.running.delete(id); }
@@ -97,4 +97,5 @@ export class ProjectBots {
   }
 }
 
-const key = (p: Project) => `${p.telegram!.tokenEnv}:${p.telegram!.chatId}`;
+/** What a running bot depends on: a changed token or chat restarts it. */
+const key = (p: Project, token: string) => `${p.telegram!.tokenEnv}:${p.telegram!.chatId}:${token}`;
