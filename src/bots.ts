@@ -6,17 +6,26 @@ import { OwnerNotifier, TelegramTarget, type NotifyTarget } from './notify.js';
 export interface BotApi {
   updates(token: string, offset: number, timeoutSec: number, signal: AbortSignal): Promise<BotUpdate[]>;
   target(token: string, chatId: string): NotifyTarget;
+  /** The bot's own @username, for telling an agent where to look. */
+  username(token: string): Promise<string | null>;
 }
-export interface BotUpdate { updateId: number; chatId: string; text: string | null }
+/** A message the bot got. `voice`: a voice or round video message, with its length in seconds and when it was sent. */
+export interface BotUpdate { updateId: number; chatId: string; text: string | null; voice?: { seconds: number; at: string } | null }
 
 export const telegramApi: BotApi = {
   async updates(token, offset, timeoutSec, signal) {
     const r = await fetch(`https://api.telegram.org/bot${token}/getUpdates?offset=${offset}&timeout=${timeoutSec}&allowed_updates=%5B%22message%22%5D`, { signal });
     if (!r.ok) throw new Error(`telegram: ${r.status} ${(await r.text()).slice(0, 200)}`);
-    const body = await r.json() as { result?: { update_id: number; message?: { chat?: { id?: number }; text?: string; caption?: string } }[] };
-    return (body.result ?? []).map((u) => ({ updateId: u.update_id, chatId: String(u.message?.chat?.id ?? ''), text: u.message?.text ?? u.message?.caption ?? null }));
+    const body = await r.json() as { result?: { update_id: number; message?: { chat?: { id?: number }; date?: number; text?: string; caption?: string; voice?: { duration?: number }; video_note?: { duration?: number } } }[] };
+    return (body.result ?? []).map((u) => {
+      const m = u.message; const v = m?.voice ?? m?.video_note;
+      return { updateId: u.update_id, chatId: String(m?.chat?.id ?? ''), text: m?.text ?? m?.caption ?? null, voice: v ? { seconds: v.duration ?? 0, at: new Date((m?.date ?? 0) * 1000).toISOString() } : null };
+    });
   },
   target: (token, chatId) => new TelegramTarget(token, chatId),
+  async username(token) {
+    try { const r = await fetch(`https://api.telegram.org/bot${token}/getMe`); const b = await r.json() as { result?: { username?: string } }; return b.result?.username ?? null; } catch { return null; }
+  },
 };
 
 /**
@@ -72,7 +81,7 @@ export class ProjectBots {
         for (const u of updates) {
           this.team.db.setSetting(offsetKey, String(u.updateId + 1));
           if (u.chatId !== chatId) continue;   // somebody else found the bot
-          await this.take(projectId, u.text, target);
+          await this.take(projectId, u, token, target);
         }
       } catch (e) {
         if (signal.aborted) return;
@@ -83,12 +92,19 @@ export class ProjectBots {
     }
   }
 
-  private async take(projectId: string, text: string | null, target: NotifyTarget) {
+  private async take(projectId: string, u: BotUpdate, token: string, target: NotifyTarget) {
     const say = (t: string) => target.send(t).catch(() => {});
-    if (!text?.trim()) { await say('Пока понимаю только текст: напиши, пожалуйста, словами.'); return; }
     const head = this.head(projectId);
     if (!head) { await say('В этом проекте нет агентов: сообщение некому передать.'); return; }
-    this.team.ownerNote(head.id, text.trim(), null, 'telegram');
+    if (u.voice) {
+      // the bot cannot hear; an agent that reads the owner's own chats (with Telegram's own transcription) can find it there
+      const bot = await this.api.username(token);
+      const note = `[Голосовое сообщение владельца, ${u.voice.seconds} с, отправлено ${u.voice.at}, в его чате с ботом${bot ? ` @${bot}` : ''}.] Если можешь читать чаты владельца, найди его там и расшифруй, потом действуй по нему. Если не можешь, попроси владельца написать текстом.${u.text?.trim() ? ` Подпись: ${u.text.trim()}` : ''}`;
+      this.team.ownerNote(head.id, note, null, 'telegram');
+      return;
+    }
+    if (!u.text?.trim()) { await say('Пока понимаю только текст и голосовые: напиши, пожалуйста, словами.'); return; }
+    this.team.ownerNote(head.id, u.text.trim(), null, 'telegram');
   }
 
   /** Whom the owner's word in the project's chat goes to: the agent nobody in the team is above, the earliest one. */

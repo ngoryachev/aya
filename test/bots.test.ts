@@ -15,6 +15,7 @@ function fakeApi() {
       return queue.splice(0).filter((u) => u.updateId >= offset);
     },
     target: (token, chat) => ({ send: async (text) => { sent.push({ token, chat, text }); } }),
+    username: async () => 'own_bot',
   };
   return { api, queue, sent, offsets };
 }
@@ -32,15 +33,17 @@ describe('a project\'s own Telegram bot', () => {
     expect(bots.hasBot(own.id)).toBe(true); expect(bots.hasBot(work.id)).toBe(false);
     const rita = c.team.agents(own.id).find((a) => a.alias === 'Рита')!;
 
-    t.queue.push({ updateId: 7, chatId: '42', text: 'Напомни про врача в пятницу' }, { updateId: 8, chatId: '999', text: 'я чужой' }, { updateId: 9, chatId: '42', text: null });
+    t.queue.push({ updateId: 7, chatId: '42', text: 'Напомни про врача в пятницу' }, { updateId: 8, chatId: '999', text: 'я чужой' }, { updateId: 9, chatId: '42', text: null }, { updateId: 10, chatId: '42', text: null, voice: { seconds: 7, at: '2026-12-06T08:00:00.000Z' } });
     await tick();
     const notes = c.team.db.all<{ agentId: string; reason: string; payload: { text: string; via?: string } }>('wakeups', "reason = 'owner_note'");
-    expect(notes).toHaveLength(1);
+    expect(notes).toHaveLength(2);
     expect(notes[0]).toMatchObject({ agentId: rita.id, payload: { text: 'Напомни про врача в пятницу', via: 'telegram' } });
-    expect(t.sent.map((s) => s.text)).toContain('Пока понимаю только текст: напиши, пожалуйста, словами.');
+    // a voice message: the head agent is told where to find it, to hear it with the tools it has
+    expect(notes[1]!.payload.text).toContain('Голосовое сообщение владельца, 7 с, отправлено 2026-12-06T08:00:00.000Z, в его чате с ботом @own_bot');
+    expect(t.sent.map((s) => s.text)).toContain('Пока понимаю только текст и голосовые: напиши, пожалуйста, словами.');
     expect(t.sent.map((s) => s.text)).toContain('Рита: ход: owner_note');   // the fake turn's answer came back to the chat
     expect(t.sent.every((s) => s.token === 'tok' && s.chat === '42')).toBe(true);
-    expect(c.team.db.setting(`bot.offset.${own.id}`)).toBe('10');   // read updates are not read again
+    expect(c.team.db.setting(`bot.offset.${own.id}`)).toBe('11');   // read updates are not read again
 
     // the answer and a report come whole to the project's chat, not to the common one
     const sentBefore = t.sent.length;
