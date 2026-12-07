@@ -179,6 +179,8 @@ describe('the goal schedule', () => {
     const { team, project, pm, goal } = setup();
     const mine = () => team.schedules.list(project.id).filter((s) => s.title === GOAL_SCHEDULE_TITLE);
     expect(mine()).toEqual([expect.objectContaining({ agentId: pm.id, text: GOAL_SCHEDULE_TEXT, everyMinutes: 90, minMinutes: 30, hours: '09:00-19:00', days: [1, 2, 3, 4, 5], enabled: true })]);
+    // the system keeps it, not the owner: it is not counted among the owner's actions
+    expect(team.events({ projectId: project.id }).filter((e) => e.type === 'schedule.created').map((e) => e.actorKind)).toEqual(['system']);
     const second = team.goals.create({ projectId: project.id, title: 'Вторая', doneCriterion: '…' }, OWNER);
     expect(mine()).toHaveLength(1);
     // the owner changes it by hand and switches it off: another goal does not undo that
@@ -191,6 +193,7 @@ describe('the goal schedule', () => {
     expect(mine()[0]!.enabled).toBe(true);
     team.goals.update(third.id, { status: 'achieved' }, OWNER);
     expect(mine()[0]!.enabled).toBe(false);
+    expect(team.events({ projectId: project.id }).filter((e) => e.type === 'schedule.updated').at(-1)!.actorKind).toBe('system');
     team.goals.create({ projectId: project.id, title: 'Четвёртая', doneCriterion: '…' }, OWNER);
     expect(mine()).toEqual([expect.objectContaining({ enabled: true, everyMinutes: 120, text: 'своё поручение' }) as Schedule]);
   });

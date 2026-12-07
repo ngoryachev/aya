@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { newId, now } from './db.js';
-import { TeamError, type Actor, type Team } from './team.js';
+import { SYSTEM, TeamError, type Actor, type Team } from './team.js';
 import type {
   Agent, Decision, Gap, Goal, GoalCounts, GoalLayout, GoalLayoutItem, GoalStatus, GoalWidget, Message, Package, Persona, Schedule, Task,
   WidgetAssembly, WidgetBlocker, WidgetItem, WidgetState, WidgetTask,
@@ -18,7 +18,8 @@ const chars = (s: string) => [...s];
 export const shortLabel = (s: string): string => { const c = chars(s.replace(/\s+/g, ' ').trim()); return c.length <= LABEL_MAX ? c.join('') : `${c.slice(0, LABEL_MAX - 1).join('').trimEnd()}…`; };
 export function checkLabel(s: string) { if (chars(s).length > LABEL_MAX) throw new TeamError(`метка «${s}» длиннее ${LABEL_MAX} символов: сократи её`); }
 
-const label = z.string().min(1).max(LABEL_MAX, `сократи метку до ${LABEL_MAX} символов`);
+// counted in characters, as checkLabel counts them, not in UTF-16 units
+const label = z.string().min(1).refine((s) => chars(s).length <= LABEL_MAX, `сократи метку до ${LABEL_MAX} символов`);
 /** The PM's layout of a goal's widget, as an agent hands it in: the whole of it at once. */
 export const layoutSchema = z.object({
   tracks: z.array(z.object({
@@ -104,8 +105,8 @@ export class Goals {
     if ((before > 0) === (after > 0)) return;
     const pm = this.team.pm(projectId); if (!pm) return;
     const s = this.team.db.one<Schedule>('schedules', 'project_id = ? AND agent_id = ? AND title = ?', projectId, pm.id, GOAL_SCHEDULE_TITLE);
-    if (after > 0 && !s) this.team.schedules.create({ agentId: pm.id, title: GOAL_SCHEDULE_TITLE, text: GOAL_SCHEDULE_TEXT, everyMinutes: 90, minMinutes: 30, hours: '09:00-19:00', days: [1, 2, 3, 4, 5] });
-    else if (s && s.enabled !== after > 0) this.team.schedules.update(s.id, { enabled: after > 0 });
+    if (after > 0 && !s) this.team.schedules.create({ agentId: pm.id, title: GOAL_SCHEDULE_TITLE, text: GOAL_SCHEDULE_TEXT, everyMinutes: 90, minMinutes: 30, hours: '09:00-19:00', days: [1, 2, 3, 4, 5] }, new Date(), SYSTEM);
+    else if (s && s.enabled !== after > 0) this.team.schedules.update(s.id, { enabled: after > 0 }, new Date(), SYSTEM);
   }
 
   /** The goal a task works towards: its own, else the nearest parent's. */

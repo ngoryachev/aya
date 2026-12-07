@@ -98,7 +98,7 @@ function render() {
   $('#nav').replaceChildren(h('div', { class: 'brand' }, 'aya'), ...PAGES.map(([id, title]) => h('a', { href: `#${id}`, class: route === id ? 'on' : '' }, title, att[id] ? h('span', { class: 'badge' }, att[id]) : null)));
   const p = S.projects.find((x) => x.id === S.projectId);
   $('#top').replaceChildren(
-    S.projects.length ? h('select', { onchange: (e) => { localStorage.setItem('aya.project', e.target.value); load(true); } }, S.projects.map((x) => h('option', { value: x.id, selected: x.id === S.projectId }, x.name))) : h('span', { class: 'muted' }, 'Проектов пока нет'),
+    S.projects.length ? h('select', { onchange: (e) => { localStorage.setItem('aya.project', e.target.value); if (routeArg) location.hash = '#overview'; load(true); } }, S.projects.map((x) => h('option', { value: x.id, selected: x.id === S.projectId }, x.name))) : h('span', { class: 'muted' }, 'Проектов пока нет'),
     p ? h('span', { class: `chip ${p.status === 'active' ? 'ok' : 'warn'}` }, p.status === 'active' ? 'идёт' : 'на паузе') : null,
     p ? h('button', { onclick: () => act('PATCH', `/projects/${p.id}`, { status: p.status === 'active' ? 'paused' : 'active' }) }, p.status === 'active' ? 'Пауза' : 'Возобновить') : null,
     h('span', { class: 'spacer' }),
@@ -427,7 +427,7 @@ function blockerBox(b) {
   if (b.type === 'gap') body.push(h('div', {}, b.label), h('div', { class: 'small' }, `Не хватает: ${b.needed}`), h('button', { onclick: () => { const n = prompt('Что добавлено? Агенты это прочитают (можно пусто)'); if (n !== null) act('POST', `/gaps/${b.gapId}/close`, { note: n.trim() || undefined }, 'Закрыто'); } }, 'Добавил, закрыть'));
   if (b.type === 'external') body.push(h('div', { class: 'gw-ext' }, h('b', {}, b.who), ': ', b.label), b.note ? h('div', { class: 'small muted' }, b.note) : null);
   return h('div', { class: `gw-blk gw-b-${b.type}${b.owner ? ' gw-owner' : ''}${b.done ? ' gw-done' : ''}` },
-    h('div', { class: 'gw-blk-head' }, h('span', { 'aria-hidden': 'true' }, emoji), ` ${b.type === 'external' && b.done ? 'сделано' : kind}`, b.owner ? h('span', { class: 'chip bad' }, 'ждёт тебя') : null), body);
+    h('div', { class: 'gw-blk-head' }, h('span', { 'aria-hidden': 'true' }, emoji), ` ${b.type === 'external' && b.done ? 'сделано' : b.type === 'decision' && !b.owner ? 'ждёт решения' : kind}`, b.owner ? h('span', { class: 'chip bad' }, 'ждёт тебя') : null), body);
 }
 
 // ------------------------------------------------------------------ cards
