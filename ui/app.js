@@ -477,7 +477,13 @@ function decisionCard(d, mode) {
       ...body, d.chosenComment ? h('p', { class: 'small' }, h('b', {}, 'Комментарий: '), d.chosenComment) : null, reinforcementLine(d), d.status === 'resolved' ? overrideForm(d, 'Изменить решение') : null);
   }
   if (mode === 'review') {
-    return h('div', { class: 'card attn' }, ...body, h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'primary', onclick: () => act('POST', `/decisions/${d.id}/review`, { ok: true }, 'Отмечено') }, 'Согласен'), h('span', { class: 'muted small' }, 'или измени:')), overrideForm(d, 'Изменить решение'));
+    // agreeing and handing the whole class over: what the agent's role decides of this class here, it decides without review from now on
+    const who = agent(d.agentId); const r = who ? role(who.roleId) : null;
+    const handOver = d.classifiedBy === 'autonomy' && d.reversible && r ? h('button', {
+      title: `Ступень 3 для роли «${r.title}» и класса «${S.classes[d.klass]}» в этом проекте: решает сам, тебе приходит только случайная выборка. Вернуть можно на странице «Автономия». Необратимые решения по-прежнему идут к тебе.`,
+      onclick: async () => { if (!confirm(`Дальше решения класса «${S.classes[d.klass]}» роль «${r.title}» (${who.alias}) принимает без твоей проверки. Согласен?`)) return; await api('POST', `/decisions/${d.id}/review`, { ok: true }); await act('POST', '/autonomy', { roleId: r.id, klass: d.klass, level: 3, projectId: S.projectId }, `«${S.classes[d.klass]}»: ${who.alias} решает без проверки`); },
+    }, `Согласен, дальше «${S.classes[d.klass]}» ${who.alias} решает без проверки`) : null;
+    return h('div', { class: 'card attn' }, ...body, h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'primary', onclick: () => act('POST', `/decisions/${d.id}/review`, { ok: true }, 'Отмечено') }, 'Согласен'), handOver, h('span', { class: 'muted small' }, 'или измени:')), overrideForm(d, 'Изменить решение'));
   }
   if (mode === 'await') {
     const mine = d.decider?.kind === 'owner';
