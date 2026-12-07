@@ -1,7 +1,7 @@
 import { createSdkMcpServer, query, tool } from '@anthropic-ai/claude-agent-sdk';
 import type { McpStdioServerConfig, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { RoleMcpServer } from './types.js';
-import { callTool } from './tools.js';
+import { callTool, WEB_TOOLS } from './tools.js';
 import type { AgentRunner, RunResult, RunSpec } from './runtime.js';
 
 const BLOCKED = ['Bash', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'WebFetch', 'WebSearch', 'Agent', 'Task', 'AskUserQuestion', 'TodoWrite'];
@@ -69,7 +69,9 @@ export class SdkRunner implements AgentRunner {
 
     const ws = spec.workspace ?? null;
     const outside = roleServers(spec.role.mcp ?? [], (n) => spec.ctx.team.secret(n));
-    const builtIn = ws ? [...SHELL, ...(ws.write ? EDIT : [])] : SEALED.tools;
+    // web reading only for a role the owner gave it to
+    const web = (spec.role.tools ?? []).filter((t) => WEB_TOOLS.includes(t));
+    const builtIn = [...(ws ? [...SHELL, ...(ws.write ? EDIT : [])] : SEALED.tools), ...web];
     const result: RunResult = { sessionId: spec.resume, costUsd: 0, turns: 0, text: '' };
     try {
       const q = query({
