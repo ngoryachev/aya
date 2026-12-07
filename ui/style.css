@@ -1,11 +1,14 @@
 :root {
   --bg: #f6f6f3; --panel: #ffffff; --line: #e3e2dc; --text: #1d1d1b; --muted: #6d6c66; --accent: #2f5fd0; --accent-soft: #e8eefc;
   --ok: #1f7a4a; --ok-soft: #e3f3ea; --warn: #9a6200; --warn-soft: #fbf0d9; --bad: #b3261e; --bad-soft: #fbe6e4; --chip: #eeede8;
+  /* blockers of the goal widget: each kind its own border and background, besides its emoji */
+  --b-decision: #6f3fd0; --b-decision-soft: #f0e9fd; --b-gap: #0e7a72; --b-gap-soft: #ddf2ef; --b-external: #7a6450; --b-external-soft: #f1ece6;
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
   :root { --bg: #17171a; --panel: #202024; --line: #33333a; --text: #ececf0; --muted: #9a9aa5; --accent: #8aa9ff; --accent-soft: #26304d;
-    --ok: #6fcf97; --ok-soft: #1d3327; --warn: #e5b454; --warn-soft: #3a2f17; --bad: #f28b82; --bad-soft: #3d201e; --chip: #2c2c32; color-scheme: dark; }
+    --ok: #6fcf97; --ok-soft: #1d3327; --warn: #e5b454; --warn-soft: #3a2f17; --bad: #f28b82; --bad-soft: #3d201e; --chip: #2c2c32; color-scheme: dark;
+    --b-decision: #b9a0f5; --b-decision-soft: #2b2340; --b-gap: #6fd3c8; --b-gap-soft: #173330; --b-external: #cdb59c; --b-external-soft: #332b23; }
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; }
@@ -47,7 +50,7 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 @media (prefers-color-scheme: dark) { button.primary { color: #10131c; } }
 button.danger { color: var(--bad); }
 button.link { border: none; background: none; padding: 0; color: var(--accent); }
-select, input[type=text], input[type=number], textarea { background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 5px 8px; max-width: 100%; }
+select, input[type=text], input[type=number], input[type=date], textarea { background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 5px 8px; max-width: 100%; }
 textarea { width: 100%; min-height: 76px; resize: vertical; }
 input[type=text].wide { width: 100%; }
 label { font-size: 12.5px; color: var(--muted); display: block; margin: 8px 0 3px; }
@@ -86,3 +89,45 @@ details > summary { cursor: pointer; color: var(--accent); margin: 6px 0; }
 body.acting { cursor: progress; }
 body.acting button { pointer-events: none; opacity: .5; }
 body.acting::after { content: 'Выполняется…'; position: fixed; right: 16px; bottom: 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 7px; padding: 6px 12px; z-index: 50; }
+
+/* goals: overview cards and the progress-to-goal widget */
+.goal-card { display: block; text-decoration: none; color: inherit; }
+.goal-card:hover { border-color: var(--muted); }
+.goal-card b.bad { color: var(--bad); }
+.bar { height: 6px; background: var(--chip); border-radius: 3px; overflow: hidden; margin-top: 8px; }
+.bar > div { height: 100%; background: var(--ok); }
+.gw { display: flex; flex-direction: column; gap: 10px; }
+.gw-cap { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 8px 14px; text-align: center; }
+.gw-start { font-weight: 600; color: var(--muted); }
+.gw-goal { border: 2px solid var(--ok); background: var(--ok-soft); }
+.gw-title { font-size: 11.5px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.gw-tracks { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 6px; align-items: stretch; -webkit-overflow-scrolling: touch; }
+.gw-track { flex: 1 0 180px; min-width: 180px; display: flex; flex-direction: column; gap: 6px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 8px; }
+.gw-assembly { display: flex; flex-direction: column; gap: 6px; background: var(--panel); border: 1px dashed var(--muted); border-radius: 10px; padding: 8px; }
+.gw-asm { max-width: 360px; }
+.gw-line { display: flex; gap: 6px; align-items: center; width: 100%; padding: 4px 8px; border-radius: 7px; border: 1px solid var(--line); background: var(--bg); color: var(--text); text-decoration: none; text-align: left; white-space: nowrap; font: inherit; cursor: pointer; }
+.gw-line:hover { border-color: var(--muted); }
+.gw-icon { flex: none; width: 1.3em; text-align: center; }
+.gw-label { overflow: hidden; text-overflow: ellipsis; }
+.gw-accepted .gw-label { text-decoration: line-through; color: var(--muted); }
+.gw-accepted .gw-icon { color: var(--ok); }
+.gw-run .gw-label { text-decoration: none; }
+.gw-in_progress { border-color: var(--accent); } .gw-in_progress .gw-icon { color: var(--accent); }
+.gw-check { border-color: var(--warn); }
+.gw-blocked { border-color: var(--bad); } .gw-blocked .gw-icon { color: var(--bad); }
+.gw-paused { border-style: dashed; } .gw-paused .gw-label { color: var(--muted); font-style: italic; }
+.gw-pop { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 6px 8px; margin-top: 4px; }
+.gw-blk { border: 1px solid; border-left-width: 4px; border-radius: 8px; padding: 6px 8px; font-size: 12.5px; white-space: normal; word-break: break-word; display: flex; flex-direction: column; gap: 3px; }
+.gw-blk-head { font-weight: 600; display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+.gw-blk .quote { margin: 2px 0; max-height: 7.5em; overflow: auto; }
+.gw-blk textarea { min-height: 54px; }
+.gw-blk .row { gap: 4px; } .gw-blk button { padding: 2px 8px; font-size: 12px; align-self: flex-start; }
+.gw-owner { box-shadow: 0 0 0 1px var(--bad); }
+.gw-b-decision { background: var(--b-decision-soft); border-color: var(--b-decision); }
+.gw-b-approval { background: var(--accent-soft); border-color: var(--accent); }
+.gw-b-reply { background: var(--warn-soft); border-color: var(--warn); border-style: dotted; border-left-style: solid; }
+.gw-b-blocked { background: var(--bad-soft); border-color: var(--bad); }
+.gw-b-gap { background: var(--b-gap-soft); border-color: var(--b-gap); }
+.gw-b-external { background: var(--b-external-soft); border-color: var(--b-external); border-style: dashed; border-left-style: solid; }
+.gw-done { opacity: .6; } .gw-done .gw-ext { text-decoration: line-through; }
+@media (max-width: 760px) { .gw-track { flex-basis: 160px; min-width: 160px; } }

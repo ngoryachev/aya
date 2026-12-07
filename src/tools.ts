@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { newId, now } from './db.js';
-import { CLASS_TITLES, DECISION_CLASSES, TASK_STATUSES, type Agent, type Decider, type Decision, type Package, type Task } from './types.js';
+import { CLASS_TITLES, DECISION_CLASSES, TASK_STATUSES, type Agent, type Decider, type Decision, type Package, type Task, type WidgetBlocker, type WidgetItem, type WidgetTask } from './types.js';
 import { TeamError, type Actor, type Team } from './team.js';
+import { layoutSchema } from './goals.js';
 
 export interface ToolCtx { team: Team; agent: Agent }
 export interface ToolDef {
@@ -35,6 +36,7 @@ function taskView(team: Team, t: Task) {
     id: t.id, title: t.title, status: t.status, ready: team.isReady(t), assignee: t.assigneeId ? team.agent(t.assigneeId).alias : null, priority: t.priority,
     parent: t.parentId, depends_on: team.deps(t.id), external_key: t.externalKey, executor: t.executorRef ? { ref: t.executorRef, status: t.executorStatus } : null,
     pr_url: t.prUrl, repo: t.repo ?? undefined, base_branch: t.workBase ?? undefined, merged: t.merged || undefined, branch: t.branch ?? undefined, stacked_on: t.baseTaskId ?? undefined, base_moved: t.staleBase || undefined, intake: t.intake, package: t.packageId, taken_over_by_owner: t.takenOver || undefined,
+    goal: team.goals.goalOf(t) ?? undefined, paused: t.pausedReason ?? undefined,
   };
 }
 
@@ -72,8 +74,8 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'task_create', description: 'Создать задачу или подзадачу. depends_on: задачи, которые должны быть сделаны раньше. Описание должно быть самодостаточным: по нему будет работать другой агент.',
-    schema: { title: z.string(), description: z.string(), parent_id: z.string().optional(), depends_on: z.array(z.string()).optional(), assignee: z.string().optional().describe('Псевдоним агента; обычно назначает техлид'), external_key: z.string().optional().describe('Ключ задачи в трекере компании, если эта задача её отражает'), base_branch: z.string().optional().describe('Ветка, от которой делается работа и в которую она сливается, если это не ветка проекта: например develop или релизная ветка'), priority: z.number().int().optional().describe('Больше = раньше') },
-    handler: ({ team, agent }, a) => taskView(team, team.createTask({ projectId: agent.projectId, title: a.title, description: a.description, parentId: a.parent_id, dependsOn: a.depends_on, assigneeId: a.assignee ? team.agentByAlias(agent.projectId, a.assignee).id : null, externalKey: a.external_key, priority: a.priority, workBase: a.base_branch }, { kind: 'agent', id: agent.id })),
+    schema: { title: z.string(), description: z.string(), parent_id: z.string().optional(), depends_on: z.array(z.string()).optional(), assignee: z.string().optional().describe('Псевдоним агента; обычно назначает техлид'), external_key: z.string().optional().describe('Ключ задачи в трекере компании, если эта задача её отражает'), base_branch: z.string().optional().describe('Ветка, от которой делается работа и в которую она сливается, если это не ветка проекта: например develop или релизная ветка'), priority: z.number().int().optional().describe('Больше = раньше'), goal_id: z.string().optional().describe('Цель, к которой ведёт задача (goal_list). Подзадача без своей цели относится к цели родителя') },
+    handler: ({ team, agent }, a) => taskView(team, team.createTask({ projectId: agent.projectId, title: a.title, description: a.description, parentId: a.parent_id, dependsOn: a.depends_on, assigneeId: a.assignee ? team.agentByAlias(agent.projectId, a.assignee).id : null, externalKey: a.external_key, priority: a.priority, workBase: a.base_branch, goalId: a.goal_id || null }, { kind: 'agent', id: agent.id })),
   },
   {
     name: 'task_assign', description: 'Назначить задачу агенту (кто и как делает, решает техлид).',
@@ -82,11 +84,12 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'task_update', description: 'Изменить задачу: статус (open, in_progress, blocked), приоритет, описание. Статусы verify и done ставит система и приёмка, obsolete — через task_mark_obsolete.',
-    schema: { task_id: z.string(), status: z.enum(['open', 'in_progress', 'blocked']).optional(), note: z.string().optional().describe('Почему меняется статус'), priority: z.number().int().optional(), description: z.string().optional(), title: z.string().optional(), base_branch: z.string().optional().describe('Ветка, от которой делается работа и в которую она сливается, если это не ветка проекта') },
+    schema: { task_id: z.string(), status: z.enum(['open', 'in_progress', 'blocked']).optional(), note: z.string().optional().describe('Почему меняется статус'), priority: z.number().int().optional(), description: z.string().optional(), title: z.string().optional(), base_branch: z.string().optional().describe('Ветка, от которой делается работа и в которую она сливается, если это не ветка проекта'), goal_id: z.string().optional().describe('Привязать задачу к цели; пустая строка отвязывает'), paused_reason: z.string().optional().describe('Пауза владельца с причиной; пустая строка снимает. Только по слову владельца: сам задачу на паузу не ставь и паузу не снимай') },
     handler: (ctx, a) => {
       const { team } = ctx; const t = team.task(a.task_id);
       if (t.takenOver) throw new TeamError('задачу забрал владелец, не трогай её');
-      if (a.priority !== undefined || a.description !== undefined || a.title !== undefined || a.base_branch !== undefined) team.updateTask(t.id, { priority: a.priority, description: a.description, title: a.title, ...(a.base_branch !== undefined ? { workBase: a.base_branch.trim() || null } : {}) }, actorOf(ctx));
+      if (a.priority !== undefined || a.description !== undefined || a.title !== undefined || a.base_branch !== undefined || a.goal_id !== undefined) team.updateTask(t.id, { priority: a.priority, description: a.description, title: a.title, ...(a.base_branch !== undefined ? { workBase: a.base_branch.trim() || null } : {}), ...(a.goal_id !== undefined ? { goalId: a.goal_id.trim() || null } : {}) }, actorOf(ctx));
+      if (a.paused_reason !== undefined) team.setPause(t.id, a.paused_reason, actorOf(ctx));
       if (a.status) team.setTaskStatus(t.id, a.status, actorOf(ctx), a.note);
       return taskView(team, team.task(t.id));
     },
@@ -422,12 +425,46 @@ export const TOOLS: ToolDef[] = [
       return a.passed ? 'Задачи пакета закрыты.' : 'Заведи задачи на дефекты через task_create.';
     },
   },
+  {
+    name: 'goal_list', description: 'Цели проекта: критерий готовности, срок, статус и счётчики виджета (принято из всех, блокеров, из них ждут владельца).',
+    schema: {},
+    handler: ({ team, agent }) => { const counts = team.goals.summaries(agent.projectId); return team.goals.list(agent.projectId).map((g) => ({ id: g.id, title: g.title, done_criterion: g.doneCriterion, due_date: g.dueDate, status: g.status, ...counts.get(g.id) })); },
+  },
+  {
+    name: 'goal_create', description: 'Завести цель проекта: что должно получиться и как понять, что получилось. Задачи цели привязывай к ней (goal_id в task_create или task_update).',
+    schema: { title: z.string().min(1), done_criterion: z.string().min(1).describe('Проверяемый критерий: когда цель достигнута'), due_date: z.string().optional().describe('Срок, дата вида 2026-12-31') },
+    handler: (ctx, a) => { const g = ctx.team.goals.create({ projectId: ctx.agent.projectId, title: a.title, doneCriterion: a.done_criterion, dueDate: a.due_date }, actorOf(ctx)); return { goal_id: g.id, title: g.title }; },
+  },
+  {
+    name: 'goal_layout_set', description: `Задать раскладку виджета цели целиком: треки (колонки от «Начало» к «Цель») с задачами, внешней работой других людей (kind=external, ставь в трек перед тем, что она держит, holds) и закреплёнными блокерами (kind=blocker), плюс сборочные задачи (assembly), которые зависят от задач из разных треков. Каждая задача цели — в одном месте. Метки короткие, не длиннее 25 символов: длинную виджет не примет. Задачи, которых нет в раскладке, виджет расставит сам по зависимостям.`,
+    schema: { goal_id: z.string(), layout: layoutSchema },
+    handler: (ctx, a) => { const g = ctx.team.goals.ofProject(a.goal_id, ctx.agent.projectId); ctx.team.goals.setLayout(g.id, a.layout, actorOf(ctx)); return compactWidget(ctx.team, g.id); },
+  },
+  {
+    name: 'goal_widget_get', description: 'Виджет цели, как его видит владелец: треки с задачами и их состояниями, блокеры перед задачами, которые они держат, сборочные задачи и счётчики.',
+    schema: { goal_id: z.string() },
+    handler: (ctx, a) => compactWidget(ctx.team, ctx.team.goals.ofProject(a.goal_id, ctx.agent.projectId).id),
+  },
 ];
 
-const COMMON = ['gap_report', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
+/** The widget as an agent reads it: one short line per item. */
+function compactWidget(team: Team, goalId: string) {
+  const w = team.goals.widget(goalId);
+  const blocker = (b: WidgetBlocker) => ({ blocker: b.type, holds: b.holds ?? undefined, label: b.label, waits_owner: b.owner || undefined, note: b.note ?? undefined, who: b.who, since: b.since ?? undefined, decision_id: b.decisionId, message_id: b.messageId, gap_id: b.gapId, external_id: b.externalId, done: b.done || undefined });
+  const task = (t: WidgetTask) => ({ task_id: t.taskId, label: t.label, state: t.state, paused: t.paused ?? undefined });
+  const item = (x: WidgetItem) => (x.kind === 'task' ? task(x) : x.kind === 'blocker' ? blocker(x) : { accepted: x.items.map(task) });
+  return {
+    goal: { id: w.goal.id, title: w.goal.title, done_criterion: w.goal.doneCriterion, due_date: w.goal.dueDate, status: w.goal.status, layout_by: w.goal.layoutBy ?? 'авто', layout_at: w.goal.layoutAt ?? undefined },
+    tracks: w.tracks.map((tr) => ({ title: tr.title ?? undefined, items: tr.items.map(item) })),
+    assembly: w.assembly.map((x) => (x.kind === 'blocker' ? blocker(x) : { ...task(x), waits: x.waits })),
+    counts: w.counts,
+  };
+}
+
+const COMMON = ['goal_list', 'goal_widget_get', 'gap_report', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
-  pm: [...COMMON, 'person_propose', 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],
+  pm: [...COMMON, 'goal_create', 'goal_layout_set', 'person_propose', 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],
   techlead: [...COMMON, 'task_create', 'task_assign', 'task_update', 'checkpoint_get', 'checkpoint_answer', 'decision_decide', 'executor_status', 'executor_say', 'executor_update', 'pr_land', 'task_land', 'task_accept', 'review_mark', 'review_request'],
   architect: [...COMMON, 'task_create', 'decision_decide'],
   tester: [...COMMON, 'task_accept'],

@@ -9,6 +9,7 @@ import { Gateway } from './gateway.js';
 import { ExecutorSync, type Executor } from './executor.js';
 import { Schedules } from './schedules.js';
 import { KnowledgeBase } from './knowledge.js';
+import { Goals } from './goals.js';
 
 export class TeamError extends Error { constructor(message: string, public status = 400) { super(message); } }
 
@@ -41,6 +42,7 @@ export class Team {
   readonly exec: ExecutorSync;
   readonly schedules: Schedules;
   readonly knowledge: KnowledgeBase;
+  readonly goals: Goals;
   readonly auditRate: number;
   readonly random: () => number;
   private listeners = new Set<(e: TeamEvent) => void>();
@@ -55,6 +57,7 @@ export class Team {
     this.exec = new ExecutorSync(this, opts.executors ?? {});
     this.schedules = new Schedules(this);
     this.knowledge = new KnowledgeBase(this);
+    this.goals = new Goals(this);
   }
 
   // ------------------------------------------------------------------ events
@@ -192,15 +195,16 @@ export class Team {
     return pending.find((top) => { const ids = chain(top); return pending.every((p) => ids.has(p.id)); });
   }
 
-  createTask(input: { projectId: string; title: string; description?: string; parentId?: string | null; dependsOn?: string[]; assigneeId?: string | null; externalKey?: string | null; externalUrl?: string | null; priority?: number; workBase?: string | null }, by: Actor): Task {
+  createTask(input: { projectId: string; title: string; description?: string; parentId?: string | null; dependsOn?: string[]; assigneeId?: string | null; externalKey?: string | null; externalUrl?: string | null; priority?: number; workBase?: string | null; goalId?: string | null }, by: Actor): Task {
     const p = this.project(input.projectId);
     if (input.parentId) this.task(input.parentId);
+    if (input.goalId) this.goals.ofProject(input.goalId, p.id);
     for (const d of input.dependsOn ?? []) this.task(d);
     const t: Task = {
       id: newId('t'), projectId: p.id, parentId: input.parentId ?? null, title: input.title.trim(), description: input.description ?? '',
       status: 'open', assigneeId: null, createdBy: by.kind === 'agent' ? by.id! : by.kind, priority: input.priority ?? 0,
       externalKey: input.externalKey ?? null, externalUrl: input.externalUrl ?? null, intake: null, executorRef: null, executorStatus: null, prUrl: null, repo: null, workBase: input.workBase?.trim() || null,
-      obsoleteReason: null, packageId: null, takenOver: false, branch: null, baseTaskId: null, staleBase: false, merged: false, createdAt: now(), updatedAt: now(),
+      obsoleteReason: null, packageId: null, takenOver: false, branch: null, baseTaskId: null, staleBase: false, merged: false, goalId: input.goalId || null, pausedReason: null, createdAt: now(), updatedAt: now(),
     };
     if (!t.title) throw new TeamError('у задачи должен быть заголовок');
     this.db.insert('tasks', t);
@@ -235,10 +239,23 @@ export class Team {
     return this.task(t.id);
   }
 
-  updateTask(taskId: string, patch: { title?: string; description?: string; priority?: number; externalKey?: string | null; externalUrl?: string | null; prUrl?: string | null; workBase?: string | null }, by: Actor): Task {
+  updateTask(taskId: string, patch: { title?: string; description?: string; priority?: number; externalKey?: string | null; externalUrl?: string | null; prUrl?: string | null; workBase?: string | null; goalId?: string | null }, by: Actor): Task {
     const t = this.task(taskId);
+    if (patch.goalId) this.goals.ofProject(patch.goalId, t.projectId);
     this.db.update('tasks', t.id, { ...patch, updatedAt: now() });
     this.emit({ type: 'task.updated', projectId: t.projectId, actor: by, taskId: t.id, summary: `«${t.title}»: ${Object.keys(patch).join(', ')}`, payload: patch });
+    return this.task(t.id);
+  }
+
+  /**
+   * The owner's pause of a task, with its reason; an empty reason lifts it. Not a status and not a blocker: the task
+   * keeps its status, nobody is reminded of it and it is not handed to the executor until the pause is lifted.
+   */
+  setPause(taskId: string, reason: string | null, by: Actor): Task {
+    const t = this.task(taskId); const next = reason?.trim() || null;
+    if (next === t.pausedReason) return t;
+    this.db.update('tasks', t.id, { pausedReason: next, updatedAt: now() });
+    this.emit({ type: next ? 'task.paused' : 'task.resumed', projectId: t.projectId, actor: by, taskId: t.id, summary: next ? `«${t.title}» на паузе: ${next.slice(0, 200)}` : `«${t.title}»: пауза снята`, payload: { reason: next } });
     return this.task(t.id);
   }
 
@@ -340,7 +357,7 @@ export class Team {
    */
   nudgeStalled(idleMs = 10 * 60_000, everyMs = 30 * 60_000, nowMs = Date.now()): Task[] {
     const out: Task[] = [];
-    for (const t of this.db.all<Task>('tasks', "assignee_id IS NOT NULL AND taken_over = 0 AND executor_ref IS NULL AND status = 'open'")) {
+    for (const t of this.db.all<Task>('tasks', "assignee_id IS NOT NULL AND taken_over = 0 AND executor_ref IS NULL AND status = 'open' AND paused_reason IS NULL")) {
       if (!this.isReady(t) || this.project(t.projectId).status !== 'active') continue;
       const a = this.db.get<Agent>('agents', t.assigneeId!); if (!a || a.status !== 'idle') continue;
       if (this.db.query<{ n: number }>("SELECT COUNT(*) n FROM wakeups WHERE agent_id = ? AND status IN ('queued','running')", a.id)[0]!.n) continue;

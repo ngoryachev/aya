@@ -144,7 +144,11 @@ export function createHttpApp(team: Team, runtime: Runtime) {
       lastRun: db.one<AgentRun>('agent_runs', 'agent_id = ? ORDER BY started_at DESC', a.id) ?? null,
       costUsd: db.query<{ s: number | null }>('SELECT SUM(cost_usd) s FROM agent_runs WHERE agent_id = ?', a.id)[0]!.s ?? 0,
     }));
-    const tasks = team.tasks(projectId).map((t) => ({ ...t, dependsOn: team.deps(t.id), ready: team.isReady(t) }));
+    const all = team.tasks(projectId); const goalOf = team.goals.goalsOf(all);
+    const tasks = all.map((t) => ({ ...t, dependsOn: team.deps(t.id), ready: team.isReady(t), goal: goalOf.get(t.id) ?? null }));
+    // the goals with the counters of their widgets, from one read of the project
+    const counts = team.goals.summaries(projectId);
+    const goals = team.goals.list(projectId).map(({ layout: _, ...g }) => ({ ...g, counts: counts.get(g.id) }));
     const decisions = team.decisions.list(projectId).map((d) => ({ ...d, precedents: d.status === 'candidate' ? team.decisions.precedents(projectId, `${d.title} ${d.context}`, d.klass).filter((x) => x.decision.id !== d.id).map((x) => ({ id: x.decision.id, title: x.decision.title, chosen: x.decision.chosen, label: team.decisions.label(x.decision, x.decision.chosen ?? '') })) : [] }));
     const spent = agents.reduce((s, a) => s + a.costUsd, 0);
     const ownerActions = db.query<{ n: number }>("SELECT COUNT(*) n FROM events WHERE project_id = ? AND actor_kind = 'owner' AND type NOT IN ('project.created','agent.created','persona.created')", projectId)[0]!.n;
@@ -158,7 +162,7 @@ export function createHttpApp(team: Team, runtime: Runtime) {
       expertRequests: db.query<{ n: number }>("SELECT COUNT(*) n FROM messages WHERE project_id = ? AND direction = 'out' AND status = 'sent' AND kind IN ('decision_package','question')", projectId)[0]!.n,
     };
     return c.json({
-      ...base, agents, tasks, decisions, metrics,
+      ...base, agents, tasks, goals, decisions, metrics,
       messages: team.gateway.messages(projectId), contacts: team.gateway.contacts().filter((x) => agents.some((a) => a.id === x.agentId)),
       checkpoints: team.exec.checkpoints(projectId), packages: db.all<Package>('packages', 'project_id = ? ORDER BY created_at DESC', projectId),
       // what the owner asked the agents for, each with the answer of the turn that took it
@@ -287,20 +291,38 @@ export function createHttpApp(team: Team, runtime: Runtime) {
 
   // ------------------------------------------------------------------ tasks
   app.post('/api/tasks', async (c) => {
-    const b = z.object({ projectId: z.string(), title: z.string().min(1), description: z.string().optional(), parentId: z.string().nullable().optional(), dependsOn: z.array(z.string()).optional(), assigneeId: z.string().nullable().optional(), externalKey: z.string().nullable().optional(), priority: z.number().int().optional() }).parse(await c.req.json());
+    const b = z.object({ projectId: z.string(), title: z.string().min(1), description: z.string().optional(), parentId: z.string().nullable().optional(), dependsOn: z.array(z.string()).optional(), assigneeId: z.string().nullable().optional(), externalKey: z.string().nullable().optional(), priority: z.number().int().optional(), goalId: z.string().nullable().optional() }).parse(await c.req.json());
     return c.json(team.createTask(b, OWNER), 201);
   });
   app.patch('/api/tasks/:id', async (c) => {
-    const b = z.object({ status: z.enum(TASK_STATUSES).optional(), note: z.string().optional(), assigneeId: z.string().nullable().optional(), takeOver: z.boolean().optional(), priority: z.number().int().optional(), title: z.string().optional(), description: z.string().optional() }).parse(await c.req.json());
+    const b = z.object({ status: z.enum(TASK_STATUSES).optional(), note: z.string().optional(), assigneeId: z.string().nullable().optional(), takeOver: z.boolean().optional(), priority: z.number().int().optional(), title: z.string().optional(), description: z.string().optional(), goalId: z.string().nullable().optional(), pausedReason: z.string().nullable().optional() }).parse(await c.req.json());
     const t = team.task(c.req.param('id'));
     if (b.takeOver) team.takeOver(t.id);
-    if (b.priority !== undefined || b.title !== undefined || b.description !== undefined) team.updateTask(t.id, { priority: b.priority, title: b.title, description: b.description }, OWNER);
+    if (b.priority !== undefined || b.title !== undefined || b.description !== undefined || b.goalId !== undefined) team.updateTask(t.id, { priority: b.priority, title: b.title, description: b.description, ...(b.goalId !== undefined ? { goalId: b.goalId || null } : {}) }, OWNER);
+    if (b.pausedReason !== undefined) team.setPause(t.id, b.pausedReason, OWNER);
     if (b.assigneeId) team.assignTask(t.id, b.assigneeId, OWNER);
     if (b.status === 'obsolete') team.markObsolete(t.id, b.note ?? 'решение владельца', OWNER);
     else if (b.status) team.setTaskStatus(t.id, b.status, OWNER, b.note);
-    const what = [b.takeOver ? 'забрал себе' : '', b.status ? `статус: ${b.status}` : '', b.assigneeId ? 'исполнитель' : '', b.priority !== undefined ? 'приоритет' : '', b.title !== undefined || b.description !== undefined ? 'постановка' : ''].filter(Boolean);
+    const what = [b.takeOver ? 'забрал себе' : '', b.status ? `статус: ${b.status}` : '', b.assigneeId ? 'исполнитель' : '', b.priority !== undefined ? 'приоритет' : '', b.title !== undefined || b.description !== undefined ? 'постановка' : '', b.goalId !== undefined ? (b.goalId ? `цель: ${team.goals.get(b.goalId).title}` : 'отвязал от цели') : '', b.pausedReason !== undefined ? (b.pausedReason?.trim() ? `пауза: ${b.pausedReason.trim()}` : 'снял паузу') : ''].filter(Boolean);
     if (what.length) team.tellPm(t.projectId, 'owner_change', { what: `задачу ${t.id} «${t.title}» (${what.join(', ')})` }, `own:${t.id}`);
     return c.json(team.task(t.id));
+  });
+
+  // ------------------------------------------------------------------ goals
+  const goalBody = z.object({ title: z.string().min(1), doneCriterion: z.string().optional(), dueDate: z.string().nullable().optional() });
+  app.get('/api/goals', (c) => { const projectId = c.req.query('project') ?? ''; team.project(projectId); const counts = team.goals.summaries(projectId); return c.json({ goals: team.goals.list(projectId).map((g) => ({ ...g, counts: counts.get(g.id) })) }); });
+  app.get('/api/goals/:id/widget', (c) => c.json(team.goals.widget(c.req.param('id'))));
+  app.post('/api/goals', async (c) => {
+    const b = goalBody.extend({ projectId: z.string() }).parse(await c.req.json());
+    const g = team.goals.create(b, OWNER);
+    team.tellPm(g.projectId, 'owner_change', { what: `цель ${g.id} «${g.title}» (новая)` }, `goal:${g.id}`);
+    return c.json(g, 201);
+  });
+  app.patch('/api/goals/:id', async (c) => {
+    const b = goalBody.partial().extend({ status: z.enum(['active', 'achieved', 'dropped']).optional() }).parse(await c.req.json());
+    const g = team.goals.update(c.req.param('id'), b, OWNER);
+    team.tellPm(g.projectId, 'owner_change', { what: `цель ${g.id} «${g.title}» (${Object.keys(b).join(', ')})` }, `goal:${g.id}`);
+    return c.json(g);
   });
 
   app.post('/api/tasks/:id/land', async (c) => c.json(await team.exec.land(c.req.param('id'), OWNER)));

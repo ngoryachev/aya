@@ -1,7 +1,12 @@
 // aya: the owner's console. No build step: plain DOM, one state read, live refresh over SSE.
 
 let S = null;                       // the last /api/state
-let route = location.hash.slice(1) || 'overview';
+// a page may name what it shows: #goal/<id>, #decision/<id>, #task/<id>, #thread/<id>
+const parseRoute = () => { const [page, ...rest] = (location.hash.slice(1) || 'overview').split('/'); return [page || 'overview', rest.join('/') || null]; };
+let [route, routeArg] = parseRoute();
+let W = null;                       // the widget of the goal on screen
+const openRuns = new Set();         // accepted runs of the widget the owner unfolded
+const openLines = new Set();        // task lines whose details are shown (a phone has no hover)
 let feed = [];                      // events for the feed page
 let dirty = false;                  // the owner is typing: do not redraw under their hands
 
@@ -44,6 +49,7 @@ async function load(force) {
   const chosen = localStorage.getItem('aya.project');
   S = await api('GET', `/state${chosen ? `?project=${chosen}` : ''}`);
   if (route === 'inbox') REQ = await api('GET', '/assignments');
+  if (route === 'goal' && routeArg) await loadWidget();
   if (force || !dirty) render();
   else if (!$('#stale')) $('#top').append(h('button', { id: 'stale', class: 'primary', onclick: () => { dirty = false; load(true); } }, 'Есть обновления: показать'));
 }
@@ -106,7 +112,7 @@ function render() {
   $('#nav').replaceChildren(h('div', { class: 'brand' }, 'aya'), ...PAGES.map(([id, title]) => h('a', { href: `#${id}`, class: route === id ? 'on' : '' }, title, att[id] ? h('span', { class: 'badge' }, att[id]) : null)));
   const p = S.projects.find((x) => x.id === S.projectId);
   $('#top').replaceChildren(
-    S.projects.length ? h('select', { onchange: (e) => { localStorage.setItem('aya.project', e.target.value); load(true); } }, S.projects.map((x) => h('option', { value: x.id, selected: x.id === S.projectId }, x.name))) : h('span', { class: 'muted' }, 'Проектов пока нет'),
+    S.projects.length ? h('select', { onchange: (e) => { localStorage.setItem('aya.project', e.target.value); if (routeArg) location.hash = '#overview'; load(true); } }, S.projects.map((x) => h('option', { value: x.id, selected: x.id === S.projectId }, x.name))) : h('span', { class: 'muted' }, 'Проектов пока нет'),
     p ? h('span', { class: `chip ${p.status === 'active' ? 'ok' : 'warn'}` }, p.status === 'active' ? 'идёт' : 'на паузе') : null,
     p ? h('button', { onclick: () => act('PATCH', `/projects/${p.id}`, { status: p.status === 'active' ? 'paused' : 'active' }) }, p.status === 'active' ? 'Пауза' : 'Возобновить') : null,
     h('span', { class: 'spacer' }),
@@ -122,7 +128,14 @@ function render() {
   page.replaceChildren(...[view()].flat(Infinity).filter(Boolean));
 }
 
-window.addEventListener('hashchange', () => { route = location.hash.slice(1) || 'overview'; dirty = false; render(); if (route === 'feed') loadFeed(); if (route === 'inbox') loadRequests(); });
+window.addEventListener('hashchange', () => { [route, routeArg] = parseRoute(); dirty = false; render(); if (route === 'feed') loadFeed(); if (route === 'inbox') loadRequests(); if (route === 'goal') loadWidget().then(() => { if (route === 'goal') render(); }); });
+
+/** The widget of the goal in the address; a goal of another project switches the console to that project. */
+async function loadWidget() {
+  // a goal that is not there (a stale link) must not stop the rest of the page from loading
+  try { W = await api('GET', `/goals/${routeArg}/widget`); } catch { W = { missing: routeArg }; return; }
+  if (S && W.goal.projectId !== S.projectId) { localStorage.setItem('aya.project', W.goal.projectId); S = await api('GET', `/state?project=${W.goal.projectId}`); }
+}
 
 // ------------------------------------------------------------------ pages
 function newProject() {
@@ -144,11 +157,13 @@ const VIEWS = {
     const m = S.metrics; const att = attention(); const p = S.projects.find((x) => x.id === S.projectId);
     const byStatus = {}; for (const t of S.tasks) byStatus[t.status] = (byStatus[t.status] || 0) + 1;
     const stat = (n, l, href) => h(href ? 'a' : 'div', { class: 'card stat', href, style: href ? 'text-decoration:none;color:inherit' : null }, h('div', { class: 'n' }, n), h('div', { class: 'l' }, l));
+    const goals = (S.goals || []).filter((g) => g.status === 'active');
     return [
       h('h1', {}, p.name), h('p', { class: 'muted pre' }, p.goal),
       ...section('Требует твоего внимания', null, h('div', { class: 'grid' },
         stat(att.decisions, 'решений ждут тебя', '#decisions'), stat(att.messages, 'сообщений и контактов на одобрение', '#messages'),
         stat(S.tasks.filter((t) => t.status === 'blocked').length, 'задач заблокировано', '#tasks'), stat(S.checkpoints.filter((c) => c.status === 'open' || c.status === 'proposed').length, 'чекпоинтов исполнителя в работе'))),
+      ...section('Цели', goals.length, goals.length ? h('div', { class: 'grid wide' }, goals.map(goalCard)) : h('div', { class: 'muted small' }, 'Активных целей нет. Завести цель можно на странице «Задачи».')),
       ...section('Задачи', S.tasks.length, h('div', { class: 'row' }, Object.keys(STATUS_RU).filter((s) => byStatus[s]).map((s) => h('span', { class: `chip ${STATUS_CHIP[s] || ''}` }, `${STATUS_RU[s]}: ${byStatus[s]}`)), !S.tasks.length ? empty('ПМ ещё не завёл задачи.') : null)),
       ...section('Репозитории', p.repos.length, projectRepos(p)),
       ...section('Интеграционные ветки', null, integrationBranches(p)),
@@ -205,6 +220,8 @@ const VIEWS = {
       roots.length ? roots.map((t) => taskNode(t)) : empty('Задач пока нет.'),
       h('details', {}, h('summary', {}, 'Добавить задачу самому'), h('div', { class: 'card' }, field('Заголовок', f.title), field('Описание', f.desc),
         h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'primary', onclick: () => act('POST', '/tasks', { projectId: S.projectId, title: f.title.value, description: f.desc.value }, 'Задача создана') }, 'Создать')))),
+      ...section('Цели', (S.goals || []).length, (S.goals || []).map((g) => h('div', { class: 'card row' }, h('a', { class: 'grow', href: `#goal/${g.id}` }, '🎯 ', g.title), g.dueDate ? h('span', { class: 'muted small' }, `срок: ${dueText(g.dueDate)}`) : null,
+        h('span', { class: 'chip' }, `принято ${g.counts?.accepted ?? 0} из ${g.counts?.total ?? 0}`), goalStatus(g))), goalForm()),
       ...section('Пакеты для тестировщиков', S.packages.length, S.packages.length ? S.packages.map((p) => h('div', { class: 'card' }, h('b', {}, p.title), ' ', h('span', { class: `chip ${p.status === 'passed' ? 'ok' : p.status === 'failed' ? 'bad' : 'warn'}` }, { open: 'собирается', sent: 'у тестировщиков', passed: 'принят', failed: 'найдены дефекты' }[p.status]), h('div', { class: 'small muted' }, p.taskIds.map((id) => task(id)?.title ?? id).join(' · ')), p.notes ? h('div', { class: 'pre small' }, p.notes) : null)) : empty('Нет.')),
     ];
   },
@@ -322,7 +339,110 @@ const VIEWS = {
           h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: () => act('POST', '/sim/tracker', { key: f.key.value.trim(), title: f.title.value, description: f.desc.value, projectId: S.projectId }, 'Задача заведена, ПМ уведомлён') }, 'Завести и сообщить ПМ')))),
     ];
   },
+
+  // the progress to a goal: «Начало» on top, «Цель» at the bottom, a column per track, what holds the work right before what it holds
+  goal() {
+    if (W?.missing === routeArg) return [h('h1', {}, 'Цель'), empty('Такой цели нет.')];
+    if (!W?.goal || W.goal.id !== routeArg) return [h('h1', {}, 'Цель'), empty('Загружаю…')];
+    const g = W.goal; const c = W.counts;
+    const layoutBy = g.layoutBy ? `${agent(g.layoutBy)?.alias ?? (g.layoutBy === 'owner' ? 'владелец' : g.layoutBy)}, ${date(g.layoutAt)}` : 'по зависимостям задач';
+    return [
+      h('div', { class: 'row', style: 'margin-bottom:6px' }, h('a', { href: '#overview' }, '← Обзор'), h('span', { class: 'grow' }), goalStatus(g)),
+      h('h1', {}, '🎯 ', g.title),
+      h('div', { class: 'row small', style: 'margin-bottom:12px' }, h('span', { class: 'chip ok' }, `принято ${c.accepted} из ${c.total}`), h('span', { class: `chip ${c.blockers ? 'warn' : ''}` }, `блокеров ${c.blockers}`), h('span', { class: `chip ${c.owner ? 'bad' : ''}` }, `из них ждут тебя ${c.owner}`), h('span', { class: 'muted' }, `раскладка: ${layoutBy}`)),
+      h('div', { class: 'gw' },
+        h('div', { class: 'gw-cap gw-start' }, 'Начало'),
+        W.tracks.length ? h('div', { class: 'gw-tracks' }, W.tracks.map((tr) => h('div', { class: 'gw-track' }, tr.title ? h('div', { class: 'gw-title' }, tr.title) : null, tr.items.map(widgetItem)))) : empty('К цели пока не привязана ни одна задача.'),
+        W.assembly.length ? h('div', { class: 'gw-assembly' }, h('div', { class: 'gw-title' }, 'Сборка'), W.assembly.map((x) => (x.kind === 'blocker' ? blockerBox(x) : h('div', { class: 'gw-asm' }, taskLine(x), x.waits.length ? h('div', { class: 'small muted' }, `ждёт ${x.waits.join(', ')}`) : null)))) : null,
+        h('div', { class: 'gw-cap gw-goal' }, h('div', { class: 'gw-title' }, 'Цель'), h('b', {}, g.title), g.doneCriterion ? h('div', { class: 'small pre' }, g.doneCriterion) : null, g.dueDate ? h('div', { class: 'small muted' }, `срок: ${dueText(g.dueDate)}`) : null)),
+      h('p', { class: 'small muted', style: 'margin-top:10px' }, Object.values(STATE).map(([i, n]) => `${i} ${n}`).join(' · '), h('br'), Object.values(BLOCKER).map(([i, n]) => `${i} ${n}`).join(' · ')),
+    ];
+  },
+
+  // deep links: what a line of the widget leads to
+  decision() {
+    const d = S.decisions.find((x) => x.id === routeArg);
+    if (!d) return [h('h1', {}, 'Решение'), empty('В этом проекте такого решения нет.')];
+    const el = decisionCard(d, d.status === 'candidate' ? 'classify' : d.status === 'awaiting' ? 'await' : d.status === 'resolved' && d.needsReview && !d.reviewed ? 'review' : 'history');
+    if (el.tagName === 'DETAILS') el.open = true;
+    return [h('h1', {}, 'Решение'), el];
+  },
+  task() {
+    const t = task(routeArg);
+    if (!t) return [h('h1', {}, 'Задача'), empty('В этом проекте такой задачи нет.')];
+    return [t.goal ? h('a', { href: `#goal/${t.goal}` }, '← К цели') : null, h('h1', {}, 'Задача'), taskNode(t)];
+  },
+  thread() {
+    const ms = S.messages.filter((m) => m.threadId === routeArg).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    return [h('h1', {}, 'Переписка'), ms.length ? ms.map((m) => h('div', { class: 'card' }, msgHead(m), h('div', { class: `quote ${m.direction === 'in' ? 'in' : ''}` }, m.finalText || m.draftText))) : empty('В этом проекте такой переписки нет.')];
+  },
 };
+
+// ------------------------------------------------------------------ goals
+const STATE = { not_started: ['○', 'не начата'], in_progress: ['▶', 'в работе'], check: ['🔎', 'ждёт проверки'], accepted: ['✓', 'принята'], paused: ['⏸', 'на паузе'], blocked: ['⛔', 'заблокирована'] };
+const BLOCKER = { decision: ['🧭', 'решение ждёт тебя'], approval: ['✉️', 'сообщение ждёт одобрения'], reply: ['⏳', 'ждём ответа'], blocked: ['🚧', 'заблокировано'], gap: ['🧰', 'нечем сделать'], external: ['👥', 'чужая работа'] };
+const dueText = (d) => new Date(`${d}T00:00`).toLocaleDateString('ru', { day: 'numeric', month: 'long', year: 'numeric' });
+
+function goalCard(g) {
+  const c = g.counts || { accepted: 0, total: 0, blockers: 0, owner: 0 };
+  return h('a', { class: `card goal-card ${c.owner ? 'attn' : ''}`, href: `#goal/${g.id}` }, h('h3', {}, '🎯 ', g.title),
+    g.doneCriterion ? h('div', { class: 'small pre' }, g.doneCriterion) : null, g.dueDate ? h('div', { class: 'small muted' }, `срок: ${dueText(g.dueDate)}`) : null,
+    h('div', { class: 'bar' }, h('div', { style: `width:${c.total ? Math.round((c.accepted / c.total) * 100) : 0}%` })),
+    h('div', { class: 'small', style: 'margin-top:6px' }, `принято ${c.accepted} из ${c.total} · блокеров ${c.blockers} · из них ждут тебя `, h('b', { class: c.owner ? 'bad' : '' }, c.owner)));
+}
+
+function goalStatus(g) {
+  return h('label', { class: 'inline' }, 'Статус:', h('select', { onchange: (e) => act('PATCH', `/goals/${g.id}`, { status: e.target.value }, 'Изменено') }, [['active', 'в работе'], ['achieved', 'достигнута'], ['dropped', 'снята']].map(([v, t]) => h('option', { value: v, selected: g.status === v }, t))));
+}
+
+function goalForm() {
+  const f = { title: watch(h('input', { type: 'text', class: 'wide', placeholder: 'Что должно получиться' })), crit: watch(h('textarea', { placeholder: 'Критерий готовности: как понять, что цель достигнута' })), due: watch(h('input', { type: 'date' })) };
+  return h('details', {}, h('summary', {}, 'Новая цель'), h('div', { class: 'card' }, field('Цель', f.title), field('Критерий готовности', f.crit), field('Срок', f.due),
+    h('p', { class: 'muted small', style: 'margin-top:8px' }, 'ПМ привяжет к цели её задачи и разложит их по трекам. С первой активной целью у ПМ появляется расписание «Виджеты целей».'),
+    h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'primary', onclick: () => act('POST', '/goals', { projectId: S.projectId, title: f.title.value, doneCriterion: f.crit.value, dueDate: f.due.value || null }, 'Цель заведена') }, 'Завести цель'))));
+}
+
+function widgetItem(x) {
+  if (x.kind === 'task') return taskLine(x);
+  if (x.kind === 'blocker') return blockerBox(x);
+  const key = x.items[0].taskId; const open = openRuns.has(key);
+  return [h('button', { class: 'gw-line gw-accepted gw-run', title: open ? 'Свернуть' : x.items.map((t) => t.title).join('\n'), onclick: () => { if (open) openRuns.delete(key); else openRuns.add(key); render(); } }, h('span', { class: 'gw-icon' }, '✓'), h('span', { class: 'gw-label' }, open ? `${x.count} принято, свернуть` : `${x.count}`)), open ? x.items.map(taskLine) : null];
+}
+
+/** One short line per task. Its full title and description: on hover on a desktop, on the first tap on a phone. */
+function taskLine(t) {
+  const [icon, name] = STATE[t.state];
+  const info = [t.title, `${name}${t.assignee ? ` · ${t.assignee}` : ''}`, t.paused ? `Пауза: ${t.paused}` : '', t.description].filter(Boolean).join('\n');
+  const open = openLines.has(t.taskId);
+  const line = h('a', { class: `gw-line gw-${t.state}`, href: t.href, title: info, onclick: (e) => { if (!open && matchMedia('(hover: none)').matches) { e.preventDefault(); openLines.add(t.taskId); render(); } } },
+    h('span', { class: 'gw-icon', title: name }, icon), h('span', { class: 'gw-label' }, t.label));
+  if (!open) return line;
+  return h('div', {}, line, h('div', { class: 'gw-pop small' }, h('div', { class: 'pre' }, info), h('div', { class: 'row', style: 'margin-top:4px' }, h('a', { href: t.href }, 'Открыть задачу'), h('button', { class: 'link', onclick: () => { openLines.delete(t.taskId); render(); } }, 'Скрыть'))));
+}
+
+/** What holds the work, with what the owner can do about it right here. */
+function blockerBox(b) {
+  const [emoji, kind] = BLOCKER[b.type];
+  const body = [];
+  if (b.type === 'decision') body.push(h('div', {}, b.label), b.note ? h('div', { class: 'small muted' }, b.note) : null, h('a', { href: b.href }, 'Открыть решение →'));
+  if (b.type === 'approval') {
+    const text = watch(h('textarea', { value: b.text }));
+    const edit = h('div', { hidden: true }, text, h('button', { class: 'primary', onclick: () => act('POST', `/messages/${b.messageId}/approve`, { text: text.value }, 'Отправлено') }, 'Отправить с правкой'));
+    body.push(h('div', {}, `→ ${b.to}`), h('div', { class: 'quote' }, b.text),
+      h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => act('POST', `/messages/${b.messageId}/approve`, {}, 'Отправлено') }, 'Одобрить'), h('button', { onclick: () => { edit.hidden = !edit.hidden; } }, 'Править'),
+        h('button', { class: 'danger', onclick: () => { const r = prompt('Почему отклоняешь? Агент получит причину'); if (r && r.trim()) act('POST', `/messages/${b.messageId}/reject`, { reason: r.trim() }, 'Отклонено'); } }, 'Отклонить')), edit);
+  }
+  if (b.type === 'reply') {
+    body.push(h('div', {}, h('b', {}, b.who), `, с ${date(b.since)}`), b.text ? h('div', { class: 'quote' }, b.text) : null, b.href ? h('a', { href: b.href }, 'Переписка →') : null);
+    // only the console's own stand-in channel can be answered from here; a real person answers in their channel
+    if (b.canReply) { const t = watch(h('textarea', { placeholder: `Ответ от имени: ${b.who}` })); body.push(t, h('button', { class: 'primary', onclick: () => { if (t.value.trim()) act('POST', '/sim/reply', { messageId: b.messageId, text: t.value }, 'Ответ доставлен'); } }, 'Ответить')); }
+  }
+  if (b.type === 'blocked') body.push(h('div', {}, b.note || 'причина не указана'));
+  if (b.type === 'gap') body.push(h('div', {}, b.label), h('div', { class: 'small' }, `Не хватает: ${b.needed}`), h('button', { onclick: () => { const n = prompt('Что добавлено? Агенты это прочитают (можно пусто)'); if (n !== null) act('POST', `/gaps/${b.gapId}/close`, { note: n.trim() || undefined }, 'Закрыто'); } }, 'Добавил, закрыть'));
+  if (b.type === 'external') body.push(h('div', { class: 'gw-ext' }, h('b', {}, b.who), ': ', b.label), b.note ? h('div', { class: 'small muted' }, b.note) : null);
+  return h('div', { class: `gw-blk gw-b-${b.type}${b.owner ? ' gw-owner' : ''}${b.done ? ' gw-done' : ''}` },
+    h('div', { class: 'gw-blk-head' }, h('span', { 'aria-hidden': 'true' }, emoji), ` ${b.type === 'external' && b.done ? 'сделано' : b.type === 'decision' && !b.owner ? 'ждёт решения' : kind}`, b.owner ? h('span', { class: 'chip bad' }, 'ждёт тебя') : null), body);
+}
 
 // ------------------------------------------------------------------ cards
 function msgHead(m) {
@@ -403,9 +523,16 @@ function taskNode(t) {
   const status = h('select', { onchange: (e) => { const v = e.target.value; const note = v === 'obsolete' ? prompt('Почему задача неактуальна?') : undefined; if (v === 'obsolete' && !note) return render(); act('PATCH', `/tasks/${t.id}`, { status: v, note: note || undefined }); } }, Object.entries(STATUS_RU).map(([k, v]) => h('option', { value: k, selected: k === t.status }, v)));
   const assignee = h('select', { onchange: (e) => e.target.value && act('PATCH', `/tasks/${t.id}`, { assigneeId: e.target.value }) }, h('option', { value: '' }, t.takenOver ? 'у владельца' : 'не назначена'), S.agents.map((a) => h('option', { value: a.id, selected: a.id === t.assigneeId }, a.alias)));
   const cps = S.checkpoints.filter((c) => c.taskId === t.id && (c.status === 'open' || c.status === 'proposed'));
+  // the goal: the task's own, or the parent's it inherits; the owner's pause, with its reason
+  const goals = (S.goals || []).filter((g) => g.status !== 'dropped' || g.id === t.goalId); const goalOf = (id) => (S.goals || []).find((g) => g.id === id);
+  const inherited = !t.goalId && t.goal ? goalOf(t.goal) : null;
+  const goalSel = goals.length ? h('select', { title: 'Цель, к которой ведёт задача', onchange: (e) => act('PATCH', `/tasks/${t.id}`, { goalId: e.target.value || null }, 'Изменено') }, h('option', { value: '' }, inherited ? `цель родителя: ${inherited.title}` : 'без цели'), goals.map((g) => h('option', { value: g.id, selected: g.id === t.goalId }, `🎯 ${g.title}`))) : null;
+  const pause = t.pausedReason ? h('button', { onclick: () => act('PATCH', `/tasks/${t.id}`, { pausedReason: null }, 'Пауза снята') }, 'Снять паузу')
+    : h('button', { title: 'Твоя пауза: задачу не запускают и о ней не напоминают, пока ты её не снимешь', onclick: () => { const r = prompt('Причина паузы (агенты её увидят)'); if (r && r.trim()) act('PATCH', `/tasks/${t.id}`, { pausedReason: r.trim() }, 'Задача на паузе'); } }, 'Пауза');
   return [h('div', { class: 'card' }, h('div', { class: 'row top' }, h('div', { class: 'grow' }, h('b', {}, t.title), ' ', h('span', { class: `chip ${STATUS_CHIP[t.status] || ''}` }, STATUS_RU[t.status]), t.status === 'open' && !t.ready ? h('span', { class: 'chip', style: 'margin-left:4px' }, 'ждёт зависимости') : null,
-      t.externalKey ? h('span', { class: 'chip acc', style: 'margin-left:4px' }, t.externalKey) : null, t.takenOver ? h('span', { class: 'chip warn', style: 'margin-left:4px' }, 'забрал владелец') : null, t.staleBase ? h('span', { class: 'chip bad', style: 'margin-left:4px' }, 'базовая ветка изменилась') : null, t.merged ? h('span', { class: 'chip ok', style: 'margin-left:4px' }, 'слита') : null),
-      status, assignee, (t.executorRef || t.prUrl) && !t.merged && (t.status === 'verify' || t.status === 'done') ? h('button', { onclick: () => act('POST', `/tasks/${t.id}/land`, {}, 'Слито') }, 'Слить') : null,
+      t.externalKey ? h('span', { class: 'chip acc', style: 'margin-left:4px' }, t.externalKey) : null, t.takenOver ? h('span', { class: 'chip warn', style: 'margin-left:4px' }, 'забрал владелец') : null, t.staleBase ? h('span', { class: 'chip bad', style: 'margin-left:4px' }, 'базовая ветка изменилась') : null, t.merged ? h('span', { class: 'chip ok', style: 'margin-left:4px' }, 'слита') : null,
+      t.pausedReason ? h('span', { class: 'chip warn', style: 'margin-left:4px' }, `⏸ пауза: ${t.pausedReason}`) : null, t.goal && goalOf(t.goal) ? h('a', { class: 'chip acc', style: 'margin-left:4px;text-decoration:none', href: `#goal/${t.goal}` }, `🎯 ${goalOf(t.goal).title}`) : null),
+      status, assignee, goalSel, pause, (t.executorRef || t.prUrl) && !t.merged && (t.status === 'verify' || t.status === 'done') ? h('button', { onclick: () => act('POST', `/tasks/${t.id}/land`, {}, 'Слито') }, 'Слить') : null,
       !t.takenOver ? h('button', { onclick: () => act('PATCH', `/tasks/${t.id}`, { takeOver: true }, 'Задача у тебя') }, 'Забрать себе') : null),
     t.description ? h('details', {}, h('summary', {}, 'Описание'), h('div', { class: 'pre' }, t.description)) : null,
     h('div', { class: 'small muted', style: 'margin-top:6px' }, [

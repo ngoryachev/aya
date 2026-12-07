@@ -320,6 +320,7 @@ export class ExecutorSync {
   /** Hand a task to the executor. Only after the intake check has passed. */
   async start(taskId: string, agentId: string, prompt: string, pipeline?: string | null, repoName?: string | null, opts: { workBase?: string | null; restart?: boolean } = {}): Promise<Task> {
     const { team } = this; let t = team.task(taskId); const p = team.project(t.projectId);
+    if (t.pausedReason) throw new TeamError(`задача на паузе у владельца: ${t.pausedReason}. Не запускай её, пока владелец не снимет паузу`);
     if (opts.workBase?.trim() && opts.workBase.trim() !== t.workBase) { team.updateTask(t.id, { workBase: opts.workBase.trim() }, { kind: 'agent', id: agentId }); t = team.task(t.id); }
     // the run went the wrong way (a wrong base, a wrong statement): it is dropped and the work starts over
     let restarted = false;

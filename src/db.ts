@@ -189,6 +189,15 @@ const MIGRATIONS: string[] = [
   ALTER TABLE projects ADD COLUMN telegram TEXT;
   ALTER TABLE roles ADD COLUMN mcp TEXT NOT NULL DEFAULT '[]';
   `,
+  // goals of a project and the PM's layout of their widget; a task belongs to a goal; the owner's pause of a task, neither a status nor a blocker
+  `
+  CREATE TABLE goals (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, done_criterion TEXT NOT NULL DEFAULT '', due_date TEXT,
+    status TEXT NOT NULL DEFAULT 'active', layout TEXT, layout_at TEXT, layout_by TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+  CREATE INDEX idx_goals_project ON goals(project_id);
+  ALTER TABLE tasks ADD COLUMN goal_id TEXT;
+  ALTER TABLE tasks ADD COLUMN paused_reason TEXT;
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */
@@ -197,7 +206,7 @@ const JSON_COLS: Record<string, string[]> = {
   roles: ['tools', 'can_decide', 'mcp'], projects: ['policy', 'repos', 'telegram'], tasks: ['intake'],
   decisions: ['options', 'proposed_decider', 'decider', 'reinforcement'],
   messages: ['violations', 'action'], checkpoints: ['payload', 'allowed', 'response'],
-  packages: ['task_ids'], wakeups: ['payload'], tracker_issues: ['comments'], events: ['payload'], schedules: ['days'],
+  packages: ['task_ids'], wakeups: ['payload'], tracker_issues: ['comments'], events: ['payload'], schedules: ['days'], goals: ['layout'],
 };
 const BOOL_COLS: Record<string, string[]> = {
   personas: ['substitute_on', 'is_owner'], projects: ['isolated'], tasks: ['taken_over', 'stale_base', 'merged'],
