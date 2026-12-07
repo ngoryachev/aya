@@ -25,6 +25,7 @@ export interface PullInfo { author: string; open: boolean; draft: boolean; creat
 export interface Review { state: 'approved' | 'changes_requested' | 'commented'; url: string; comments: number; /** Whether the pull request still waits for anything: not merged and not closed. */ open: boolean }
 
 const run = promisify(execFile);
+const MSG_DONE: Partial<Record<Message['status'], string>> = { sent: 'отправлено', rejected: 'отклонено или снято', blocked: 'остановлено политикой', received: 'входящее' };
 const PR_URL = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)$/;
 
 export class MockChannel implements Channel {
@@ -457,6 +458,17 @@ export class Gateway {
       if (lessonScope === 'all' || scopeId) this.addLesson({ scope: lessonScope, scopeId, text: reason, source: 'reject', before: m.draftText });
     }
     if (m.agentId) this.team.wake(m.agentId, 'message_rejected', { messageId: m.id });
+    return this.message(m.id);
+  }
+
+  /** The agent takes back its own message that has not gone out: the question is gone or already answered. */
+  withdraw(id: string, agentId: string, why: string): Message {
+    const m = this.message(id);
+    if (m.agentId !== agentId) throw new TeamError(`сообщение ${id} писал не ты`);
+    if (m.status !== 'pending_approval' && m.status !== 'pending_contact') throw new TeamError(`сообщение ${id} уже ${MSG_DONE[m.status] ?? m.status}`, 409);
+    if (this.sending.has(m.id)) throw new TeamError('сообщение уже отправляется', 409);
+    this.team.db.update('messages', m.id, { status: 'rejected', rejectReason: `Снято автором: ${why}` });
+    this.team.emit({ type: 'gateway.rejected', projectId: m.projectId, actor: { kind: 'agent', id: agentId }, decisionId: m.decisionId, taskId: m.taskId, summary: `${this.team.agent(agentId).alias}: своё сообщение снято, ${why}`, payload: { messageId: m.id, withdrawn: true } });
     return this.message(m.id);
   }
 

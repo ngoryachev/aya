@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { makeTeam } from './fakes.js';
 import { callTool, toolsFor } from '../src/tools.js';
 import { createProject } from '../src/seed.js';
+import { newId, now } from '../src/db.js';
+import type { Message } from '../src/types.js';
 
 describe('an agent\'s own routines', () => {
   it('sets a daily routine, lists it with its reminders, and turns off only its own', async () => {
@@ -40,6 +42,25 @@ describe('an agent\'s own open decisions', () => {
     expect((await callTool(tool('decision_withdraw'), { team: c.team, agent: rita }, { decision_id: first, why: 'уже снято' })).isError).toBe(true);
     expect((await callTool(tool('decision_withdraw'), { team: c.team, agent: rita }, { decision_id: second, why: 'вопрос отпал' })).isError).toBe(false);
     expect(c.team.decisions.get(second).status).toBe('cancelled');
+  });
+});
+
+describe('an agent\'s own drafts', () => {
+  it('withdraws its draft still waiting for the owner, but not someone else\'s or one already gone', async () => {
+    const c = makeTeam();
+    const p = createProject(c.team, { name: 'Своё', goal: 'x', executor: 'fake', start: false, team: [{ alias: 'Рита', role: 'pm' }, { alias: 'Дима', role: 'developer', boss: 'Рита' }] });
+    const rita = c.team.agentByAlias(p.id, 'Рита'); const dima = c.team.agentByAlias(p.id, 'Дима');
+    const tool = toolsFor('pm', []).find((t) => t.name === 'message_withdraw')!;
+    const draft = (status: Message['status']) => {
+      const m: Message = { id: newId('m'), projectId: p.id, direction: 'out', channel: 'slack', agentId: rita.id, personaId: null, kind: 'question', threadId: null, decisionId: null, taskId: null, draftText: 'Ждём ответа?', finalText: null, status, edited: false, violations: [], externalId: null, rejectReason: null, action: null, createdAt: now(), sentAt: null };
+      c.team.db.insert('messages', m); return m.id;
+    };
+    const waiting = draft('pending_approval'); const sent = draft('sent');
+    expect((await callTool(tool, { team: c.team, agent: dima }, { message_id: waiting, why: 'не моё' })).isError).toBe(true);
+    expect((await callTool(tool, { team: c.team, agent: rita }, { message_id: sent, why: 'уже ушло' })).isError).toBe(true);
+    expect((await callTool(tool, { team: c.team, agent: rita }, { message_id: waiting, why: 'человек уже ответил' })).isError).toBe(false);
+    const m = c.team.db.get<Message>('messages', waiting)!;
+    expect(m.status).toBe('rejected'); expect(m.rejectReason).toContain('человек уже ответил');
   });
 });
 

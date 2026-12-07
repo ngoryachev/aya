@@ -240,7 +240,7 @@ export class Runtime {
       case 'decision_to_decide': return `Владелец направил тебе решение. Прими его (decision_decide) или, если оно выходит за твою зону, объясни это в комментарии.\n\n${decisionBlock(team.decisions.get(p.decisionId))}`;
       case 'decision_send_package': { const d = team.decisions.get(p.decisionId); const per = team.persona(p.personaId); return `Владелец направил твоё решение эксперту: ${per.name} (${per.title}). Сначала получи правила общения (style_guide), затем составь и отправь пакет решения (message_send, kind=decision_package, decision_id=${d.id}).\n\n${decisionBlock(d)}`; }
       case 'decision_resolved': case 'decision_overridden': { const d = team.decisions.get(p.decisionId); return `${w.reason === 'decision_overridden' ? 'Владелец изменил решение' : 'Решение принято'} ${d.id}: «${d.title}».\nВыбрано: ${d.chosen} (${team.decisions.label(d, d.chosen ?? '')}).${d.chosenComment ? `\nКомментарий: ${d.chosenComment}` : ''}\nТвоя рекомендация была: ${d.recommendation}.${d.taskId ? `\nЗадача: ${d.taskId}.` : ''}\n\nПродолжай работу с учётом этого решения.${d.source === 'checkpoint' ? ' Ответ исполнителю уже передан автоматически.' : ''}`; }
-      case 'message_reply': { const m = team.db.get<Message>('messages', p.messageId)!; const per = team.persona(m.personaId!); return `Пришёл ответ от ${per.name}${m.decisionId ? ` по решению ${m.decisionId}` : ''}${m.taskId ? ` (задача ${m.taskId})` : ''}. Идентификатор сообщения: ${m.id} (чтобы ответить в том же треде, укажи его в reply_to).\n\n${external(per.name, m.draftText)}${m.decisionId && team.decisions.get(m.decisionId).status === 'awaiting' ? '\n\nОднозначного выбора варианта в ответе нет. Задай уточняющий вопрос (message_send) или дождись владельца.' : ''}`; }
+      case 'message_reply': { const m = team.db.get<Message>('messages', p.messageId)!; const per = team.persona(m.personaId!); return `Пришёл ответ от ${per.name}${m.decisionId ? ` по решению ${m.decisionId}` : ''}${m.taskId ? ` (задача ${m.taskId})` : ''}. Идентификатор сообщения: ${m.id} (чтобы ответить в том же треде, укажи его в reply_to).\n\n${external(per.name, m.draftText)}${m.decisionId && team.decisions.get(m.decisionId).status === 'awaiting' ? '\n\nОднозначного выбора варианта в ответе нет. Задай уточняющий вопрос (message_send) или дождись владельца.' : ''}${waitingTo(team, m.agentId!, m.personaId!)}`; }
       case 'message_rejected': { const m = team.db.get<Message>('messages', p.messageId)!; if (m.kind === 'read') return `Твой запрос на чтение не выполнен. Причина: ${m.rejectReason}\n\nЗапрос был:\n${m.draftText}`; return `Владелец отклонил твоё сообщение. Причина: ${m.rejectReason}\n\nТвой текст был:\n${m.draftText}\n\nЕсли сообщение всё ещё нужно, перепиши его с учётом причины.`; }
       case 'read_result': { const m = team.db.get<Message>('messages', p.messageId)!; const req = team.db.get<Message>('messages', p.requestId)!; return `Владелец одобрил твой запрос на чтение${m.taskId ? ` (задача ${m.taskId})` : ''}: «${req.finalText ?? req.draftText}».\n\n${external('Slack', m.draftText)}`; }
       case 'schedule': return `Поручение по расписанию «${p.title}»:\n\n${p.text}`;
@@ -270,6 +270,13 @@ export class Runtime {
 }
 
 /** Tools whose call in a scheduled check means the check found something worth acting on. */
+/** The agent's drafts to this person still waiting for the owner: a reply often makes them stale. */
+function waitingTo(team: Team, agentId: string, personaId: string): string {
+  const rows = team.db.all<Message>('messages', "agent_id = ? AND persona_id = ? AND direction = 'out' AND status IN ('pending_approval','pending_contact')", agentId, personaId);
+  if (!rows.length) return '';
+  return `\n\nТвои сообщения этому человеку ещё ждут одобрения владельца:\n${rows.map((r) => `- ${r.id}: ${r.draftText.replace(/\s+/g, ' ').slice(0, 200)}`).join('\n')}\nЕсли ответ сделал какое-то из них ненужным, сними его (message_withdraw).`;
+}
+
 const ACTIVE_TOOLS = ['owner_report', 'message_send', 'thread_reply', 'agent_message', 'memory_append', 'task_create', 'task_update', 'decision_propose', 'tracker_update', 'review_mark', 'review_request', 'gap_report', 'package_result', 'task_accept'];
 
 export const REASON_TITLES: Record<string, string> = {
