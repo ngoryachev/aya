@@ -4,6 +4,7 @@ import { serve } from '@hono/node-server';
 import { makeTeam, type Script } from '../test/fakes.js';
 import { createHttpApp, ensureToken } from '../src/http.js';
 import { createPersona, createProject } from '../src/seed.js';
+import { OWNER } from '../src/team.js';
 
 const c = makeTeam();
 const port = Number(process.argv[2] ?? 7460);
@@ -17,7 +18,7 @@ const pm: Script = async (w, call) => {
   }
   if (w.reason === 'external_issue') await call('task_create', { title: `Задача из трекера ${w.payload.key}`, description: 'Перенесена из трекера компании.', external_key: w.payload.key });
   if (w.reason === 'tasks_to_package') {
-    const ready = (await call('task_list', { status: 'verify' })).filter((t: any) => !t.package);
+    const ready = (await call('task_list', { status: 'verify' })).filter((t: any) => !t.package && !t.goal);
     if (!ready.length) return;
     const p = await call('package_create', { title: 'Заказы: модель и API', task_ids: ready.map((t: any) => t.id), notes: 'Проверить создание и чтение заказа.' });
     const s = await call('style_guide', { persona: 'Тестировщики' });
@@ -27,12 +28,13 @@ const pm: Script = async (w, call) => {
   if (w.reason === 'message_reply') { const pk = c.db.query<{ id: string }>("SELECT id FROM packages WHERE status = 'sent'")[0]; if (pk) await call('package_result', { package_id: pk.id, passed: true, notes: 'Тестировщики подтвердили.' }); }
 };
 const techlead: Script = async (w, call) => {
-  if (w.reason === 'tasks_to_assign') { let i = 0; for (const t of await call('task_list', { status: 'open' })) if (t.ready && !t.assignee) await call('task_assign', { task_id: t.id, assignee: i++ % 2 ? 'Дима' : 'Даша' }); }
+  if (w.reason === 'tasks_to_assign') { let i = 0; for (const t of await call('task_list', { status: 'open' })) if (t.ready && !t.assignee && !t.goal) await call('task_assign', { task_id: t.id, assignee: i++ % 2 ? 'Дима' : 'Даша' }); }
   if (w.reason === 'checkpoint') await call('checkpoint_answer', { checkpoint_id: w.payload.checkpointId, decision: 'approve', comment: 'План покрывает задачу, лишнего нет.', rationale: 'План соответствует описанию задачи и принятому решению по формату идентификаторов.', ...self });
 };
 const developer: Script = async (w, call) => {
   if (w.reason === 'task_assigned') {
     const t = await call('task_get', { task_id: w.payload.taskId });
+    if (t.goal) return;   // the goal's tasks are seeded in their states below and stay there
     if (t.title.startsWith('Модель данных')) {
       await call('task_intake', { task_id: t.id, ready: false, gaps: [{ what: 'Формат идентификаторов заказа', resolution: 'human', note: 'От него зависит схема и публичный API' }, { what: 'Какая СУБД в проекте', resolution: 'self', note: 'Посмотрел в репозитории: PostgreSQL' }] });
       await call('decision_propose', { title: 'Формат идентификаторов заказа', context: 'Проектируем модель заказов. Идентификатор попадёт в публичный API и в ссылки. Поменять его после запуска дорого.', options: [{ key: 'A', label: 'UUID v7', consequences: 'Не раскрывает число заказов, генерируется на клиенте. Длиннее в ссылках.' }, { key: 'B', label: 'Числовой автоинкремент', consequences: 'Короткий и привычный. Раскрывает объём заказов, привязан к базе.' }], recommendation: 'A', rationale: 'Идентификатор публичный, а объём заказов раскрывать не хочется.', task_id: t.id, klass: 'api', reversible: false, importance: 'high', confidence: 0.65, proposed_pivotal: true, proposed_decider: { kind: 'persona', name: 'Олег' } });
@@ -56,11 +58,57 @@ const developer: Script = async (w, call) => {
 };
 c.runner.scripts = { pm, techlead, developer };
 
-createPersona(c.team, { name: 'Олег Петров', title: 'Архитектор платформы', expertise: 'Контракты API, модель данных, интеграции', address: '@oleg', classesRequired: ['api', 'data'], classesAdvisory: ['architecture'], responseHours: 24, notes: 'Предпочитает короткие сообщения на «ты».' });
+const oleg = createPersona(c.team, { name: 'Олег Петров', title: 'Архитектор платформы', expertise: 'Контракты API, модель данных, интеграции', address: '@oleg', classesRequired: ['api', 'data'], classesAdvisory: ['architecture'], responseHours: 24, notes: 'Предпочитает короткие сообщения на «ты».' });
 createPersona(c.team, { name: 'Тестировщики', title: 'Канал тестирования', expertise: 'Приёмка готовых изменений', address: '#qa-orders' });
 createPersona(c.team, { name: 'Анна Соколова', title: 'Дизайнер продукта', expertise: 'Интерфейс, тексты, сценарии', address: '@anna', classesAdvisory: ['product'] });
 (c.team.gateway.tracker as any).create({ key: 'DEMO-7', project: 'DEMO', title: 'Заказы: первая версия', description: 'Нужны хранение, API и выгрузка заказов.' });
-createProject(c.team, { name: 'Сервис заказов', goal: 'Сделать первую версию сервиса заказов: модель данных, API и выгрузку в CSV.', repoPath: process.cwd(), executor: 'fake', trackerProject: 'DEMO' });
+const project = createProject(c.team, { name: 'Сервис заказов', goal: 'Сделать первую версию сервиса заказов: модель данных, API и выгрузку в CSV.', repoPath: process.cwd(), executor: 'fake', trackerProject: 'DEMO' });
+await seedGoal(project.id);
 c.team.exec.startTicker(1500);
+
+/** A goal with three tracks and an assembly task, every kind of blocker and a paused task: the widget as the owner meets it. */
+async function seedGoal(projectId: string) {
+  const { team } = c;
+  const pm = team.pm(projectId)!; const [dasha, dima] = team.agentsByRole(projectId, 'developer');
+  const asDasha = { kind: 'agent' as const, id: dasha!.id }; const asDima = { kind: 'agent' as const, id: dima!.id };
+  const goal = team.goals.create({ projectId, title: 'Первая версия в проде', doneCriterion: 'Покупатель оформляет и оплачивает заказ в проде, ошибок оплаты меньше 1%.', dueDate: '2026-12-25' }, OWNER);
+  const mk = (title: string, description: string, deps: string[] = [], assignee?: string) => team.createTask({ projectId, title, description, dependsOn: deps, goalId: goal.id, assigneeId: assignee ?? null }, { kind: 'agent', id: pm.id });
+  const schema = mk('Схема БД заказов и оплат', 'Таблицы заказов, позиций и платежей. Критерий: миграция проходит, тесты зелёные.', [], dasha!.id);
+  const migr = mk('Миграции и тестовые данные', 'Миграции и сиды для стенда.', [schema.id], dasha!.id);
+  const api = mk('API оформления заказа', 'POST /orders и GET /orders/:id, с валидацией корзины.', [migr.id], dima!.id);
+  const idem = mk('Идемпотентность платежей', 'Повторный запрос оплаты не списывает деньги дважды.', [api.id], dima!.id);
+  const acq = mk('Интеграция с эквайрингом банка', 'Платёжная форма банка, вебхук об оплате, возвраты.', [], dasha!.id);
+  const receipts = mk('Фискальные чеки по 54-ФЗ', 'Чек через ОФД на каждую оплату и возврат.', [acq.id], dasha!.id);
+  const monitor = mk('Мониторинг ошибок оплаты', 'Алерты на рост ошибок оплаты и на молчание вебхука.');
+  const screen = mk('Экран оплаты в приложении', 'Экран с суммой, способом оплаты и статусом платежа.', [], dima!.id);
+  const mail = mk('Письма о статусе заказа', 'Письмо покупателю: заказ принят, оплачен, отменён.', [screen.id]);
+  const e2e = mk('Сквозной тест: заказ и оплата', 'Автотест на стенде: корзина → заказ → оплата → чек → письмо.', [idem.id, receipts.id, screen.id]);
+  // two accepted in a row fold into «✓ 2»; the API waits for a check
+  team.setTaskStatus(schema.id, 'done', asDasha, 'принято'); team.setTaskStatus(migr.id, 'done', asDasha, 'принято');
+  team.setTaskStatus(api.id, 'verify', asDima);
+  team.setTaskStatus(acq.id, 'in_progress', asDasha);
+  // 🧭 a decision only the owner takes
+  team.decisions.propose({ projectId, taskId: idem.id, agentId: dima!.id, title: 'Сколько хранить ключ идемпотентности', context: 'Ключ защищает от двойного списания при повторе запроса. Чем дольше храним, тем больше места и тем дольше нельзя повторить ту же оплату намеренно.', options: [{ key: 'A', label: '24 часа', consequences: 'Меньше данных; повтор через сутки пройдёт как новая оплата.' }, { key: 'B', label: '7 дней', consequences: 'Защита и от поздних повторов банка; таблица больше.' }], recommendation: 'B', rationale: 'Банк присылает повторные уведомления до трёх суток.', klass: 'api', reversible: false, importance: 'high', confidence: 0.6, proposedPivotal: true, proposedDecider: { kind: 'owner' } });
+  // ✉️ a message waiting for the owner's approval
+  team.gateway.setContact(pm.id, oleg.id, 'approved'); team.gateway.setContact(dasha!.id, oleg.id, 'approved');
+  await team.gateway.submit({ agentId: pm.id, personaId: oleg.id, kind: 'status', taskId: api.id, text: 'Олег, API оформления заказа готово на стенде: POST /orders и GET /orders/:id. Посмотришь контракт до среды?' });
+  // ⏳ a question that went out and has no answer yet
+  const q = await team.gateway.submit({ agentId: dasha!.id, personaId: oleg.id, kind: 'question', taskId: acq.id, text: 'Олег, какой терминал банка брать для стенда: общий тестовый или выделенный под нас?' });
+  await team.gateway.approve(q.id);
+  // 🚧 blocked with a reason, 🧰 nothing to do it with, ⏸ the owner's pause
+  team.setTaskStatus(receipts.id, 'blocked', asDasha, 'банк ещё не выдал тестовую кассу ОФД');
+  team.reportGap(dima!.id, { taskId: monitor.id, what: 'Настроить алерты на ошибки оплаты', needed: 'доступ к проекту в Sentry и токен API' });
+  team.setPause(mail.id, 'ждём выбора провайдера рассылок', OWNER);
+  // the PM's layout: tracks with short labels, 👥 somebody else's work before what it holds, the assembly before the goal
+  const t = (x: { id: string }, label: string) => ({ kind: 'task' as const, taskId: x.id, label });
+  team.goals.setLayout(goal.id, {
+    tracks: [
+      { title: 'Бэкенд', items: [t(schema, 'Схема БД'), t(migr, 'Миграции'), t(api, 'API заказа'), t(idem, 'Идемпотентность')] },
+      { title: 'Оплата', items: [t(acq, 'Эквайринг'), t(receipts, 'Чеки 54-ФЗ'), t(monitor, 'Мониторинг оплат')] },
+      { title: 'Клиент', items: [{ kind: 'external', id: 'ext-design', label: 'Макет экрана оплаты', who: 'Анна Соколова', note: 'обещала к пятнице', done: false, holds: screen.id }, t(screen, 'Экран оплаты'), t(mail, 'Письма о заказе')] },
+    ],
+    assembly: [{ taskId: e2e.id, label: 'Сквозной тест' }],
+  }, { kind: 'agent', id: pm.id });
+}
 
 serve({ fetch: createHttpApp(c.team, c.runtime).fetch, port, hostname: '127.0.0.1' }, () => console.log(`demo: http://127.0.0.1:${port}/?t=${ensureToken(c.team)}`));

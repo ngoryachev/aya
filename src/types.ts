@@ -130,7 +130,49 @@ export interface Task {
   staleBase: boolean;
   /** The work is merged into the branch it was based on. */
   merged: boolean;
+  /** The goal the task works towards; a subtask without one belongs to its parent's goal. */
+  goalId: string | null;
+  /** The owner's pause, with its reason: neither a status nor a blocker. Nobody nudges or starts the task while it is set. */
+  pausedReason: string | null;
   createdAt: string; updatedAt: string;
+}
+
+export type GoalStatus = 'active' | 'achieved' | 'dropped';
+/** What a project works towards, with a test of when it is reached. A project may have several. */
+export interface Goal {
+  id: string; projectId: string; title: string; doneCriterion: string; dueDate: string | null; status: GoalStatus;
+  /** The PM's arrangement of the goal's widget; tasks it does not name are placed by their dependencies. */
+  layout: GoalLayout | null; layoutAt: string | null; layoutBy: string | null;
+  createdAt: string; updatedAt: string;
+}
+
+/** One line of a track: a task, somebody else's work the goal waits for, or a blocker pinned to a place. */
+export type GoalLayoutItem =
+  | { kind: 'task'; taskId: string; label: string }
+  | { kind: 'external'; id: string; label: string; who: string; note: string; done: boolean; holds?: string }
+  | { kind: 'blocker'; ref: { type: 'decision' | 'message'; id: string }; holds: string; label?: string };
+export interface GoalLayout { tracks: { title?: string; items: GoalLayoutItem[] }[]; assembly: { taskId: string; label: string }[] }
+
+/** A task in the widget: computed on read from its status, the merge and the owner's pause. */
+export type WidgetState = 'not_started' | 'in_progress' | 'check' | 'accepted' | 'paused' | 'blocked';
+export interface WidgetTask { kind: 'task'; taskId: string; label: string; title: string; description: string; state: WidgetState; assignee: string | null; paused: string | null; href: string }
+/** What holds the work, placed right before the task it holds. `owner`: it waits on the owner. */
+export interface WidgetBlocker {
+  kind: 'blocker'; type: 'decision' | 'approval' | 'reply' | 'blocked' | 'gap' | 'external';
+  holds: string | null; owner: boolean; label: string;
+  href?: string; decisionId?: string; messageId?: string; text?: string; to?: string;
+  who?: string; since?: string | null; canReply?: boolean; note?: string | null;
+  gapId?: string; needed?: string; externalId?: string; done?: boolean;
+}
+export interface WidgetAcceptedRun { kind: 'accepted_run'; count: number; items: WidgetTask[] }
+export type WidgetItem = WidgetTask | WidgetBlocker | WidgetAcceptedRun;
+export interface WidgetAssembly extends WidgetTask { waits: string[] }
+export interface GoalCounts { accepted: number; total: number; blockers: number; owner: number }
+export interface GoalWidget {
+  goal: Pick<Goal, 'id' | 'projectId' | 'title' | 'doneCriterion' | 'dueDate' | 'status' | 'layoutAt' | 'layoutBy'>;
+  tracks: { title: string | null; items: WidgetItem[] }[];
+  assembly: (WidgetAssembly | WidgetBlocker)[];
+  counts: GoalCounts;
 }
 
 export interface DecisionOption { key: string; label: string; consequences?: string }

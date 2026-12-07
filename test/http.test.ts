@@ -159,4 +159,25 @@ describe('http', () => {
     expect(r.json.goal).toBe('новая цель');
     expect(team.agents(p.id).map((a) => a.id)).toEqual(agents);
   });
+
+  it('creates a goal, binds a task to it with a pause and shows it in the widget', async () => {
+    const { call, team } = setup();
+    const p = (await call('POST', '/projects', { name: 'Демо', goal: 'цель', executor: 'fake', start: false })).json;
+    expect((await call('POST', '/goals', { projectId: p.id, title: 'Релиз', doneCriterion: 'в проде', dueDate: '31.12' })).status).toBe(400);
+    const g = await call('POST', '/goals', { projectId: p.id, title: 'Релиз', doneCriterion: 'в проде', dueDate: '2026-12-31' });
+    expect(g.status).toBe(201);
+    const t = (await call('POST', '/tasks', { projectId: p.id, title: 'Экран оплаты' })).json;
+    const r = await call('PATCH', `/tasks/${t.id}`, { goalId: g.json.id, pausedReason: 'ждём дизайн' });
+    expect(r.json).toMatchObject({ goalId: g.json.id, pausedReason: 'ждём дизайн' });
+    expect(team.db.all('wakeups', "reason = 'owner_change'").length).toBeGreaterThan(0);
+    const w = (await call('GET', `/goals/${g.json.id}/widget`)).json;
+    expect(w.tracks[0].items[0]).toMatchObject({ kind: 'task', taskId: t.id, state: 'paused', paused: 'ждём дизайн', href: `#task/${t.id}` });
+    expect((await call('GET', `/goals?project=${p.id}`)).json.goals[0]).toMatchObject({ id: g.json.id, counts: { total: 1, accepted: 0 } });
+    const child = (await call('POST', '/tasks', { projectId: p.id, title: 'Кнопка оплаты', parentId: t.id })).json;
+    const state = (await call('GET', `/state?project=${p.id}`)).json;
+    expect(state.goals[0]).toMatchObject({ title: 'Релиз', counts: { total: 2 } });
+    expect(state.tasks.find((x: { id: string }) => x.id === child.id)).toMatchObject({ goalId: null, goal: g.json.id });
+    expect((await call('PATCH', `/tasks/${t.id}`, { pausedReason: null })).json.pausedReason).toBeNull();
+    expect((await call('PATCH', `/goals/${g.json.id}`, { status: 'achieved' })).json.status).toBe('achieved');
+  });
 });
