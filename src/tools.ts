@@ -352,9 +352,29 @@ export const TOOLS: ToolDef[] = [
     },
   },
   {
-    name: 'remind_me', description: 'Поставить себе напоминание на время: в указанный момент тебя разбудят с этим текстом, один раз. Для всего, что надо сделать не сейчас, а к сроку («напомни владельцу утром 3-го», «проверь завтра в 10»). Не полагайся на память: без напоминания ты проснёшься только по другому поводу.',
+    name: 'remind_me', description: 'Поставить себе напоминание на время: в указанный момент тебя разбудят с этим текстом, один раз. Для всего, что надо сделать не сейчас, а к сроку («напомни владельцу утром 3-го», «проверь завтра в 10»). Не полагайся на память: без напоминания ты проснёшься только по другому поводу. То, что надо делать регулярно, ставь через routine_set, а не цепочкой напоминаний.',
     schema: { when: z.string().describe('Дата и время по местному времени сервера, например 2026-12-03T09:00'), title: z.string().min(3).max(80), text: z.string().min(10).max(1500).describe('Что сделать в этот момент: так, чтобы было понятно без контекста') },
     handler: ({ team, agent }, a) => { const s = team.schedules.remind(agent.id, new Date(a.when), a.title, a.text); return { reminder: s.id, at: s.nextRunAt }; },
+  },
+  {
+    name: 'routine_set', description: 'Завести себе регулярное дело: тебя будут будить в это время каждый день (или в указанные дни недели) с этим текстом, пока ты его не отключишь. Для того, что владелец просит делать постоянно («каждое утро присылай…»). Разовое дело ставь через remind_me. Посмотреть свои напоминания и регулярные дела — routine_list.',
+    schema: { title: z.string().min(3).max(80), text: z.string().min(10).max(1500).describe('Что делать каждый раз: так, чтобы было понятно без контекста'), at: z.string().describe('Время суток по местному времени сервера, «ЧЧ:ММ», например 09:00'), days: z.array(z.number().int().min(1).max(7)).optional().describe('Дни недели: 1 понедельник … 7 воскресенье; без них каждый день') },
+    handler: ({ team, agent }, a) => { const s = team.schedules.create({ agentId: agent.id, title: a.title, text: a.text, at: a.at, days: a.days ?? null }, new Date(), { kind: 'agent', id: agent.id }); return { routine: s.id, when: team.schedules.describe(s), next: s.nextRunAt }; },
+  },
+  {
+    name: 'routine_list', description: 'Твои напоминания и регулярные дела, которые ещё в силе: номер, название, когда сработают.',
+    schema: {},
+    handler: ({ team, agent }) => team.schedules.list(agent.projectId).filter((s) => s.agentId === agent.id && s.enabled).map((s) => ({ id: s.id, title: s.title, when: team.schedules.describe(s), next: s.nextRunAt, text: s.text.slice(0, 300) })),
+  },
+  {
+    name: 'routine_off', description: 'Отключить своё напоминание или регулярное дело, которое больше не нужно или заменено другим.',
+    schema: { id: z.string(), why: z.string().optional() },
+    handler: ({ team, agent }, a) => {
+      const s = team.schedules.list(agent.projectId).find((x) => x.id === a.id);
+      if (!s || s.agentId !== agent.id) throw new TeamError('такого твоего напоминания нет, смотри routine_list');
+      team.schedules.update(s.id, { enabled: false }, new Date(), { kind: 'agent', id: agent.id });
+      return 'Отключено.';
+    },
   },
   {
     name: 'owner_report', description: 'Сообщить владельцу то, что ему нужно узнать сейчас: человек написал что-то, что его касается; изменились планы или сроки; в регулярной проверке нашлось новое. Одна-три фразы, по сути. Не для отчёта о сделанном (он и так в итоге хода) и не для вопроса с выбором (для него decision_propose).',
@@ -441,7 +461,7 @@ function compactWidget(team: Team, goalId: string) {
   };
 }
 
-const COMMON = ['goal_list', 'goal_widget_get', 'gap_report', 'owner_report', 'report_settle', 'remind_me', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
+const COMMON = ['goal_list', 'goal_widget_get', 'gap_report', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
   pm: [...COMMON, 'goal_create', 'goal_layout_set', 'person_propose', 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],
