@@ -24,3 +24,21 @@ describe('an agent\'s own routines', () => {
     expect(c.team.schedules.list(p.id).find((x) => x.id === id)!.enabled).toBeFalsy();
   });
 });
+
+describe('an agent\'s own open decisions', () => {
+  it('replaces one with a better asked question and withdraws one that is no longer needed, but not someone else\'s or a taken one', async () => {
+    const c = makeTeam();
+    const p = createProject(c.team, { name: 'Своё', goal: 'x', executor: 'fake', start: false, team: [{ alias: 'Рита', role: 'pm' }, { alias: 'Дима', role: 'developer', boss: 'Рита' }] });
+    const rita = c.team.agentByAlias(p.id, 'Рита'); const dima = c.team.agentByAlias(p.id, 'Дима');
+    const tool = (n: string) => toolsFor('pm', []).find((t) => t.name === n)!;
+    const ask = (title: string, extra: Record<string, unknown> = {}) => callTool(tool('decision_propose'), { team: c.team, agent: rita }, { title, context: 'Поездка, которую не завершили, засчитывает простой.', options: [{ key: 'A', label: 'Завершать на последней точке' }, { key: 'B', label: 'Не делать сейчас' }], recommendation: 'A', rationale: 'x', klass: 'process', reversible: true, importance: 'medium', confidence: 0.6, proposed_pivotal: false, proposed_decider: { kind: 'owner' }, ignore_precedents: true, ...extra });
+    const first = JSON.parse((await ask('Как убрать простой поездки')).text).decision.id as string;
+    const second = JSON.parse((await ask('Как убрать простой поездки (по тексту ревьюера)', { replaces: first })).text).decision.id as string;
+    expect(c.team.decisions.get(first).status).toBe('cancelled');
+    expect(c.team.decisions.get(second).status).not.toBe('cancelled');
+    expect((await callTool(tool('decision_withdraw'), { team: c.team, agent: dima }, { decision_id: second, why: 'не моё' })).isError).toBe(true);
+    expect((await callTool(tool('decision_withdraw'), { team: c.team, agent: rita }, { decision_id: first, why: 'уже снято' })).isError).toBe(true);
+    expect((await callTool(tool('decision_withdraw'), { team: c.team, agent: rita }, { decision_id: second, why: 'вопрос отпал' })).isError).toBe(false);
+    expect(c.team.decisions.get(second).status).toBe('cancelled');
+  });
+});
