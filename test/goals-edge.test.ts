@@ -67,6 +67,16 @@ describe('goal layout: validation and stored layout', () => {
     expect(() => team.goals.setLayout(goal.id, { tracks: [], assembly: [{ taskId: a.id, label: 'я'.repeat(26) }] }, OWNER)).toThrow(/сократи/);
   });
 
+  it('goal_layout_set counts emoji labels in characters, as the server does: 25 pass, 26 are refused with the hint', async () => {
+    const { mk, goal, tool, team } = setup();
+    const a = mk('Схема');
+    const ok = await tool('goal_layout_set', { goal_id: goal.id, layout: { tracks: [{ items: [{ kind: 'task', taskId: a.id, label: '🚀'.repeat(25) }] }], assembly: [] } });
+    expect(ok.isError).toBe(false);
+    expect(team.goals.get(goal.id).layout!.tracks[0]!.items[0]).toMatchObject({ label: '🚀'.repeat(25) });
+    const long = await tool('goal_layout_set', { goal_id: goal.id, layout: { tracks: [], assembly: [{ taskId: a.id, label: '🚀'.repeat(26) }] } });
+    expect(long.isError).toBe(true);
+    expect(long.text).toMatch(/сократи/);
+  });
   it('refuses holds that point outside the layout, a duplicated external id and a ref from another project', () => {
     const { mk, goal, team } = setup();
     const a = mk('A'); const b = mk('B');
