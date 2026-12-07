@@ -108,6 +108,7 @@ function attention() {
 const PAGES = [['overview', 'Обзор'], ['inbox', 'Поручения'], ['decisions', 'Решения'], ['messages', 'Сообщения'], ['tasks', 'Задачи'], ['team', 'Команда'], ['style', 'Стиль общения'], ['autonomy', 'Автономия'], ['knowledge', 'Знания'], ['feed', 'Лента'], ['world', 'Внешний мир']];
 
 function render() {
+  if (!S) return;   // a hash change before the first state read: the read draws the page
   const att = attention();
   $('#nav').replaceChildren(h('div', { class: 'brand' }, 'aya'), ...PAGES.map(([id, title]) => h('a', { href: `#${id}`, class: route === id ? 'on' : '' }, title, att[id] ? h('span', { class: 'badge' }, att[id]) : null)));
   const p = S.projects.find((x) => x.id === S.projectId);
