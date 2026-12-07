@@ -480,6 +480,8 @@ export class ExecutorSync {
     if (direct) await this.mergePr(t.prUrl!, method ?? p.mergeMethod, p.ghUser);
     else await this.forProject(p.id).land(t.executorRef!, method);
     team.db.update('tasks', t.id, { merged: true, executorStatus: 'merged', updatedAt: now() });
+    // a goal is one big feature, accepted whole at its end: its piece is done once it is in the integration branch
+    if (t.goalId && t.status === 'verify' && t.workBase && team.integrationBranches(p.id).includes(t.workBase)) team.setTaskStatus(t.id, 'done', by, 'слита в интеграционную ветку; цель принимается целиком в конце');
     team.emit({ type: 'task.merged', projectId: p.id, actor: by, taskId: t.id, summary: `«${t.title}» слита (${team.actorName(by)})`, payload: { ref: t.executorRef, branch: t.branch } });
     team.releaseDependents(t.id);   // what waited for this work to reach the main branch can start now
     // the work is in the project branch: the PM plans what follows (a build, the testers' package, the tracker)

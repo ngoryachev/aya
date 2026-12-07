@@ -1310,6 +1310,11 @@ describe('an integration branch', () => {
     expect(c.team.task(a.id)).toMatchObject({ status: 'verify', merged: true });   // people still check it later, as a whole
     expect(c.team.stackBase(c.team.task(next.id))).toBeNull();
     expect(c.team.isReady(c.team.task(next.id))).toBe(true);
+    // a piece of a goal is done once it is in the integration branch: the goal is accepted whole at its end
+    const goal = c.team.goals.create({ projectId: project.id, title: 'v2', doneCriterion: 'v2 отправлена' }, { kind: 'owner' });
+    const piece = finished('Пейвол', 'feature/v2', 4); c.team.updateTask(piece.id, { goalId: goal.id }, { kind: 'owner' });
+    await c.team.exec.land(piece.id, by);
+    expect(c.team.task(piece.id)).toMatchObject({ status: 'done', merged: true });
   });
 });
 
