@@ -75,7 +75,21 @@ const optionLabel = (d, key) => { const o = d.options.find((x) => x.key === key)
 const section = (title, count, ...kids) => [h('h2', {}, title, count != null ? h('span', { class: 'count' }, count) : null), ...kids];
 const empty = (text) => h('div', { class: 'empty' }, text);
 const field = (label, control) => h('div', {}, h('label', {}, label), control);
-const watch = (el) => { el.addEventListener('input', () => { dirty = true; }); return el; };
+// a field the owner works with holds the page still: typing, clicking into it, dragging its corner, selecting or
+// scrolling its text. The size he gave a text box is kept across redraws (by its text), so a long draft stays open.
+const sizes = new Map();
+const watch = (el) => {
+  const hold = () => { dirty = true; };
+  for (const ev of ['input', 'focus', 'pointerdown', 'wheel', 'touchstart']) el.addEventListener(ev, hold, { passive: true });
+  if (el.tagName === 'TEXTAREA') {
+    const key = `${route}|${el.placeholder}|${el.value.slice(0, 300)}`;
+    const size = sizes.get(key); if (size) { el.style.height = size.h; if (size.w) el.style.width = size.w; }
+    const keep = () => { if (el.style.height || el.style.width) sizes.set(key, { h: el.style.height, w: el.style.width }); };
+    el.addEventListener('pointerup', keep); el.addEventListener('mouseup', keep);
+    new ResizeObserver(() => { if (el.isConnected && el.offsetHeight) keep(); }).observe(el);
+  }
+  return el;
+};
 
 function attention() {
   if (!S.projectId) return { decisions: 0, messages: 0 };
