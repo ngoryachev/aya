@@ -1,5 +1,5 @@
 import { newId, now } from './db.js';
-import { OWNER, SYSTEM, TeamError, type Team } from './team.js';
+import { OWNER, SYSTEM, TeamError, type Actor, type Team } from './team.js';
 import type { Schedule } from './types.js';
 
 /**
@@ -58,14 +58,14 @@ export class Schedules {
     if (s.days?.some((d) => !Number.isInteger(d) || d < 1 || d > 7)) throw new TeamError('дни недели — числа от 1 (понедельник) до 7 (воскресенье)');
   }
 
-  create(input: ScheduleInput, at = new Date()): Schedule {
+  create(input: ScheduleInput, at = new Date(), actor: Actor = OWNER): Schedule {
     const agent = this.team.agent(input.agentId);
     const spec = { at: input.at?.trim() || null, days: input.days?.length ? [...new Set(input.days)].sort() : null, everyMinutes: input.everyMinutes ?? null, hours: input.hours?.replace(/\s+/g, '') || null, minMinutes: input.minMinutes ?? null, paceMinutes: input.minMinutes ? input.everyMinutes ?? null : null };
     this.check(spec);
     if (!input.title.trim() || !input.text.trim()) throw new TeamError('у расписания должны быть название и поручение');
     const s: Schedule = { id: newId('sch'), projectId: agent.projectId, agentId: agent.id, title: input.title.trim(), text: input.text.trim(), ...spec, once: false, enabled: true, lastRunAt: null, nextRunAt: nextRun(spec, at).toISOString(), createdAt: now() };
     this.team.db.insert('schedules', s);
-    this.team.emit({ type: 'schedule.created', projectId: s.projectId, actor: OWNER, summary: `Расписание для ${agent.alias}: «${s.title}», ${this.describe(s)}`, payload: { scheduleId: s.id } });
+    this.team.emit({ type: 'schedule.created', projectId: s.projectId, actor, summary: `Расписание для ${agent.alias}: «${s.title}», ${this.describe(s)}`, payload: { scheduleId: s.id } });
     return s;
   }
 
@@ -81,7 +81,7 @@ export class Schedules {
     return s;
   }
 
-  update(id: string, patch: Partial<Pick<Schedule, 'title' | 'text' | 'at' | 'days' | 'everyMinutes' | 'minMinutes' | 'hours' | 'enabled'>>, at = new Date()): Schedule {
+  update(id: string, patch: Partial<Pick<Schedule, 'title' | 'text' | 'at' | 'days' | 'everyMinutes' | 'minMinutes' | 'hours' | 'enabled'>>, at = new Date(), actor: Actor = OWNER): Schedule {
     const s = this.get(id);
     if (typeof patch.hours === 'string') patch = { ...patch, hours: patch.hours.replace(/\s+/g, '') || null };
     const next = { ...s, ...patch, days: patch.days === undefined ? s.days : patch.days?.length ? [...new Set(patch.days)].sort() : null };
@@ -95,7 +95,7 @@ export class Schedules {
     next.paceMinutes = next.minMinutes ? Math.min(Math.max(s.paceMinutes ?? next.everyMinutes!, next.minMinutes), next.everyMinutes!) : null;
     const retimed = patch.at !== undefined || patch.days !== undefined || patch.everyMinutes !== undefined || patch.minMinutes !== undefined || patch.hours !== undefined || (patch.enabled === true && !s.enabled);
     this.team.db.update('schedules', id, { title: next.title.trim(), text: next.text.trim(), at: next.at, days: next.days, everyMinutes: next.everyMinutes, hours: next.hours ?? null, minMinutes: next.minMinutes, paceMinutes: next.paceMinutes, enabled: next.enabled, ...(retimed ? { nextRunAt: nextRun(next, at).toISOString() } : {}) });
-    this.team.emit({ type: 'schedule.updated', projectId: s.projectId, actor: OWNER, summary: `Расписание «${next.title}» ${patch.enabled === false ? 'остановлено' : patch.enabled === true && !s.enabled ? 'включено' : 'изменено'}`, payload: { scheduleId: id } });
+    this.team.emit({ type: 'schedule.updated', projectId: s.projectId, actor, summary: `Расписание «${next.title}» ${patch.enabled === false ? 'остановлено' : patch.enabled === true && !s.enabled ? 'включено' : 'изменено'}`, payload: { scheduleId: id } });
     return this.get(id);
   }
 
