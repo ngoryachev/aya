@@ -455,6 +455,28 @@ describe('gateway', () => {
     expect(sent).toEqual([{ to: 'C0PODCHAN1', text: 'Да, клиент работает как задумано.', threadId: 'C0PODCHAN1:300.000001' }]);   // the owner's edit goes out, once
   });
 
+  it('writes to a person in a channel the owner opened, mentioning them, and hears the answer from that thread', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!; const sent: any[] = [];
+    const olya = c.team.db.insert('personas', { ...c.team.persona(expert.id), id: 'per_olya', name: 'Оля', channel: 'slack', address: 'U0OLYA0001' }) && c.team.persona('per_olya');
+    c.team.gateway.setContact(pm.id, olya.id, 'approved');
+    c.team.gateway.channels.set('slack', { name: 'slack', send: async (m) => { sent.push(m); return { externalId: '400.000001', threadId: m.threadId ?? `${m.to}:400.000001` }; }, replies: async () => [] });
+    const ask = (channelId: string) => c.team.gateway.submit({ agentId: pm.id, personaId: olya.id, kind: 'question', text: 'Кто собирает пейвол?', channelId });
+    await expect(ask('C0PODCHAN1')).rejects.toThrow(/не открыл команде ни одного канала/);
+    c.db.update('projects', project.id, { writeChannels: 'C0PODCHAN1', signature: 'none' });
+    await expect(ask('C0PUBLIC01')).rejects.toThrow(/команда не пишет/);
+    const m = await ask('C0PODCHAN1');
+    expect(m).toMatchObject({ status: 'pending_approval', threadId: null, action: { type: 'channel_post', conversation: 'C0PODCHAN1' } });
+    await c.team.gateway.approve(m.id, {});
+    expect(sent).toEqual([{ to: 'C0PODCHAN1', text: '<@U0OLYA0001> Кто собирает пейвол?', threadId: null }]);
+    expect(c.team.gateway.message(m.id)).toMatchObject({ status: 'sent', threadId: 'C0PODCHAN1:400.000001' });
+    // her answer in that thread comes back as from her, and the next message goes into the same thread
+    const back = c.team.gateway.receive({ threadId: 'C0PODCHAN1:400.000001', text: 'Дизайнер, на этой неделе.' });
+    expect(back).toMatchObject({ direction: 'in', personaId: olya.id });
+    const again = await c.team.gateway.submit({ agentId: pm.id, personaId: olya.id, kind: 'question', text: 'Спасибо!', replyTo: back.id, channelId: 'C0PODCHAN1' });
+    expect(again).toMatchObject({ threadId: 'C0PODCHAN1:400.000001', action: null });
+  });
+
   it('stops secrets and code at the border', async () => {
     start(); await c.runtime.settle();
     const dev = c.team.agentByAlias(project.id, 'Даша');

@@ -216,7 +216,9 @@ export interface Message {
     /** the owner's own pull request, announced in the review channel for the reviewers */
     | { type: 'review_request'; conversation: string; prUrl: string }
     /** an answer in a thread of one of the team's chat channels, in the owner's name */
-    | { type: 'thread_reply'; conversation: string; ts: string } | null;
+    | { type: 'thread_reply'; conversation: string; ts: string }
+    /** a message to a person in one of the team's chat channels, mentioning them, instead of a direct message */
+    | { type: 'channel_post'; conversation: string } | null;
   createdAt: string; sentAt: string | null;
 }
 

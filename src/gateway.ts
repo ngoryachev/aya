@@ -76,6 +76,8 @@ export interface SubmitInput {
   decisionId?: string | null; taskId?: string | null;
   /** An earlier message of the conversation, sent or received: this one goes into the same thread. */
   replyTo?: string | null;
+  /** A channel the owner opened for the team: the message goes there, mentioning the person, instead of a direct message. */
+  channelId?: string | null;
 }
 
 /**
@@ -192,11 +194,18 @@ export class Gateway {
     const origin = input.replyTo ? this.message(input.replyTo) : null;
     if (origin && (origin.personaId !== persona.id || origin.projectId !== project.id)) throw new TeamError('reply_to — сообщение из переписки с этим же человеком в этом проекте');
     if (origin && !origin.threadId) throw new TeamError('у того сообщения ещё нет треда: оно не отправлено');
+    const channelId = input.channelId?.trim() || null;
+    if (channelId) {
+      const open = this.openChannels(project);
+      if (!open.includes(channelId)) throw new TeamError(open.length ? `в канал ${channelId} команда не пишет. Владелец открыл: ${open.join(', ')}` : 'владелец не открыл команде ни одного канала: пиши в личку');
+      if (persona.channel !== 'slack') throw new TeamError(`${persona.name} не в Slack: в канал его не позвать, пиши как обычно`);
+    }
     const m: Message = {
       id: newId('m'), projectId: project.id, direction: 'out', channel: persona.channel, agentId: agent.id, personaId: persona.id, kind: input.kind,
-      threadId: origin?.threadId ?? this.threadFor(input.decisionId ?? null, persona.id), decisionId: input.decisionId ?? null, taskId: input.taskId ?? null,
+      // a new message in a channel starts its own thread there; a reply goes into the thread it answers
+      threadId: origin?.threadId ?? (channelId ? null : this.threadFor(input.decisionId ?? null, persona.id)), decisionId: input.decisionId ?? null, taskId: input.taskId ?? null,
       draftText: input.text, finalText: null, status: violations.length ? 'blocked' : contact?.status === 'approved' ? 'pending_approval' : 'pending_contact',
-      edited: false, violations, externalId: null, rejectReason: null, action: null, createdAt: now(), sentAt: null,
+      edited: false, violations, externalId: null, rejectReason: null, action: channelId && !origin ? { type: 'channel_post', conversation: channelId } : null, createdAt: now(), sentAt: null,
     };
     team.db.insert('messages', m);
     if (violations.length) { team.emit({ type: 'gateway.blocked', projectId: project.id, actor: { kind: 'agent', id: agent.id }, decisionId: m.decisionId, taskId: m.taskId, summary: `Сообщение ${agent.alias} → ${persona.name} остановлено политикой: ${violations.join('; ')}`, payload: { messageId: m.id, violations } }); return m; }
@@ -223,6 +232,11 @@ export class Gateway {
     return { state: last.state.toLowerCase() as Review['state'], url: last.html_url, comments, open: pull.state === 'open' };
   };
 
+  /** The channels the owner opened for the team to write in: the ones he listed and the review channel. */
+  openChannels(project: Project): string[] {
+    return [...new Set([...(project.writeChannels ?? '').split(',').map((x) => x.trim()).filter(Boolean), ...(project.reviewChannel ? [project.reviewChannel] : [])])];
+  }
+
   /**
    * An answer in a thread of a channel the owner opened for the team. It goes out in the owner's name, so it always
    * waits for the owner unless the owner lifted that. The thread has to exist: a wrong mark would start a new
@@ -231,7 +245,7 @@ export class Gateway {
   async submitThreadReply(input: { agentId: string; channelId: string; threadTs: string; text: string; taskId?: string | null }): Promise<Message> {
     const { team } = this; const agent = team.agent(input.agentId); const project = team.project(agent.projectId);
     // the review channel is one the team already writes in: a thread there can be answered too
-    const allowed = [...new Set([...(project.writeChannels ?? '').split(',').map((x) => x.trim()).filter(Boolean), ...(project.reviewChannel ? [project.reviewChannel] : [])])];
+    const allowed = this.openChannels(project);
     if (!allowed.includes(input.channelId)) throw new TeamError(allowed.length ? `в канал ${input.channelId} команда не пишет. Владелец открыл для ответов в тредах: ${allowed.join(', ')}` : 'владелец не открыл ни одного канала для ответов команды');
     if (!/^\d+\.\d+$/.test(input.threadTs)) throw new TeamError('thread_ts — метка времени первого сообщения треда, вида 1796133144.738129');
     if (!input.text.trim()) throw new TeamError('пустой текст');
@@ -491,11 +505,14 @@ export class Gateway {
       const persona = team.persona(m.personaId!);
       const channel = this.channels.get(m.channel);
       if (!channel) throw new TeamError(`канал «${m.channel}» не подключён`);
-      const r = await channel.send({ to: persona.address || persona.name, text: signed, threadId: m.threadId });
+      // in a channel the person is mentioned, so it reaches them and everyone there sees it
+      const inChannel = m.action?.type === 'channel_post';
+      const mention = inChannel && /^[UW][A-Z0-9]{6,}$/.test(persona.address) ? `<@${persona.address}> ` : '';
+      const r = await channel.send({ to: inChannel ? m.action!.conversation : persona.address || persona.name, text: mention + signed, threadId: m.threadId });
       externalId = r.externalId; threadId = r.threadId;
     }
     team.db.update('messages', m.id, { status: 'sent', finalText: signed, externalId, threadId, sentAt: now() });
-    team.emit({ type: 'gateway.sent', projectId: m.projectId, actor: agent ? { kind: 'agent', id: agent.id } : SYSTEM, decisionId: m.decisionId, taskId: m.taskId, summary: m.action ? `В трекер ${m.action.key}: ${m.draftText.replace(/\n/g, '; ')}` : `Отправлено ${agent?.alias ?? ''} → ${team.persona(m.personaId!).name}`, payload: { messageId: m.id, channel: m.channel } });
+    team.emit({ type: 'gateway.sent', projectId: m.projectId, actor: agent ? { kind: 'agent', id: agent.id } : SYSTEM, decisionId: m.decisionId, taskId: m.taskId, summary: m.action?.type === 'tracker_update' ? `В трекер ${m.action.key}: ${m.draftText.replace(/\n/g, '; ')}` : `Отправлено ${agent?.alias ?? ''} → ${m.action?.type === 'channel_post' ? `канал ${m.action.conversation}, ` : ''}${team.persona(m.personaId!).name}`, payload: { messageId: m.id, channel: m.channel } });
     const sent = this.message(m.id);
     void this.maybeSubstitute(sent).catch((e) => team.emit({ type: 'gateway.error', projectId: m.projectId, actor: SYSTEM, summary: `ИИ-подмена не ответила: ${e instanceof Error ? e.message : String(e)}` }));
     return sent;
