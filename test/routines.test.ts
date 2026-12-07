@@ -42,3 +42,24 @@ describe('an agent\'s own open decisions', () => {
     expect(c.team.decisions.get(second).status).toBe('cancelled');
   });
 });
+
+describe('a goal\'s board kept live', () => {
+  it('tells the PM when something about a goal changes, once while it waits, and not about its own steps or work outside goals', async () => {
+    const c = makeTeam();
+    const p = createProject(c.team, { name: 'Своё', goal: 'x', executor: 'fake', start: false, team: [{ alias: 'Рита', role: 'pm' }, { alias: 'Дима', role: 'developer', boss: 'Рита' }] });
+    const rita = c.team.agentByAlias(p.id, 'Рита');
+    const owner = { kind: 'owner' as const };
+    const g = c.team.goals.create({ projectId: p.id, title: 'v2', doneCriterion: 'v2 отправлена' }, owner);
+    const inGoal = c.team.createTask({ projectId: p.id, title: 'Пейвол' }, owner); c.team.updateTask(inGoal.id, { goalId: g.id }, owner);
+    const outside = c.team.createTask({ projectId: p.id, title: 'Опечатка' }, owner);
+    const woke = () => c.team.db.all<{ payload: { goalId: string } }>('wakeups', "agent_id = ? AND reason = 'goal_changed'", rita.id);
+    c.team.setTaskStatus(outside.id, 'blocked', owner, 'ждём');
+    expect(woke()).toHaveLength(0);
+    c.team.setTaskStatus(inGoal.id, 'blocked', { kind: 'agent', id: rita.id }, 'её шаг');
+    expect(woke()).toHaveLength(0);
+    c.team.setTaskStatus(inGoal.id, 'open', owner);
+    c.team.setTaskStatus(inGoal.id, 'blocked', owner, 'ждём инстанс');
+    expect(woke()).toHaveLength(1);
+    expect(woke()[0]!.payload.goalId).toBe(g.id);
+  });
+});

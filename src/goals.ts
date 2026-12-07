@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { newId, now } from './db.js';
 import { SYSTEM, TeamError, type Actor, type Team } from './team.js';
-import type {
+import type { TeamEvent,
   Agent, Decision, Gap, Goal, GoalCounts, GoalLayout, GoalLayoutItem, GoalStatus, GoalWidget, Message, Package, Persona, Schedule, Task,
   WidgetAssembly, WidgetBlocker, WidgetItem, WidgetState, WidgetTask,
 } from './types.js';
@@ -59,8 +59,26 @@ interface Scope {
  * Goals of a project and the widget of the progress to each: tracks of tasks from «Начало» down to «Цель», with what
  * holds the work placed right before what it holds. Everything but the PM's layout is computed on read.
  */
+/** What changes a goal's board: the state of its work, decisions and the talk with people about it. */
+const GOAL_EVENTS = /^(task\.(status|merged|blocked|assigned)|decision\.(candidate|classified|resolved|cancelled|overridden)|gateway\.(received|sent|approval_needed|rejected)|gap\.(reported|closed)|package\.)/;
+
 export class Goals {
-  constructor(private team: Team) {}
+  constructor(private team: Team) {
+    // the board is kept by the PM: as soon as something about a goal changes, the PM is told, not only by the clock
+    team.onEvent((e) => { try { this.onEvent(e); } catch { /* a board must not break the change */ } });
+  }
+
+  private onEvent(e: TeamEvent) {
+    if (!e.projectId || !GOAL_EVENTS.test(e.type)) return;
+    const pm = this.team.pm(e.projectId); if (!pm) return;
+    if (e.actorKind === 'agent' && e.actorId === pm.id) return;   // the PM's own steps: it knows them
+    let taskId = e.taskId;
+    if (!taskId && e.decisionId) taskId = this.team.db.get<{ taskId: string | null }>('decisions', e.decisionId)?.taskId ?? null;
+    if (!taskId) return;
+    const t = this.team.db.get<Task>('tasks', taskId); if (!t?.goalId) return;
+    const g = this.team.db.get<Goal>('goals', t.goalId); if (!g || g.status !== 'active') return;
+    this.team.wake(pm.id, 'goal_changed', { goalId: g.id, what: e.summary }, `goal:${g.id}`);
+  }
 
   list(projectId: string, status?: GoalStatus): Goal[] { return status ? this.team.db.all<Goal>('goals', 'project_id = ? AND status = ? ORDER BY created_at', projectId, status) : this.team.db.all<Goal>('goals', 'project_id = ? ORDER BY created_at', projectId); }
   get(id: string): Goal { const g = this.team.db.get<Goal>('goals', id); if (!g) throw new TeamError(`цель ${id} не найдена`, 404); return g; }
