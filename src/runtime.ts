@@ -229,6 +229,7 @@ export class Runtime {
       `Рекомендация автора (${team.agent(d.agentId).alias}): ${d.recommendation}. ${d.rationale}`, `Класс: ${d.klass}, обратимое: ${d.reversible ? 'да' : 'нет'}`,
     ].join('\n');
     switch (w.reason) {
+      case 'goal_changed': { const g = team.goals.get(p.goalId); return `По цели «${g.title}» (${g.id}) изменилось: ${p.what}. Владелец смотрит на доску цели, она должна быть актуальной сразу. Посмотри goal_widget_get; если раскладка устарела (внешние пункты сделаны или появились, новая задача без трека, метка врёт), обнови её через goal_layout_set. Состояния задач и блокеры доска берёт сама, их не переписывай. Если всё и так верно, ничего не делай и коротко заверши ход.`; }
       case 'project_started': return `Проект запущен. Цель: ${team.project(agent.projectId).goal}\n\nПосмотри состав команды (team_roster), изучи репозиторий и трекер, разбей цель на задачи с зависимостями (task_create). Назначать исполнителей будет техлид.`;
       case 'external_issue': return `В трекере компании появилась задача ${p.key}. Прочитай её (tracker_get) и реши: взять как есть одной задачей или разбить на подзадачи. Создай внутренние задачи с external_key=${p.key}.`;
       case 'tasks_to_assign': { const ts = team.tasks(agent.projectId).filter((t) => !t.assigneeId && !t.takenOver && team.isReady(t)); return `Есть готовые к работе задачи без исполнителя:\n${ts.map(taskLine).join('\n') || '(уже разобраны)'}\n\nНазначь их разработчикам (task_assign) с учётом загрузки (task_list).`; }
@@ -272,6 +273,7 @@ export class Runtime {
 const ACTIVE_TOOLS = ['owner_report', 'message_send', 'thread_reply', 'agent_message', 'memory_append', 'task_create', 'task_update', 'decision_propose', 'tracker_update', 'review_mark', 'review_request', 'gap_report', 'package_result', 'task_accept'];
 
 export const REASON_TITLES: Record<string, string> = {
+  goal_changed: 'изменения по цели',
   project_started: 'старт проекта', external_issue: 'задача из трекера', tasks_to_assign: 'назначение задач', task_assigned: 'новая задача', task_blocked: 'задача заблокирована',
   tasks_to_package: 'сбор пакета', dependents_review: 'пересмотр зависимых задач', decision_to_decide: 'принять решение', decision_send_package: 'пакет решения эксперту',
   decision_resolved: 'решение принято', decision_overridden: 'решение изменено владельцем', message_reply: 'ответ эксперта', message_rejected: 'сообщение отклонено', read_result: 'прочитанное в Slack', schedule: 'по расписанию',
