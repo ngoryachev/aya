@@ -13,7 +13,7 @@ import { MockTracker } from './gateway.js';
 import { builtinPrompt, createPersona, createProject } from './seed.js';
 import { REVERT_REASONS, type Setup } from './knowledge.js';
 import { REASON_TITLES, rolePromptText, type Runtime } from './runtime.js';
-import { TOOLS } from './tools.js';
+import { TOOLS, WEB_TOOLS } from './tools.js';
 
 const UI_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'ui');
 const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
@@ -32,7 +32,7 @@ const roleMcp = z.object({
 /** What the owner may set on a role besides its memory and text. */
 const roleBody = z.object({
   title: z.string().trim().min(1).optional(), responsibilities: z.string().optional(),
-  tools: z.array(z.string()).refine((t) => t.every((n) => TOOLS.some((x) => x.name === n)), 'неизвестный инструмент команды').optional(),
+  tools: z.array(z.string()).refine((t) => t.every((n) => WEB_TOOLS.includes(n) || TOOLS.some((x) => x.name === n)), 'неизвестный инструмент команды').optional(),
   canDecide: z.array(z.enum(DECISION_CLASSES)).optional(),
   mcp: z.array(roleMcp).refine((l) => new Set(l.map((m) => m.name)).size === l.length, 'имена серверов повторяются').optional(),
 });

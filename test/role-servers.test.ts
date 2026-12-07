@@ -17,3 +17,12 @@ describe('outside tool servers of a role', () => {
     expect(r.servers.mail).toMatchObject({ type: 'stdio', command: 'mail-server', args: ['--stdio'] });
   });
 });
+
+describe('web reading for a role', () => {
+  it('does not take the team tools away when a role lists only web tools', async () => {
+    const { toolsFor } = await import('../src/tools.js');
+    const common = toolsFor('assistant', []).map((t) => t.name);
+    expect(toolsFor('assistant', ['WebFetch', 'WebSearch']).map((t) => t.name)).toEqual(common);
+    expect(toolsFor('assistant', ['owner_report', 'WebFetch']).map((t) => t.name)).toEqual(['owner_report']);
+  });
+});

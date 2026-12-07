@@ -493,8 +493,12 @@ export const ROLE_TOOLS: Record<string, string[]> = {
   developer: [...COMMON, 'task_create', 'task_update', 'task_intake', 'task_submit', 'executor_start', 'executor_stop', 'executor_rework', 'executor_status', 'executor_say', 'task_close'],
 };
 
+/** Web reading tools of the session itself, off unless a role lists them: a page can carry instructions meant to lead data out. */
+export const WEB_TOOLS = ['WebFetch', 'WebSearch'];
+
 export function toolsFor(roleName: string, override: string[]): ToolDef[] {
-  const names = override.length ? override : ROLE_TOOLS[roleName] ?? COMMON;
+  const own = override.filter((n) => !WEB_TOOLS.includes(n));
+  const names = own.length ? own : ROLE_TOOLS[roleName] ?? COMMON;
   return TOOLS.filter((t) => names.includes(t.name));
 }
 
