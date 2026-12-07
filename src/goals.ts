@@ -130,7 +130,7 @@ export class Goals {
     // in the order they were made: tasks made within one millisecond keep it
     const tasks = new Map(db.all<Task>('tasks', 'project_id = ? ORDER BY rowid', projectId).map((t) => [t.id, t]));
     const deps = new Map<string, string[]>();
-    for (const r of db.query<{ task_id: string; depends_on: string }>('SELECT d.task_id, d.depends_on FROM task_deps d JOIN tasks t ON t.id = d.task_id WHERE t.project_id = ?', projectId)) deps.set(r.task_id, [...deps.get(r.task_id) ?? [], r.depends_on]);
+    for (const r of db.query<{ task_id: string; depends_on: string }>('SELECT d.task_id, d.depends_on FROM task_deps d JOIN tasks t ON t.id = d.task_id LEFT JOIN tasks dt ON dt.id = d.depends_on WHERE t.project_id = ? ORDER BY dt.rowid', projectId)) deps.set(r.task_id, [...deps.get(r.task_id) ?? [], r.depends_on]);
     return {
       tasks, deps,
       decisions: new Map(db.all<Decision>('decisions', 'project_id = ? ORDER BY created_at', projectId).map((d) => [d.id, d])),

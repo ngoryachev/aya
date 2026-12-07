@@ -120,9 +120,11 @@ export const TOOLS: ToolDef[] = [
       options: z.array(z.object({ key: z.string().describe('Короткий ключ: A, B, C'), label: z.string(), consequences: z.string().optional().describe('Что будет, если выбрать этот вариант') })).min(2),
       recommendation: z.string().describe('Ключ варианта, который ты бы выбрал'), rationale: z.string().describe('Почему'),
       task_id: z.string().optional(), ...assessment, ignore_precedents: z.boolean().optional(),
+      replaces: z.string().optional().describe('Твоё ещё не принятое решение, которое это заменяет (переписал вопрос, появились новые данные): старое снимется, чтобы владельцу не пришли два одинаковых вопроса'),
     },
     handler: (ctx, a) => {
       const { team, agent } = ctx;
+      const old = a.replaces ? ownOpenDecision(team, agent, a.replaces) : null;
       if (!a.ignore_precedents) {
         const strong = team.decisions.precedents(agent.projectId, `${a.title} ${a.context}`, a.klass).filter((x) => x.score >= 0.6);
         if (strong.length) return { precedent_found: strong.map((x) => decisionView(team, x.decision)), next: 'Похоже, этот вопрос уже решали. Если прецедент отвечает на него, действуй по нему. Если вопрос другой, повтори вызов с ignore_precedents=true.' };
@@ -131,8 +133,14 @@ export const TOOLS: ToolDef[] = [
         projectId: agent.projectId, taskId: a.task_id ?? null, agentId: agent.id, title: a.title, context: a.context, options: a.options, recommendation: a.recommendation, rationale: a.rationale,
         klass: a.klass, reversible: a.reversible, importance: a.importance, confidence: a.confidence, proposedPivotal: a.proposed_pivotal, proposedDecider: resolveDecider(ctx, a.proposed_decider),
       });
+      if (old) team.decisions.cancel(old.id, { kind: 'agent', id: agent.id }, `заменено решением ${d.id}`);
       return { decision: decisionView(team, d), next: d.status === 'resolved' ? `Решение принято: ${d.chosen}. Действуй.` : d.status === 'candidate' ? 'Кандидат ждёт классификации владельцем. Заверши ход; не действуй так, будто решение принято.' : 'Решение направлено решающему. Заверши ход, тебя разбудят с результатом.' };
     },
+  },
+  {
+    name: 'decision_withdraw', description: 'Снять своё решение, которое ещё не принято: вопрос отпал, он дублирует другое твоё решение или ты задал его не так. Владелец его больше не увидит. Чтобы задать вопрос заново, лучше decision_propose с replaces.',
+    schema: { decision_id: z.string(), why: z.string().min(3).describe('Почему снимаешь, одной фразой') },
+    handler: ({ team, agent }, a) => { const d = ownOpenDecision(team, agent, a.decision_id); team.decisions.cancel(d.id, { kind: 'agent', id: agent.id }, a.why); return 'Снято.'; },
   },
   {
     name: 'decision_get', description: 'Состояние решения: варианты, кто решает, что выбрано.',
@@ -462,7 +470,15 @@ function compactWidget(team: Team, goalId: string) {
   };
 }
 
-const COMMON = ['goal_list', 'goal_widget_get', 'gap_report', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
+/** A decision of this agent that nobody has taken yet: the only kind it may take back. */
+function ownOpenDecision(team: Team, agent: Agent, id: string) {
+  const d = team.decisions.get(id);
+  if (d.agentId !== agent.id) throw new TeamError(`решение ${id} предлагал не ты`);
+  if (d.status !== 'candidate' && d.status !== 'awaiting') throw new TeamError(`решение ${id} уже ${d.status === 'resolved' ? 'принято' : 'снято'}`);
+  return d;
+}
+
+const COMMON = ['decision_withdraw', 'goal_list', 'goal_widget_get', 'gap_report', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
   pm: [...COMMON, 'goal_create', 'goal_layout_set', 'person_propose', 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],
