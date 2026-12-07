@@ -654,10 +654,21 @@ function knowledgeCard(k) {
       : h('button', { onclick: () => act('POST', `/knowledge/${k.id}/restore`, {}, 'Возвращено') }, 'Вернуть')));
 }
 
+/** How often or when a schedule runs, changed in place: minutes for an interval, the time of day for a daily one. */
+function timing(s) {
+  if (s.once) return null;
+  const every = !!s.everyMinutes;
+  const input = watch(h('input', every ? { type: 'number', min: s.minMinutes ? 1 : 5, step: 5, value: s.everyMinutes, style: 'width:5em', title: 'Как часто, в минутах' } : { type: 'time', value: s.at, title: 'Во сколько' }));
+  const save = () => { const v = every ? Number(input.value) : input.value; if (!v || (every && v === s.everyMinutes) || (!every && v === s.at)) return; act('PATCH', `/schedules/${s.id}`, every ? { everyMinutes: v } : { at: v }, 'Расписание изменено'); };
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
+  return h('label', { class: 'inline' }, every ? 'каждые' : 'в', input, every ? 'мин' : null, h('button', { onclick: save }, 'Сохранить'));
+}
+
 function scheduleCard(s) {
   const a = S.agents.find((x) => x.id === s.agentId);
   return h('div', { class: 'card' }, h('div', { class: 'row' }, h('b', {}, s.title), h('span', { class: 'chip' }, a ? a.alias : s.agentId), h('span', { class: 'chip acc' }, s.when), !s.enabled ? h('span', { class: 'chip warn' }, 'остановлено') : null, h('span', { class: 'grow' }),
       h('span', { class: 'muted small' }, s.enabled ? `следующий запуск: ${time(s.nextRunAt)}` : ''),
+      timing(s),
       h('button', { onclick: () => act('PATCH', `/schedules/${s.id}`, { enabled: !s.enabled }) }, s.enabled ? 'Остановить' : 'Включить'),
       h('button', { onclick: () => confirm(`Удалить расписание «${s.title}»?`) && act('DELETE', `/schedules/${s.id}`, undefined, 'Удалено') }, 'Удалить')),
     h('div', { class: 'pre small', style: 'margin-top:6px' }, s.text));
