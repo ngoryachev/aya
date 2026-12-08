@@ -1,6 +1,6 @@
 import { newId, now } from './db.js';
 import { OWNER, SYSTEM, TeamError, type Actor, type Team } from './team.js';
-import type { Schedule } from './types.js';
+import type { Schedule, Task } from './types.js';
 
 /**
  * Work that comes round by the clock. An agent sleeps until an event wakes it, so the clock is one more source of
@@ -135,6 +135,11 @@ export class Schedules {
     for (const s of this.team.db.all<Schedule>('schedules', 'enabled = 1 AND next_run_at <= ?', at.toISOString())) {
       if (this.team.project(s.projectId).status !== 'active') continue;
       const agent = this.team.agent(s.agentId);
+      if (s.once && this.overtaken(s)) {
+        this.team.db.update('schedules', s.id, { lastRunAt: at.toISOString(), enabled: false });
+        this.team.emit({ type: 'schedule.dropped', projectId: s.projectId, actor: SYSTEM, summary: `«${s.title}» (${agent.alias}) снято без срабатывания: все задачи из напоминания уже закрыты`, payload: { scheduleId: s.id } });
+        continue;
+      }
       this.team.db.update('schedules', s.id, s.once ? { lastRunAt: at.toISOString(), enabled: false } : { lastRunAt: at.toISOString(), nextRunAt: nextRun(s, at).toISOString() });
       // an agent that has not got to the previous run yet is not given the same assignment twice
       if (!this.team.wake(agent.id, 'schedule', { scheduleId: s.id, title: s.title, text: s.text }, `sch:${s.id}`)) continue;
@@ -142,6 +147,16 @@ export class Schedules {
       n++;
     }
     return n;
+  }
+
+  /**
+   * A reminder about tasks that have all been closed since it was set: nobody is left to act on it. Its author may
+   * have forgotten it, and nobody else can switch it off.
+   */
+  private overtaken(s: Schedule): boolean {
+    const ids = [...new Set(`${s.title}\n${s.text}`.match(/\bt_[a-z0-9]{10}\b/g) ?? [])];
+    const tasks = ids.map((id) => this.team.db.get<Task>('tasks', id)).filter((t): t is Task => !!t);
+    return tasks.length > 0 && tasks.length === ids.length && tasks.every((t) => t.status === 'done' || t.status === 'obsolete' || t.status === 'cancelled');
   }
 
   start(everyMs = 30_000) { this.stop(); this.timer = setInterval(() => { try { this.tick(); } catch (e) { console.warn(`[aya] schedules: ${e instanceof Error ? e.message : String(e)}`); } }, everyMs); this.timer.unref(); }
