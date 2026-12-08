@@ -271,6 +271,23 @@ describe('schedules', () => {
     expect(c.team.schedules.tick(new Date(2026, 11, 10, 9, 0))).toBe(0);   // once
   });
 
+  it('drops a reminder whose tasks have all been closed since, instead of waking its author', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!; const by = { kind: 'agent' as const, id: pm.id }; const got: string[] = [];
+    c.runner.scripts.pm = async (w) => { if (w.reason === 'schedule') got.push(String(w.payload.title)); };
+    const a = c.team.createTask({ projectId: project.id, title: 'A', description: '' }, by);
+    const b = c.team.createTask({ projectId: project.id, title: 'B', description: '' }, by);
+    const t0 = new Date(2026, 11, 2, 16, 0); const when = new Date(2026, 11, 3, 9, 0);
+    const stale = c.team.schedules.remind(pm.id, when, 'Старое', `Проверить ${a.id}`, t0);
+    const live = c.team.schedules.remind(pm.id, when, 'Живое', `Проверить ${a.id} и запустить ${b.id}`, t0);
+    c.team.setTaskStatus(a.id, 'obsolete', by);
+    expect(c.team.schedules.tick(when)).toBe(1);
+    await c.runtime.settle();
+    expect(got).toEqual(['Живое']);
+    expect(c.team.schedules.get(stale.id).enabled).toBe(false);
+    expect(c.team.schedules.get(live.id).enabled).toBe(false);
+  });
+
   it('checks often while something is going on and backs off when it gets quiet', async () => {
     start(); await c.runtime.settle();
     const pm = c.team.pm(project.id)!; let news = false;
