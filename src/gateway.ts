@@ -11,7 +11,7 @@ export interface Channel {
   name: string;
   send(msg: { to: string; text: string; threadId: string | null }): Promise<{ externalId: string; threadId: string }>;
   /** What people wrote in these threads after the given message ids. A channel without it has no way to hear answers by itself. */
-  replies?(threads: { threadId: string; after: string }[]): Promise<{ threadId: string; ts: string; author: string; authorId?: string; text: string }[]>;
+  replies?(threads: { threadId: string; after: string }[]): Promise<{ threadId: string; ts: string; author: string; authorId?: string; text: string; fromSender?: boolean }[]>;
   /** Puts a reaction on a message of a conversation. */
   react?(conversation: string, ts: string, emoji: string): Promise<void>;
   /** Whether the conversation already has a message with this phrase. */
@@ -597,6 +597,7 @@ export class Gateway {
         }
         for (const r of replies.sort((a, b) => Number(a.ts) - Number(b.ts))) {
           const t = threads.get(r.threadId); if (!t || t.known.has(r.ts) || !r.text.trim()) continue;
+          if (r.fromSender) continue;   // the owner wrote there by hand: that is not the other side answering
           t.known.add(r.ts); this.receive({ threadId: r.threadId, text: r.text, externalId: r.ts, author: r.author, authorId: r.authorId }); got++;
         }
       }

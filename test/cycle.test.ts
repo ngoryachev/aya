@@ -562,7 +562,7 @@ describe('gateway', () => {
     start(); await c.runtime.settle();
     const pm = c.team.pm(project.id)!; const woken: string[] = [];
     c.runner.scripts.pm = async (w) => { woken.push(w.reason); };
-    let inThread: { threadId: string; ts: string; author: string; authorId?: string; text: string }[] = [{ threadId: 'C0QA00001:500.000001', ts: '500.000001', author: 'Owner', text: 'Тред' }];
+    let inThread: { threadId: string; ts: string; author: string; authorId?: string; text: string; fromSender?: boolean }[] = [{ threadId: 'C0QA00001:500.000001', ts: '500.000001', author: 'Owner', text: 'Тред' }];
     c.team.gateway.channels.set('slack', { name: 'slack', send: async (m) => ({ externalId: '501.000001', threadId: m.threadId! }),
       replies: async (threads) => inThread.filter((r) => threads.some((t) => t.threadId === r.threadId && Number(r.ts) > Number(t.after))) });
     c.db.update('projects', project.id, { writeChannels: 'C0QA00001' });
@@ -572,7 +572,9 @@ describe('gateway', () => {
 
     const kris = createPersona(c.team, { name: 'Кристина', title: 'QA', channel: 'slack', address: 'U0KRIS001' });
     inThread = [...inThread, { threadId: 'C0QA00001:500.000001', ts: '501.000001', author: 'Owner', text: 'Можно сливать?' },
-      { threadId: 'C0QA00001:500.000001', ts: '502.000000', author: 'Kristina', authorId: 'U0KRIS001', text: 'Так, сливайте' }];
+      { threadId: 'C0QA00001:500.000001', ts: '501.500000', author: 'Owner', authorId: 'U0OWNER01', text: 'Кристина?', fromSender: true } ];
+    expect(await c.team.gateway.pollReplies()).toBe(0);   // the owner adding a line by hand is not an answer
+    inThread = [...inThread, { threadId: 'C0QA00001:500.000001', ts: '502.000000', author: 'Kristina', authorId: 'U0KRIS001', text: 'Так, сливайте' }];
     expect(await c.team.gateway.pollReplies()).toBe(1);
     await c.runtime.settle();
     const got = c.team.gateway.messages(project.id).find((x) => x.direction === 'in' && x.threadId === 'C0QA00001:500.000001')!;

@@ -20,7 +20,8 @@ export interface ReadResult { calls: OutsideCall[]; text: string }
 export interface Reader { read(request: string): Promise<ReadResult> }
 export interface SendResult { externalId: string; threadId: string }
 /** A message someone wrote in a thread the gateway watches. */
-export interface ThreadReply { threadId: string; ts: string; author: string; authorId: string; text: string }
+/** `fromSender`: written by the account the gateway sends from, i.e. the owner by hand: not an answer to them. */
+export interface ThreadReply { threadId: string; ts: string; author: string; authorId: string; text: string; fromSender?: boolean }
 
 function cleanEnv(): Record<string, string | undefined> {
   const out: Record<string, string | undefined> = {};
@@ -211,7 +212,10 @@ export class SlackConnector implements Reader {
       if (c.isError || c.tool !== 'slack_read_thread') continue;
       const i = c.input as { channel_id?: string; message_ts?: string };
       const t = wanted.find((w) => w.at.conversation === i.channel_id && w.at.ts === i.message_ts); if (!t) continue;
-      for (const m of parseThread(c.output)) if (Number(m.ts) > Number(t.after)) out.push({ threadId: t.threadId, ...m });
+      const all = parseThread(c.output);
+      // the last message the gateway sent is the one the poll starts after: its author is the sending account
+      const sender = all.find((m) => m.ts === t.after)?.authorId;
+      for (const m of all) if (Number(m.ts) > Number(t.after)) out.push({ threadId: t.threadId, ...m, ...(sender && m.authorId === sender ? { fromSender: true } : {}) });
     }
     if (!r.calls.length && r.error) throw new Error(r.error);
     return out;
