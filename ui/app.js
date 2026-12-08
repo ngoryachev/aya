@@ -479,11 +479,14 @@ function decisionCard(d, mode) {
   if (mode === 'review') {
     // agreeing and handing the whole class over: what the agent's role decides of this class here, it decides without review from now on
     const who = agent(d.agentId); const r = who ? role(who.roleId) : null;
-    const handOver = d.classifiedBy === 'autonomy' && d.reversible && r ? h('button', {
+    // the role may already decide this class alone here: then this one came as a random sample, and there is nothing to hand over
+    const level = r ? ((S.projectAutonomy || []).find((x) => x.roleId === r.id && x.klass === d.klass)?.level ?? (S.autonomyLevels || []).find((x) => x.roleId === r.id && x.klass === d.klass)?.level ?? 1) : 1;
+    const sample = d.classifiedBy === 'autonomy' && level >= 3 && who ? h('span', { class: 'muted small' }, `Выборочная проверка: ${who.alias} уже решает «${S.classes[d.klass]}» без тебя, на проверку приходит примерно каждое пятое такое решение.`) : null;
+    const handOver = d.classifiedBy === 'autonomy' && d.reversible && r && level < 3 ? h('button', {
       title: `Ступень 3 для роли «${r.title}» и класса «${S.classes[d.klass]}» в этом проекте: решает сам, тебе приходит только случайная выборка. Вернуть можно на странице «Автономия». Необратимые решения по-прежнему идут к тебе.`,
       onclick: async () => { if (!confirm(`Дальше решения класса «${S.classes[d.klass]}» роль «${r.title}» (${who.alias}) принимает без твоей проверки. Согласен?`)) return; await api('POST', `/decisions/${d.id}/review`, { ok: true }); await act('POST', '/autonomy', { roleId: r.id, klass: d.klass, level: 3, projectId: S.projectId }, `«${S.classes[d.klass]}»: ${who.alias} решает без проверки`); },
     }, `Согласен, дальше «${S.classes[d.klass]}» ${who.alias} решает без проверки`) : null;
-    return h('div', { class: 'card attn' }, ...body, h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'primary', onclick: () => act('POST', `/decisions/${d.id}/review`, { ok: true }, 'Отмечено') }, 'Согласен'), handOver, h('span', { class: 'muted small' }, 'или измени:')), overrideForm(d, 'Изменить решение'));
+    return h('div', { class: 'card attn' }, ...body, h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'primary', onclick: () => act('POST', `/decisions/${d.id}/review`, { ok: true }, 'Отмечено') }, 'Согласен'), handOver, h('span', { class: 'muted small' }, 'или измени:')), sample, overrideForm(d, 'Изменить решение'));
   }
   if (mode === 'await') {
     const mine = d.decider?.kind === 'owner';
