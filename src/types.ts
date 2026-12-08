@@ -222,6 +222,8 @@ export interface Message {
   createdAt: string; sentAt: string | null;
   /** who wrote an incoming message: in a channel's thread anyone may answer, not only a known person */
   author?: string | null;
+  /** a sent question the team no longer waits an answer to, and why: answered elsewhere or no longer needed */
+  settled?: string | null;
 }
 
 /** A rule learnt from the owner's feedback: for every agent, for a role, or — learnt in an isolated project — for that project only. */

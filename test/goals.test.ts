@@ -143,6 +143,10 @@ describe('goal widget', () => {
     team.gateway.receive({ replyTo: q.id, text: 'Терминал выдадут завтра' });
     await team.gateway.approve(pending.id);
     expect(widget().counts).toMatchObject({ blockers: 5, owner: 2 });
+    // answered some other way: the PM stops waiting, and the question no longer holds the task
+    expect(() => team.gateway.settle('m_slack', dev.id, 'Иван ответил в разговоре')).toThrow(/писал не ты/);
+    expect(team.gateway.settle('m_slack', pm.id, 'Иван ответил в разговоре').settled).toBe('Иван ответил в разговоре');
+    expect(widget().counts).toMatchObject({ blockers: 4, owner: 2 });
   });
 });
 

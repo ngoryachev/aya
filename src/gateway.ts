@@ -461,6 +461,20 @@ export class Gateway {
     return this.message(m.id);
   }
 
+  /**
+   * A question that went out is not waited on any more: the person answered some other way, or it no longer matters.
+   * Its author or the project's PM says so; the message stays as it was, only nobody waits for the answer.
+   */
+  settle(id: string, agentId: string, why: string): Message {
+    const m = this.message(id);
+    if (m.agentId !== agentId && this.team.pm(m.projectId)?.id !== agentId) throw new TeamError(`сообщение ${id} писал не ты`);
+    if (m.direction !== 'out' || m.status !== 'sent') throw new TeamError(m.status === 'pending_approval' || m.status === 'pending_contact' ? `сообщение ${id} ещё не отправлено: его снимают через message_withdraw` : `сообщение ${id} не отправленный вопрос`, 409);
+    if (m.settled) return m;
+    this.team.db.update('messages', m.id, { settled: why });
+    this.team.emit({ type: 'gateway.settled', projectId: m.projectId, actor: { kind: 'agent', id: agentId }, decisionId: m.decisionId, taskId: m.taskId, summary: `${this.team.agent(agentId).alias}: ответа на сообщение ${m.personaId ? `для ${this.team.persona(m.personaId).name} ` : ''}больше не ждём, ${why}`, payload: { messageId: m.id } });
+    return this.message(m.id);
+  }
+
   /** The agent takes back its own message that has not gone out: the question is gone or already answered. */
   withdraw(id: string, agentId: string, why: string): Message {
     const m = this.message(id);

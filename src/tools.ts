@@ -148,6 +148,11 @@ export const TOOLS: ToolDef[] = [
     handler: ({ team, agent }, a) => { team.gateway.withdraw(a.message_id, agent.id, a.why); return 'Снято.'; },
   },
   {
+    name: 'message_settle', description: 'Больше не ждать ответа на отправленное сообщение: человек ответил по-другому (в другом треде, в разговоре), или вопрос отпал. Пока ответа ждут, оно держит задачу на доске цели как блокер «ждём ответа»; после этого не держит. Само сообщение не меняется. Может автор сообщения или ПМ проекта.',
+    schema: { message_id: z.string(), why: z.string().min(3).describe('Почему ответа больше не ждём, одной фразой') },
+    handler: ({ team, agent }, a) => { team.gateway.settle(a.message_id, agent.id, a.why); return 'Ответа больше не ждём.'; },
+  },
+  {
     name: 'decision_get', description: 'Состояние решения: варианты, кто решает, что выбрано.',
     schema: { decision_id: z.string() },
     handler: ({ team }, a) => decisionView(team, team.decisions.get(a.decision_id)),
@@ -483,7 +488,7 @@ function ownOpenDecision(team: Team, agent: Agent, id: string) {
   return d;
 }
 
-const COMMON = ['decision_withdraw', 'message_withdraw', 'goal_list', 'goal_widget_get', 'gap_report', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
+const COMMON = ['decision_withdraw', 'message_withdraw', 'message_settle', 'goal_list', 'goal_widget_get', 'gap_report', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
   pm: [...COMMON, 'goal_create', 'goal_layout_set', 'person_propose', 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],
