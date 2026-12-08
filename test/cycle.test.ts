@@ -768,6 +768,22 @@ describe('obsolete tasks', () => {
     expect(c.team.task(started.id).executorRef).toBeNull();
     for (const cp of waiting) expect(c.team.exec.checkpoint(cp.id).status).toBe('gone');
   });
+
+  it('drops a subtask carrying only its parent tracker key without asking, and closes the parent once all subtasks are', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!; const by = { kind: 'agent' as const, id: pm.id };
+    const parent = c.team.createTask({ projectId: project.id, title: 'Зонтик', description: '', externalKey: 'APP-9' }, by);
+    c.team.setTaskStatus(parent.id, 'blocked', by);
+    const a = c.team.createTask({ projectId: project.id, title: 'Часть', description: '', parentId: parent.id, externalKey: 'APP-9' }, by);
+    const dup = c.team.createTask({ projectId: project.id, title: 'Дубль', description: '', parentId: parent.id, externalKey: 'APP-9' }, by);
+    const own = c.team.createTask({ projectId: project.id, title: 'Своя', description: '', parentId: parent.id, externalKey: 'APP-10' }, by);
+    expect(c.team.markObsolete(own.id, 'Не нужна', by).applied).toBe(false);
+    c.team.setTaskStatus(own.id, 'cancelled', by);
+    c.team.setTaskStatus(a.id, 'done', by);
+    expect(c.team.task(parent.id).status).toBe('blocked');
+    expect(c.team.markObsolete(dup.id, 'Дубль', by).applied).toBe(true);
+    expect(c.team.task(parent.id).status).toBe('done');
+  });
 });
 
 describe('experts', () => {
