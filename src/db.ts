@@ -198,6 +198,10 @@ const MIGRATIONS: string[] = [
   ALTER TABLE tasks ADD COLUMN goal_id TEXT;
   ALTER TABLE tasks ADD COLUMN paused_reason TEXT;
   `,
+  // who wrote an incoming message, when it came in a channel's thread where anyone may answer
+  `
+  ALTER TABLE messages ADD COLUMN author TEXT;
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */

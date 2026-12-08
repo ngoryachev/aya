@@ -558,6 +558,29 @@ describe('gateway', () => {
     expect(asked).toEqual([]);
   });
 
+  it('hears an answer in a channel thread the team replied in, from whoever wrote it', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!; const woken: string[] = [];
+    c.runner.scripts.pm = async (w) => { woken.push(w.reason); };
+    let inThread: { threadId: string; ts: string; author: string; authorId?: string; text: string }[] = [{ threadId: 'C0QA00001:500.000001', ts: '500.000001', author: 'Owner', text: 'Тред' }];
+    c.team.gateway.channels.set('slack', { name: 'slack', send: async (m) => ({ externalId: '501.000001', threadId: m.threadId! }),
+      replies: async (threads) => inThread.filter((r) => threads.some((t) => t.threadId === r.threadId && Number(r.ts) > Number(t.after))) });
+    c.db.update('projects', project.id, { writeChannels: 'C0QA00001' });
+    const m = await c.team.gateway.submitThreadReply({ agentId: pm.id, channelId: 'C0QA00001', threadTs: '500.000001', text: 'Можно сливать?' });
+    await c.team.gateway.approve(m.id, {});
+    expect(c.team.gateway.message(m.id)).toMatchObject({ status: 'sent', externalId: '501.000001' });
+
+    const kris = createPersona(c.team, { name: 'Кристина', title: 'QA', channel: 'slack', address: 'U0KRIS001' });
+    inThread = [...inThread, { threadId: 'C0QA00001:500.000001', ts: '501.000001', author: 'Owner', text: 'Можно сливать?' },
+      { threadId: 'C0QA00001:500.000001', ts: '502.000000', author: 'Kristina', authorId: 'U0KRIS001', text: 'Так, сливайте' }];
+    expect(await c.team.gateway.pollReplies()).toBe(1);
+    await c.runtime.settle();
+    const got = c.team.gateway.messages(project.id).find((x) => x.direction === 'in' && x.threadId === 'C0QA00001:500.000001')!;
+    expect(got).toMatchObject({ kind: 'thread_reply', personaId: kris.id, author: 'Кристина', draftText: 'Так, сливайте', agentId: pm.id });
+    expect(woken).toContain('message_reply');
+    expect(await c.team.gateway.pollReplies()).toBe(0);   // answered: not asked about again until the team writes there
+  });
+
   it('reads the messages of a Slack thread as the connector prints them', async () => {
     const { parseThread } = await import('../src/connector.js');
     const out = '=== THREAD PARENT MESSAGE ===\nFrom: Owner Name <o@example.com> (U1)\nTime: 2026-12-01 01:17:28 +04\nMessage TS: 100.000001\n> [Майя · ПМ] Вопрос\n> вторая строка\n> *Sent using* <@UAPP|Claude>\n\n=== THREAD REPLIES (1 total) ===\n\n--- Reply 1 of 1 ---\nFrom: Anna (U2)\nTime: 2026-12-01 01:18:33 +04\nMessage TS: 101.000000\n> Ответ\n';
