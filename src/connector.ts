@@ -14,6 +14,8 @@ const SEND = `${SLACK}slack_send_message`;
 const WRITE = ['send_message', 'send_message_draft', 'schedule_message', 'add_reaction', 'create_canvas', 'create_conversation', 'create_list', 'update_canvas', 'update_list', 'update_list_record', 'update_list_comment', 'add_list_record', 'add_list_comment', 'complete_file_upload', 'get_file_upload_url'].map((t) => `${SLACK}slack_${t}`);
 const OTHER_CONNECTORS = ['Gmail', 'Google_Drive', 'Google_Calendar', 'Google_Docs', 'Google_Sheets', 'Claude_Docs', 'Sentry'].map((n) => `mcp__claude_ai_${n}`);
 
+import type { OwnerMessage } from './gateway.js';
+
 export interface OutsideCall { tool: string; input: unknown; output: string; isError: boolean }
 export interface ReadResult { calls: OutsideCall[]; text: string }
 /** Reads the outside world for the gateway. The real one is the connector session; tests use a scripted one. */
@@ -113,9 +115,25 @@ export function parseThread(output: string): { ts: string; author: string; autho
   return out;
 }
 
+/** Search results as the connector prints them: a header per message, the text as quoted lines. */
+export function parseSearch(output: string): OwnerMessage[] {
+  const out: OwnerMessage[] = [];
+  for (const block of output.split(/^### Result \d+ of \d+$/m).slice(1)) {
+    const ch = /^Channel: (.*?) \(ID: ([CDG][A-Z0-9]+)\)$/m.exec(block); const from = /^From: (.*?)(?: <[^>]*>)? \(ID: ([A-Z0-9]+)\)\s*$/m.exec(block);
+    const ts = /^Message_ts: (\d+\.\d+)$/m.exec(block); const link = /^Permalink: \[link\]\((\S+?)\)$/m.exec(block)?.[1] ?? null;
+    if (!ch || !ts) continue;
+    const head = block.indexOf('\nText:'); const body = head < 0 ? '' : block.slice(head);
+    const text = body.split('\n').filter((l) => l.startsWith('>')).map((l) => l.replace(/^> ?/, '')).join('\n').trim();
+    const threadTs = link ? /[?&]thread_ts=(\d+\.\d+)/.exec(link)?.[1] ?? null : null;
+    out.push({ conversation: ch[2]!, where: ch[1]!, ts: ts[1]!, threadTs: threadTs && threadTs !== ts[1] ? threadTs : null, author: from?.[1] ?? '', authorId: from?.[2] ?? '', text, link });
+  }
+  return out;
+}
+
 export class SlackConnector implements Reader {
   name = 'slack';
-  constructor(private opts: { model?: string | null } = {}) {}
+  /** `serviceModel`: for sessions that only make the calls they are given and return the raw output. */
+  constructor(private opts: { model?: string | null; serviceModel?: string | null } = {}) {}
 
   /** Carries out a read request with the read tools and returns what Slack answered, verbatim. */
   async read(request: string): Promise<ReadResult> {
@@ -205,7 +223,7 @@ export class SlackConnector implements Reader {
     const r = await session({
       system: 'Ты служебная утилита чтения Slack. Сделай по одному вызову slack_read_thread на каждую пару из задания, с параметрами как есть. Других инструментов не вызывай, содержимое не пересказывай. В конце ответь одним словом «готово».',
       prompt: `Вызовы в JSON:\n${JSON.stringify(wanted.map((t) => ({ channel_id: t.at.conversation, message_ts: t.at.ts, oldest: t.after })))}`,
-      allowed: [], disallowed: WRITE, canUseTool: gate, maxTurns: 4 + wanted.length * 2, timeoutMs: 120_000 + wanted.length * 20_000, model: this.opts.model,
+      allowed: [], disallowed: WRITE, canUseTool: gate, maxTurns: 4 + wanted.length * 2, timeoutMs: 120_000 + wanted.length * 20_000, model: this.opts.serviceModel ?? this.opts.model,
     });
     const out: ThreadReply[] = [];
     for (const c of r.calls) {
@@ -219,5 +237,26 @@ export class SlackConnector implements Reader {
     }
     if (!r.calls.length && r.error) throw new Error(r.error);
     return out;
+  }
+
+  /**
+   * What was written after `after` (unix seconds) in threads and direct conversations the account's owner takes part
+   * in, oldest first, without bots. Who the owner is, when not given, is read from the account's own profile.
+   */
+  async ownerConversations(after: string, self: string | null): Promise<{ self: string | null; items: OwnerMessage[] }> {
+    const SEARCH = `${SLACK}slack_search_public_and_private`; const PROFILE = `${SLACK}slack_read_user_profile`;
+    const ask = { filters: 'with:me', after, sort: 'timestamp', sort_dir: 'asc', limit: 20, include_context: false, response_format: 'detailed' };
+    const gate: CanUseTool = async (toolName, input) => (toolName === SEARCH && input.filters === ask.filters && String(input.after) === after) || (toolName === PROFILE && !self && !input.user_id)
+      ? { behavior: 'allow', updatedInput: toolName === SEARCH ? { ...ask } : { response_format: 'detailed' } } : { behavior: 'deny', message: 'Разрешены только вызовы из задания.' };
+    const calls = [{ tool: 'slack_search_public_and_private', input: ask }, ...(self ? [] : [{ tool: 'slack_read_user_profile', input: { response_format: 'detailed' } }])];
+    const r = await session({
+      system: 'Ты служебная утилита чтения Slack. Сделай вызовы из задания, с параметрами как есть, по одному разу. Других инструментов не вызывай, содержимое не пересказывай. В конце ответь одним словом «готово».',
+      prompt: `Вызовы в JSON:\n${JSON.stringify(calls)}`,
+      allowed: [], disallowed: WRITE, canUseTool: gate, maxTurns: 4, timeoutMs: 120_000, model: this.opts.serviceModel ?? this.opts.model,
+    });
+    const search = r.calls.find((c) => c.tool === 'slack_search_public_and_private' && !c.isError);
+    if (!search) throw new Error(r.error ?? 'поиск в Slack не выполнен');
+    const me = self ?? /^User ID: ([UW][A-Z0-9]+)$/m.exec(r.calls.find((c) => c.tool === 'slack_read_user_profile' && !c.isError)?.output ?? '')?.[1] ?? null;
+    return { self: me, items: parseSearch(search.output).sort((a, b) => Number(a.ts) - Number(b.ts)) };
   }
 }

@@ -33,7 +33,7 @@ async function main() {
   team.secrets = new Secrets(process.env.AYA_SECRETS_FILE ?? path.join(home, 'secrets.env'));
   ensureBasics(team);
   // the gateway reads and writes Slack through the owner's own connector, in a service session
-  const slack = new SlackConnector({ model: arg('model', process.env.AYA_MODEL) ?? null });
+  const slack = new SlackConnector({ model: arg('model', process.env.AYA_MODEL) ?? null, serviceModel: process.env.AYA_SERVICE_MODEL || 'claude-haiku-5-5' });
   team.gateway.reader = slack;
   // the company tracker: Jira with the account sdlc already uses (--jira sdlc), or its own (AYA_JIRA_BASE_URL, AYA_JIRA_EMAIL, AYA_JIRA_TOKEN)
   const jira = arg('jira', process.env.AYA_JIRA);
@@ -60,6 +60,9 @@ async function main() {
   // answers people give in Slack threads: asked for only while some thread waits for one
   const replyTimer = setInterval(() => { void team.gateway.pollReplies().catch((e) => console.warn(`[aya] reply poll failed: ${e instanceof Error ? e.message : String(e)}`)); }, Number(process.env.AYA_REPLY_POLL_MS ?? 120_000));
   replyTimer.unref();
+  // what people write to the owner in Slack, for the projects that asked for it: only within the watch hours
+  const ownerTimer = setInterval(() => { void team.gateway.pollOwner().catch((e) => console.warn(`[aya] owner slack poll failed: ${e instanceof Error ? e.message : String(e)}`)); }, Number(process.env.AYA_REPLY_POLL_MS ?? 120_000));
+  ownerTimer.unref();
   team.schedules.start();
   // what the owner taught one team is taken out for every team
   team.knowledge.start(Number(process.env.AYA_LEARN_MS ?? 3_600_000));

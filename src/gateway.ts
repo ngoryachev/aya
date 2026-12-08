@@ -12,10 +12,23 @@ export interface Channel {
   send(msg: { to: string; text: string; threadId: string | null }): Promise<{ externalId: string; threadId: string }>;
   /** What people wrote in these threads after the given message ids. A channel without it has no way to hear answers by itself. */
   replies?(threads: { threadId: string; after: string }[]): Promise<{ threadId: string; ts: string; author: string; authorId?: string; text: string; fromSender?: boolean }[]>;
+  /** Messages written after `after` (unix seconds) in threads and direct conversations the account's owner takes part in, oldest first, and who the owner is. */
+  ownerConversations?(after: string, self: string | null): Promise<{ self: string | null; items: OwnerMessage[] }>;
   /** Puts a reaction on a message of a conversation. */
   react?(conversation: string, ts: string, emoji: string): Promise<void>;
   /** Whether the conversation already has a message with this phrase. */
   mentions?(conversation: string, phrase: string): Promise<boolean>;
+}
+
+/** A message someone wrote to the owner: in a thread he took part in or in his direct conversation. */
+export interface OwnerMessage { conversation: string; where: string; ts: string; threadTs: string | null; author: string; authorId: string; text: string; link: string | null }
+
+/** Hours when the owner's Slack is watched, local time of the service: `HH:MM-HH:MM`, 24:00 for midnight. */
+const OWNER_WATCH_HOURS = /^(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})$/;
+export function inWatchHours(hours: string, at: Date): boolean {
+  const m = OWNER_WATCH_HOURS.exec(hours); if (!m) return true;
+  const t = at.getHours() * 60 + at.getMinutes(); const from = Number(m[1]) * 60 + Number(m[2]); const to = Number(m[3]) * 60 + Number(m[4]);
+  return from <= to ? t >= from && t < to : t >= from || t < to;
 }
 
 /** A pull request as the code host shows it. */
@@ -588,6 +601,48 @@ export class Gateway {
    * word is the team's, written to a person or into a channel's thread. Whatever the gateway did not send itself is
    * taken as an answer. Returns how many arrived.
    */
+  private watching = false;
+  /**
+   * What people wrote to the owner in Slack since the last look: in threads he took part in and in his direct
+   * conversations. Goes to the PM of every project that asked for it; the PM decides what concerns the project.
+   * Only within the watch hours. The first look only marks where to start from.
+   */
+  async pollOwner(at = new Date(), hours = process.env.AYA_OWNER_WATCH_HOURS ?? '09:00-24:00'): Promise<number> {
+    if (this.watching || !inWatchHours(hours, at)) return 0;
+    const projects = this.team.db.all<Project>('projects', "status = 'active' AND watch_owner_slack = 1");
+    const channel = [...this.channels.values()].find((c) => c.ownerConversations);
+    if (!projects.length || !channel) return 0;
+    this.watching = true;
+    try {
+      const nowSec = Math.floor(at.getTime() / 1000);
+      const last = this.team.db.setting('owner_watch.after');
+      if (!last) { this.team.db.setSetting('owner_watch.after', String(nowSec)); return 0; }
+      // search is indexed with a delay: look a little back and drop what was already passed on
+      const seen = new Set<string>(JSON.parse(this.team.db.setting('owner_watch.seen') ?? '[]') as string[]);
+      const r = await channel.ownerConversations!(String(Number(last) - 600), this.team.db.setting('owner_watch.self'));
+      if (!r.self) throw new Error('не удалось узнать, какой аккаунт Slack принадлежит владельцу');
+      this.team.db.setSetting('owner_watch.self', r.self);
+      const known = (ts: string) => seen.has(ts) || !!this.team.db.one<Message>('messages', 'external_id = ?', ts);
+      const fresh = r.items.filter((m) => m.text.trim() && m.authorId !== r.self && !known(m.ts));
+      for (const m of r.items) seen.add(m.ts);
+      const newest = r.items.reduce((a, m) => Math.max(a, Math.floor(Number(m.ts))), Number(last));
+      this.team.db.setSetting('owner_watch.after', String(Math.min(newest, nowSec)));
+      this.team.db.setSetting('owner_watch.seen', JSON.stringify([...seen].sort((a, b) => Number(b) - Number(a)).slice(0, 300)));
+      if (!fresh.length) return 0;
+      // who wrote is not known to the team as a rule: still, a known person is named as the team knows them
+      const items = fresh.map((m) => ({ ...m, author: this.team.db.one<Persona>('personas', 'channel = ? AND address = ?', channel.name, m.authorId)?.name ?? m.author }));
+      for (const p of projects) {
+        const pm = this.team.pm(p.id); if (!pm) continue;
+        this.team.wake(pm.id, 'owner_slack', { items }, `oslack:${items[items.length - 1]!.ts}`);
+      }
+      this.team.emit({ type: 'gateway.owner_slack', actor: SYSTEM, summary: `Владельцу в Slack написали: ${[...new Set(items.map((m) => m.author))].join(', ')} (${items.length})`, payload: { count: items.length } });
+      return items.length;
+    } catch (e) {
+      this.team.emit({ type: 'gateway.error', actor: SYSTEM, summary: `Не удалось проверить Slack владельца: ${e instanceof Error ? e.message : String(e)}` });
+      return 0;
+    } finally { this.watching = false; }
+  }
+
   async pollReplies(maxAgeDays = 14): Promise<number> {
     if (this.polling) return 0;
     this.polling = true; let got = 0;
