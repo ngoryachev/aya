@@ -267,6 +267,7 @@ export class Team {
     if (status === 'done' || status === 'verify' || status === 'obsolete' || status === 'cancelled') {
       this.releaseDependents(t.id);
     }
+    if ((status === 'done' || status === 'obsolete' || status === 'cancelled') && t.parentId) this.closeUmbrella(t.parentId);
     // a finished task went back to rework: whatever was started from its branch is now behind
     if (t.status === 'verify' && (status === 'open' || status === 'in_progress' || status === 'blocked')) {
       for (const d of this.db.all<Task>('tasks', "base_task_id = ? AND status NOT IN ('done','obsolete','cancelled')", t.id)) {
@@ -296,6 +297,18 @@ export class Team {
     return this.task(t.id);
   }
 
+  /**
+   * A task that only groups subtasks has no PR of its own to submit or land: it is done once every subtask is closed.
+   * A task with its own work (executor run or PR) still goes through submission and acceptance.
+   */
+  private closeUmbrella(parentId: string) {
+    const p = this.db.get<Task>('tasks', parentId);
+    if (!p || p.takenOver || p.executorRef || p.prUrl || !['open', 'in_progress', 'blocked'].includes(p.status)) return;
+    const kids = this.db.all<Task>('tasks', 'parent_id = ?', p.id);
+    if (!kids.length || !kids.every((k) => k.status === 'done' || k.status === 'obsolete' || k.status === 'cancelled')) return;
+    this.setTaskStatus(p.id, 'done', SYSTEM, 'все подзадачи закрыты');
+  }
+
   recordIntake(taskId: string, agentId: string, ready: boolean, gaps: IntakeGap[]): Task {
     const t = this.task(taskId);
     this.db.update('tasks', t.id, { intake: { ready, gaps, at: now() }, updatedAt: now() });
@@ -309,11 +322,13 @@ export class Team {
    */
   markObsolete(taskId: string, reason: string, by: Actor): { applied: boolean; decisionId?: string } {
     const t = this.task(taskId);
-    const touched = !!(t.executorRef || t.prUrl || t.externalKey);
+    // a tracker key copied from the parent belongs to the parent: dropping the subtask leaves that issue alone
+    const ownKey = t.externalKey && !(t.parentId && this.db.get<Task>('tasks', t.parentId)?.externalKey === t.externalKey);
+    const touched = !!(t.executorRef || t.prUrl || ownKey);
     if (touched && by.kind === 'agent') {
       const d = this.decisions.propose({
         projectId: t.projectId, taskId: t.id, agentId: by.id!, title: `Признать задачу «${t.title}» неактуальной`,
-        context: `Причина: ${reason}. По задаче уже есть ${[t.executorRef || t.prUrl ? 'наработки' : '', t.externalKey ? `связь с ${t.externalKey}` : ''].filter(Boolean).join(' и ')}.`,
+        context: `Причина: ${reason}. По задаче уже есть ${[t.executorRef || t.prUrl ? 'наработки' : '', ownKey ? `связь с ${t.externalKey}` : ''].filter(Boolean).join(' и ')}.`,
         options: [{ key: 'obsolete', label: 'Признать неактуальной', consequences: 'Работа останавливается, ветка и наработки сохраняются.' }, { key: 'keep', label: 'Оставить в работе' }],
         recommendation: 'obsolete', rationale: reason, klass: 'product', reversible: true, importance: 'medium', confidence: 0.7,
         proposedPivotal: false, proposedDecider: { kind: 'owner' }, source: 'obsolete', sourceRef: reason,
