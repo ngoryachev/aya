@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { makeTeam, type Script } from './fakes.js';
 import { callTool, toolsFor } from '../src/tools.js';
 import { whyFailed } from '../src/executor.js';
-import { pickReview } from '../src/gateway.js';
+import { pickReview, type OwnerMessage } from '../src/gateway.js';
+import { parseSearch } from '../src/connector.js';
 import { intoHours, nextRun } from '../src/schedules.js';
 import { createPersona, createProject } from '../src/seed.js';
 import type { Project, Persona, Decision, Message } from '../src/types.js';
@@ -573,6 +574,48 @@ describe('gateway', () => {
     asked = [];
     expect(await c.team.gateway.pollReplies()).toBe(0);   // answered: the thread is not asked about again
     expect(asked).toEqual([]);
+  });
+
+  it('passes what people write to the owner in Slack to the PM, only within the watch hours', async () => {
+    start(); await c.runtime.settle();
+    const texts: string[] = [];
+    c.runner.scripts.pm = async (w, call) => { if (w.reason === 'owner_slack') texts.push(JSON.stringify(w.payload.items)); };
+    let items: OwnerMessage[] = []; let asked: string | null = null; let selfGiven: string | null = 'x';
+    c.team.gateway.channels.set('slack', { name: 'slack', send: async (m) => ({ externalId: '1.0', threadId: m.threadId ?? '' }),
+      ownerConversations: async (after, self) => { asked = after; selfGiven = self; return { self: 'U0OWNER01', items: items.filter((m) => Number(m.ts) > Number(after)) }; } });
+    const day = (h: number, m = 0) => new Date(2026, 11, 8, h, m);
+    expect(await c.team.gateway.pollOwner(day(12))).toBe(0);   // no project asked for it
+    expect(asked).toBeNull();
+    c.db.update('projects', project.id, { watchOwnerSlack: true });
+    expect(await c.team.gateway.pollOwner(day(12))).toBe(0);   // the first look marks where to start
+    expect(asked).toBeNull();
+    const start0 = Math.floor(day(12).getTime() / 1000);
+    const msg = (ts: number, authorId: string, text: string): OwnerMessage => ({ conversation: 'C0POD0001', where: '#pod', ts: `${ts}.000100`, threadTs: `${start0 - 5000}.000001`, author: authorId === 'U0OWNER01' ? 'Owner' : 'Артём', authorId, text, link: null });
+    items = [msg(start0 + 30, 'U0OWNER01', 'Когда ожидается?'), msg(start0 + 60, 'U0ART0001', 'Готово, вот адреса')];
+    expect(await c.team.gateway.pollOwner(day(12, 2))).toBe(1);
+    expect(selfGiven).toBeNull();
+    expect(Number(asked)).toBe(start0 - 600);   // looks a little back: search lags
+    await c.runtime.settle();
+    expect(texts).toHaveLength(1);
+    expect(texts[0]).toContain('Готово, вот адреса');
+    expect(texts[0]).not.toContain('Когда ожидается');
+    expect(await c.team.gateway.pollOwner(day(12, 4))).toBe(0);   // already passed on
+    expect(selfGiven).toBe('U0OWNER01');
+    items = [...items, msg(start0 + 3600 * 14, 'U0ART0001', 'Ночью')];
+    expect(await c.team.gateway.pollOwner(day(2))).toBe(0);   // outside the watch hours
+  });
+
+  it('reads search results as the connector prints them', () => {
+    const out = [
+      '# Search Results for: ', '', '## Messages (2 results)', '### Result 1 of 2', 'Channel: DM (ID: D036PCJNZP1)', 'Participants: A (ID: U1), B (ID: U2)',
+      'From: Artem K <a@x.com> (ID: U034USTLXE3) ', 'Time: 2026-12-08 22:14:38 +04', 'Message_ts: 1796753678.859529', 'Permalink: [link](https://x.slack.com/archives/D036PCJNZP1/p1796753678859529)', 'Text: ', '> строка 1', '> строка 2', '', '---', '',
+      '### Result 2 of 2', 'Channel: #parent_app_internal (ID: C0C1472CL80)', 'From: Artem K <a@x.com> (ID: U034USTLXE3) ', 'Message_ts: 1796753549.982569',
+      'Permalink: [link](https://x.slack.com/archives/C0C1472CL80/p1796753549982569?thread_ts=1796374955.032009&cid=C0C1472CL80)', 'Text: ', '> Привет', '',
+    ].join('\n');
+    expect(parseSearch(out)).toEqual([
+      { conversation: 'D036PCJNZP1', where: 'DM', ts: '1796753678.859529', threadTs: null, author: 'Artem K', authorId: 'U034USTLXE3', text: 'строка 1\nстрока 2', link: 'https://x.slack.com/archives/D036PCJNZP1/p1796753678859529' },
+      { conversation: 'C0C1472CL80', where: '#parent_app_internal', ts: '1796753549.982569', threadTs: '1796374955.032009', author: 'Artem K', authorId: 'U034USTLXE3', text: 'Привет', link: 'https://x.slack.com/archives/C0C1472CL80/p1796753549982569?thread_ts=1796374955.032009&cid=C0C1472CL80' },
+    ]);
   });
 
   it('hears an answer in a channel thread the team replied in, from whoever wrote it', async () => {

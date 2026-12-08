@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { newId, now } from './db.js';
 import type { Agent, AgentRun, Checkpoint, Decision, Message, Project, Role, Task, Wakeup } from './types.js';
+import type { OwnerMessage } from './gateway.js';
 import type { Workspace, Workspaces } from './workspace.js';
 import { SYSTEM, type Team } from './team.js';
 import { toolsFor, type ToolCtx, type ToolDef } from './tools.js';
@@ -253,6 +254,10 @@ export class Runtime {
       case 'message_rejected': { const m = team.db.get<Message>('messages', p.messageId)!; if (m.kind === 'read') return `Твой запрос на чтение не выполнен. Причина: ${m.rejectReason}\n\nЗапрос был:\n${m.draftText}`; return `Владелец отклонил твоё сообщение. Причина: ${m.rejectReason}\n\nТвой текст был:\n${m.draftText}\n\nЕсли сообщение всё ещё нужно, перепиши его с учётом причины.`; }
       case 'read_result': { const m = team.db.get<Message>('messages', p.messageId)!; const req = team.db.get<Message>('messages', p.requestId)!; return `Владелец одобрил твой запрос на чтение${m.taskId ? ` (задача ${m.taskId})` : ''}: «${req.finalText ?? req.draftText}».\n\n${external('Slack', m.draftText)}`; }
       case 'schedule': return `Поручение по расписанию «${p.title}»:\n\n${p.text}`;
+      case 'owner_slack': {
+        const items = (p.items as OwnerMessage[]).map((m) => `— ${m.author}, ${m.where === 'DM' ? 'в личку владельцу' : `${m.where}${m.threadTs ? ', в треде' : ''}`} (channel_id ${m.conversation}, ts ${m.ts}${m.threadTs ? `, thread_ts ${m.threadTs}` : ''})${m.link ? ` ${m.link}` : ''}:\n${m.text}`).join('\n\n');
+        return `Владельцу в Slack написали: в тредах, где он участвовал, или в личку. Это всё, что пришло с прошлой проверки, без разбора, касается ли оно проекта. Реши сам: что касается проекта, учти по своей роли (обнови задачи и доску цели, передай коллегам, сообщи владельцу через owner_report то, что ему нужно знать сейчас). Что не касается, пропусти и ничего не делай. Пароли, ключи и токены из этих сообщений никуда не переписывай и не пересказывай: достаточно сказать, что доступы пришли и где они.\n\n${external('Slack', items)}`;
+      }
       case 'agent_message': return `Сообщение от ${team.agent(p.from).alias}${p.taskId ? ` по задаче ${p.taskId}` : ''}:\n\n${p.text}`;
       case 'checkpoint': { const c = team.db.get<Checkpoint>('checkpoints', p.checkpointId)!; const t = team.task(c.taskId); return `Исполнитель остановился на чекпоинте ${c.id} (вид: ${c.kind}) по задаче ${t.id} «${t.title}».\n${c.summary}\n\nИзучи материалы (checkpoint_get) и ответь (checkpoint_answer). Твой ответ пройдёт цикл решений.`; }
       case 'executor_finished': { const t = team.task(p.taskId); return `Исполнитель закончил задачу ${t.id} «${t.title}» (${p.status}).${p.prUrl ? ` PR: ${p.prUrl}` : ''} Задача переведена в verify и ждёт приёмки. Если по итогам есть что сообщить техлиду или записать в память, сделай это.`; }
@@ -292,6 +297,6 @@ export const REASON_TITLES: Record<string, string> = {
   goal_changed: 'изменения по цели',
   project_started: 'старт проекта', external_issue: 'задача из трекера', tasks_to_assign: 'назначение задач', task_assigned: 'новая задача', task_blocked: 'задача заблокирована',
   tasks_to_package: 'сбор пакета', dependents_review: 'пересмотр зависимых задач', decision_to_decide: 'принять решение', decision_send_package: 'пакет решения эксперту',
-  decision_resolved: 'решение принято', decision_overridden: 'решение изменено владельцем', message_reply: 'ответ эксперта', message_rejected: 'сообщение отклонено', read_result: 'прочитанное в Slack', schedule: 'по расписанию',
+  decision_resolved: 'решение принято', decision_overridden: 'решение изменено владельцем', message_reply: 'ответ эксперта', message_rejected: 'сообщение отклонено', read_result: 'прочитанное в Slack', owner_slack: 'владельцу написали в Slack', schedule: 'по расписанию',
   agent_message: 'сообщение от коллеги', base_changed: 'базовая ветка изменилась', task_stalled: 'задача стоит без движения', tasks_to_land: 'слияние принятых задач', gap_closed: 'пробел закрыт', task_done: 'задача закончена', executor_updated: 'исполнитель обновлён', quota_released: 'квота снова доступна', tasks_to_test: 'приёмка работы', acceptance_failed: 'работу вернули', message_sent: 'сообщение ушло', contact_approved: 'контакт утверждён', decision_made: 'решение в проекте', owner_change: 'правка владельца', agent_failed: 'сбой у коллеги', task_merged: 'задача слита', checkpoint: 'чекпоинт исполнителя', executor_finished: 'исполнитель закончил', executor_failed: 'исполнитель не справился', owner_note: 'сообщение владельца',
 };

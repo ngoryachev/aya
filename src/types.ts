@@ -93,6 +93,8 @@ export interface Project {
   isolated: boolean;
   /** The project's own Telegram bot: the owner talks to the team there, and the team's news for the owner goes there. */
   telegram: ProjectTelegram | null;
+  /** The PM hears what people write to the owner in Slack: in threads he took part in and in his direct messages. */
+  watchOwnerSlack: boolean;
 }
 
 /** A bot of one project. The token is not stored: `tokenEnv` names the variable of the service that holds it. Only `chatId` is listened to. */

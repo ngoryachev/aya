@@ -206,6 +206,10 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE messages ADD COLUMN settled TEXT;
   `,
+  // the project's PM is told what people write to the owner in Slack: in threads he took part in and in his direct messages
+  `
+  ALTER TABLE projects ADD COLUMN watch_owner_slack INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */
@@ -217,7 +221,7 @@ const JSON_COLS: Record<string, string[]> = {
   packages: ['task_ids'], wakeups: ['payload'], tracker_issues: ['comments'], events: ['payload'], schedules: ['days'], goals: ['layout'],
 };
 const BOOL_COLS: Record<string, string[]> = {
-  personas: ['substitute_on', 'is_owner'], projects: ['isolated'], tasks: ['taken_over', 'stale_base', 'merged'],
+  personas: ['substitute_on', 'is_owner'], projects: ['isolated', 'watch_owner_slack'], tasks: ['taken_over', 'stale_base', 'merged'],
   decisions: ['reversible', 'proposed_pivotal', 'pivotal', 'by_substitute', 'needs_review', 'reviewed'],
   messages: ['edited'], style_lessons: ['active'], approval_rules: ['require_approval'], schedules: ['enabled'],
 };
