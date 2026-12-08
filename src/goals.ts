@@ -154,7 +154,7 @@ export class Goals {
       decisions: new Map(db.all<Decision>('decisions', 'project_id = ? ORDER BY created_at', projectId).map((d) => [d.id, d])),
       pending: db.all<Message>('messages', "project_id = ? AND status = 'pending_approval' ORDER BY created_at", projectId),
       // a question or a decision package that went out and has had no answer in its thread since
-      waiting: db.all<Message>('messages', "project_id = ? AND direction = 'out' AND status = 'sent' AND kind IN ('question','decision_package') AND persona_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.direction = 'in' AND r.thread_id = messages.thread_id AND r.created_at > messages.sent_at) ORDER BY sent_at", projectId),
+      waiting: db.all<Message>('messages', "project_id = ? AND direction = 'out' AND status = 'sent' AND kind IN ('question','decision_package') AND persona_id IS NOT NULL AND settled IS NULL AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.direction = 'in' AND r.thread_id = messages.thread_id AND r.created_at > messages.sent_at) ORDER BY sent_at", projectId),
       gaps: db.all<Gap>('gaps', "project_id = ? AND status = 'open' ORDER BY created_at", projectId),
       packaged: new Set(db.all<Package>('packages', "project_id = ? AND status = 'open'", projectId).flatMap((p) => p.taskIds)),
       names: new Map(db.all<Persona>('personas').map((p) => [p.id, p.name])),
@@ -259,7 +259,7 @@ export class Goals {
     for (const m of s.waiting) {
       const d = m.decisionId ? s.decisions.get(m.decisionId) : undefined;
       if (d && (d.status === 'resolved' || d.status === 'cancelled')) continue;
-      const holds = this.holdsOf(m, s); if (holds && ids.has(holds)) out.push(this.replyBlocker(m, holds, s));
+      const holds = this.holdsOf(m, s); if (holds && ids.has(holds) && s.tasks.get(holds)?.status !== 'done') out.push(this.replyBlocker(m, holds, s));
     }
     for (const id of order) if (s.tasks.get(id)?.status === 'blocked') out.push({ kind: 'blocker', type: 'blocked', holds: id, owner: false, label: 'заблокирована', note: full ? this.blockNote(id) : null });
     for (const g of s.gaps) if (g.taskId && ids.has(g.taskId)) out.push({ kind: 'blocker', type: 'gap', holds: g.taskId, owner: true, label: g.what, needed: g.needed, gapId: g.id });
@@ -274,7 +274,8 @@ export class Goals {
   private pinned(ref: { type: 'decision' | 'message'; id: string }, holds: string, s: Scope): WidgetBlocker | null {
     if (ref.type === 'decision') { const d = s.decisions.get(ref.id); return d && (d.status === 'candidate' || d.status === 'awaiting') ? this.decisionBlocker(d, holds) : null; }
     const p = s.pending.find((m) => m.id === ref.id); if (p) return this.approvalBlocker(p, holds, s);
-    const w = s.waiting.find((m) => m.id === ref.id); return w ? this.replyBlocker(w, holds, s) : null;
+    // an answer no longer holds a task that is already done
+    const w = s.waiting.find((m) => m.id === ref.id); return w && s.tasks.get(holds)?.status !== 'done' ? this.replyBlocker(w, holds, s) : null;
   }
 
   // ------------------------------------------------------------------ the widget

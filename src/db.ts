@@ -202,6 +202,10 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE messages ADD COLUMN author TEXT;
   `,
+  // a question that went out and is not waited on any more: answered some other way or no longer needed
+  `
+  ALTER TABLE messages ADD COLUMN settled TEXT;
+  `,
 ];
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */
