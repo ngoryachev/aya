@@ -11,7 +11,7 @@ export interface Channel {
   name: string;
   send(msg: { to: string; text: string; threadId: string | null }): Promise<{ externalId: string; threadId: string }>;
   /** What people wrote in these threads after the given message ids. A channel without it has no way to hear answers by itself. */
-  replies?(threads: { threadId: string; after: string }[]): Promise<{ threadId: string; ts: string; author: string; text: string }[]>;
+  replies?(threads: { threadId: string; after: string }[]): Promise<{ threadId: string; ts: string; author: string; authorId?: string; text: string }[]>;
   /** Puts a reaction on a message of a conversation. */
   react?(conversation: string, ts: string, emoji: string): Promise<void>;
   /** Whether the conversation already has a message with this phrase. */
@@ -541,21 +541,24 @@ export class Gateway {
 
   // ------------------------------------------------------------------ incoming
   /** Something arrived from outside. It is matched to its thread and passed on as data. */
-  receive(input: { threadId?: string; replyTo?: string; text: string; bySubstitute?: boolean; externalId?: string | null }): Message {
+  receive(input: { threadId?: string; replyTo?: string; text: string; bySubstitute?: boolean; externalId?: string | null; author?: string; authorId?: string }): Message {
     const { team } = this;
     const origin = input.replyTo ? this.message(input.replyTo) : team.db.one<Message>('messages', "thread_id = ? AND direction = 'out' ORDER BY created_at DESC", input.threadId ?? '');
-    if (!origin || !origin.personaId) throw new TeamError('не нашёл, на какое сообщение это ответ', 404);
-    const persona = team.persona(origin.personaId);
+    // a person's own conversation, or a thread of a channel the team answered in, where anyone may write back
+    if (!origin || (!origin.personaId && origin.kind !== 'thread_reply')) throw new TeamError('не нашёл, на какое сообщение это ответ', 404);
+    const persona = origin.personaId ? team.persona(origin.personaId)
+      : input.authorId ? team.db.one<Persona>('personas', 'channel = ? AND address = ?', origin.channel, input.authorId) ?? null : null;
+    const author = persona?.name ?? (input.author?.trim() || 'участник треда');
     const m: Message = {
-      id: newId('m'), projectId: origin.projectId, direction: 'in', channel: origin.channel, agentId: origin.agentId, personaId: persona.id, kind: origin.kind,
+      id: newId('m'), projectId: origin.projectId, direction: 'in', channel: origin.channel, agentId: origin.agentId, personaId: persona?.id ?? null, kind: origin.kind,
       threadId: origin.threadId, decisionId: origin.decisionId, taskId: origin.taskId, draftText: input.text, finalText: input.text, status: 'received', edited: false,
-      violations: [], externalId: input.externalId ?? null, rejectReason: null, action: null, createdAt: now(), sentAt: null,
+      violations: [], externalId: input.externalId ?? null, rejectReason: null, action: null, createdAt: now(), sentAt: null, author,
     };
     team.db.insert('messages', m);
-    team.emit({ type: 'gateway.received', projectId: m.projectId, actor: { kind: 'persona', id: persona.id }, decisionId: m.decisionId, taskId: m.taskId, summary: `Ответ от ${persona.name}${input.bySubstitute ? ' (ИИ-подмена)' : ''}: ${input.text.slice(0, 140)}`, payload: { messageId: m.id, bySubstitute: !!input.bySubstitute } });
+    team.emit({ type: 'gateway.received', projectId: m.projectId, actor: persona ? { kind: 'persona', id: persona.id } : SYSTEM, decisionId: m.decisionId, taskId: m.taskId, summary: `Ответ от ${author}${persona ? '' : ' в треде'}${input.bySubstitute ? ' (ИИ-подмена)' : ''}: ${input.text.slice(0, 140)}`, payload: { messageId: m.id, bySubstitute: !!input.bySubstitute } });
     if (m.decisionId) {
       const d = team.decisions.get(m.decisionId);
-      if (d.status === 'awaiting' && d.decider?.kind === 'persona' && d.decider.id === persona.id) {
+      if (persona && d.status === 'awaiting' && d.decider?.kind === 'persona' && d.decider.id === persona.id) {
         const parsed = this.parseChoice(d, input.text);
         if (parsed) { team.decisions.resolve(d.id, parsed.chosen, { kind: 'persona', id: persona.id }, parsed.comment, { bySubstitute: input.bySubstitute }); return m; }
         team.emit({ type: 'decision.reply_unparsed', projectId: m.projectId, actor: SYSTEM, decisionId: d.id, summary: `Ответ ${persona.name} не содержит однозначного выбора варианта`, payload: { messageId: m.id } });
@@ -568,7 +571,8 @@ export class Gateway {
   private polling = false;
   /**
    * Asks the channels that can tell what was answered in the threads still waiting for an answer: those where the last
-   * word is the team's. Whatever the gateway did not send itself is taken as an answer. Returns how many arrived.
+   * word is the team's, written to a person or into a channel's thread. Whatever the gateway did not send itself is
+   * taken as an answer. Returns how many arrived.
    */
   async pollReplies(maxAgeDays = 14): Promise<number> {
     if (this.polling) return 0;
@@ -577,7 +581,7 @@ export class Gateway {
       const since = new Date(Date.now() - maxAgeDays * 86_400_000).toISOString();
       for (const [name, channel] of this.channels) {
         if (!channel.replies) continue;
-        const sent = this.team.db.all<Message>('messages', "channel = ? AND direction = 'out' AND status = 'sent' AND persona_id IS NOT NULL AND thread_id IS NOT NULL AND sent_at > ? ORDER BY created_at", name, since);
+        const sent = this.team.db.all<Message>('messages', "channel = ? AND direction = 'out' AND status = 'sent' AND (persona_id IS NOT NULL OR kind = 'thread_reply') AND thread_id IS NOT NULL AND sent_at > ? ORDER BY created_at", name, since);
         const threads = new Map<string, { after: string; known: Set<string> }>();
         for (const threadId of new Set(sent.map((m) => m.threadId!))) {
           const all = this.team.db.all<Message>('messages', 'thread_id = ? AND channel = ? ORDER BY created_at', threadId, name);
@@ -593,7 +597,7 @@ export class Gateway {
         }
         for (const r of replies.sort((a, b) => Number(a.ts) - Number(b.ts))) {
           const t = threads.get(r.threadId); if (!t || t.known.has(r.ts) || !r.text.trim()) continue;
-          t.known.add(r.ts); this.receive({ threadId: r.threadId, text: r.text, externalId: r.ts }); got++;
+          t.known.add(r.ts); this.receive({ threadId: r.threadId, text: r.text, externalId: r.ts, author: r.author, authorId: r.authorId }); got++;
         }
       }
     } finally { this.polling = false; }
