@@ -83,13 +83,20 @@ export const TOOLS: ToolDef[] = [
     handler: (ctx, a) => taskView(ctx.team, ctx.team.assignTask(a.task_id, ctx.team.agentByAlias(ctx.agent.projectId, a.assignee).id, actorOf(ctx))),
   },
   {
-    name: 'task_update', description: 'Изменить задачу: статус (open, in_progress, blocked), приоритет, описание. Статусы verify и done ставит система и приёмка, obsolete — через task_mark_obsolete.',
-    schema: { task_id: z.string(), status: z.enum(['open', 'in_progress', 'blocked']).optional(), note: z.string().optional().describe('Почему меняется статус'), priority: z.number().int().optional(), description: z.string().optional(), title: z.string().optional(), base_branch: z.string().optional().describe('Ветка, от которой делается работа и в которую она сливается, если это не ветка проекта'), goal_id: z.string().optional().describe('Привязать задачу к цели; пустая строка отвязывает'), paused_reason: z.string().optional().describe('Пауза владельца с причиной; пустая строка снимает. Только по слову владельца: сам задачу на паузу не ставь и паузу не снимай') },
+    name: 'task_update', description: 'Изменить задачу: статус (open, in_progress, blocked), приоритет, описание. done — только для работы без кода (исследование, проект, переписка: у задачи нет запуска исполнителя, PR и ветки), с заметкой, чем она закончена; задачи с кодом закрывают слияние и приёмка. obsolete — через task_mark_obsolete.',
+    schema: { task_id: z.string(), status: z.enum(['open', 'in_progress', 'blocked', 'done']).optional(), note: z.string().optional().describe('Почему меняется статус'), priority: z.number().int().optional(), description: z.string().optional(), title: z.string().optional(), base_branch: z.string().optional().describe('Ветка, от которой делается работа и в которую она сливается, если это не ветка проекта'), goal_id: z.string().optional().describe('Привязать задачу к цели; пустая строка отвязывает'), paused_reason: z.string().optional().describe('Пауза владельца с причиной; пустая строка снимает. Только по слову владельца: сам задачу на паузу не ставь и паузу не снимай') },
     handler: (ctx, a) => {
       const { team } = ctx; const t = team.task(a.task_id);
       if (t.takenOver) throw new TeamError('задачу забрал владелец, не трогай её');
       if (a.priority !== undefined || a.description !== undefined || a.title !== undefined || a.base_branch !== undefined || a.goal_id !== undefined) team.updateTask(t.id, { priority: a.priority, description: a.description, title: a.title, ...(a.base_branch !== undefined ? { workBase: a.base_branch.trim() || null } : {}), ...(a.goal_id !== undefined ? { goalId: a.goal_id.trim() || null } : {}) }, actorOf(ctx));
       if (a.paused_reason !== undefined) team.setPause(t.id, a.paused_reason, actorOf(ctx));
+      if (a.status === 'done') {
+        // work without code ends with its result, not with a merge: whoever leads it says so, and the feed keeps the word
+        if (t.executorRef || t.prUrl || t.branch) throw new TeamError('у задачи есть код (запуск исполнителя, PR или ветка): её закрывают слияние и приёмка');
+        if (!a.note?.trim()) throw new TeamError('напиши в note, чем закончена работа: где результат, что принято');
+        const open = team.db.all<Task>('tasks', "parent_id = ? AND status NOT IN ('done','obsolete','cancelled')", t.id);
+        if (open.length) throw new TeamError(`у задачи открыты подзадачи: ${open.map((x) => x.id).join(', ')}`);
+      }
       if (a.status) team.setTaskStatus(t.id, a.status, actorOf(ctx), a.note);
       return taskView(team, team.task(t.id));
     },
@@ -493,8 +500,8 @@ const COMMON = ['decision_withdraw', 'message_withdraw', 'message_settle', 'goal
 export const ROLE_TOOLS: Record<string, string[]> = {
   pm: [...COMMON, 'goal_create', 'goal_layout_set', 'person_propose', 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],
   techlead: [...COMMON, 'task_create', 'task_assign', 'task_update', 'checkpoint_get', 'checkpoint_answer', 'decision_decide', 'executor_status', 'executor_say', 'executor_update', 'pr_land', 'task_land', 'task_accept', 'review_mark', 'review_request'],
-  architect: [...COMMON, 'task_create', 'decision_decide'],
-  tester: [...COMMON, 'task_accept'],
+  architect: [...COMMON, 'task_create', 'task_update', 'decision_decide'],
+  tester: [...COMMON, 'task_update', 'task_accept'],
   developer: [...COMMON, 'task_create', 'task_update', 'task_intake', 'task_submit', 'executor_start', 'executor_stop', 'executor_rework', 'executor_status', 'executor_say', 'task_close'],
 };
 

@@ -84,3 +84,25 @@ describe('a goal\'s board kept live', () => {
     expect(woke()[0]!.payload.goalId).toBe(g.id);
   });
 });
+
+describe('work without code', () => {
+  it('is closed by the agent with what it ended in, and frees what waited for it; work with code is not', async () => {
+    const c = makeTeam();
+    const p = createProject(c.team, { name: 'Своё', goal: 'x', executor: 'fake', start: false, team: [{ alias: 'Майя', role: 'pm' }, { alias: 'Артём', role: 'architect', boss: 'Майя' }] });
+    const artem = c.team.agentByAlias(p.id, 'Артём');
+    const design = c.team.createTask({ projectId: p.id, title: 'Проект архитектуры', assigneeId: artem.id }, { kind: 'owner' });
+    const build = c.team.createTask({ projectId: p.id, title: 'Реализация', dependsOn: [design.id] }, { kind: 'owner' });
+    const coded = c.team.createTask({ projectId: p.id, title: 'С кодом' }, { kind: 'owner' });
+    c.team.db.update('tasks', coded.id, { prUrl: 'https://example.test/pr/1' });
+    const update = (args: unknown) => callTool(toolsFor('architect', []).find((t) => t.name === 'task_update')!, { team: c.team, agent: artem }, args);
+
+    expect((await update({ task_id: design.id, status: 'done' })).text).toContain('чем закончена работа');
+    expect((await update({ task_id: coded.id, status: 'done', note: 'готово' })).text).toContain('закрывают слияние и приёмка');
+    const r = await update({ task_id: design.id, status: 'done', note: 'проект принят владельцем, решение d_1' });
+    expect(r.isError).toBe(false);
+    expect(c.team.task(design.id).status).toBe('done');
+    expect(c.team.task(coded.id).status).toBe('open');
+    expect(c.team.events({ limit: 20 }).find((e) => e.type === 'task.status' && e.taskId === design.id)!.summary).toContain('проект принят владельцем');
+    expect(c.team.deps(build.id)).toEqual([design.id]);
+  });
+});
