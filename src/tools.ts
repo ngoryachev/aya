@@ -426,6 +426,15 @@ export const TOOLS: ToolDef[] = [
     handler: ({ team, agent }, a) => { const r = team.reportGap(agent.id, { what: a.what, needed: a.needed, taskId: a.task_id ?? null }); return r.added ? { gap_id: r.gap.id, next: 'Записано, владелец это увидит. Если задача из-за этого стоит, переведи её в blocked с короткой причиной и заверши ход. Когда пробел закроют, тебя разбудят.' } : { gap_id: r.gap.id, next: `По этой задаче пробел уже записан: «${r.gap.what}». Вторую запись не делай.` }; },
   },
   {
+    name: 'gap_close', description: 'Закрыть свой пробел «нечем сделать» (или пробел своего проекта, если ты ПМ), когда он больше не нужен: нашёлся способ, появился инструмент, работа сделана иначе или стала не нужна. Владелец не должен разбирать устаревшие пробелы.',
+    schema: { gap_id: z.string(), note: z.string().min(10).describe('Почему закрыт: чем сделано или почему больше не нужно') },
+    handler: ({ team, agent }, a) => {
+      const g = team.gaps().find((x) => x.id === a.gap_id); if (!g) throw new TeamError(`пробел ${a.gap_id} не найден`);
+      if (g.agentId !== agent.id && team.pm(g.projectId)?.id !== agent.id) throw new TeamError('это не твой пробел: закрыть его может автор или ПМ проекта');
+      return { closed: team.closeGap(g.id, a.note, { kind: 'agent', id: agent.id }).id };
+    },
+  },
+  {
     name: 'task_accept', description: 'Записать итог приёмки работы, которую разработчик сдал сам (задача в статусе verify). passed=true: задача принята и становится done. passed=false: задача возвращается разработчику с твоими замечаниями. Работает в проектах, где работу принимает сама команда, а не люди-тестировщики.',
     schema: { task_id: z.string(), passed: z.boolean(), notes: z.string().min(10).describe('Что проверено и как, чего проверить не удалось; при возврате — дефекты: что сделал, что ожидал, что получил') },
     handler: (ctx, a) => {
@@ -495,7 +504,7 @@ function ownOpenDecision(team: Team, agent: Agent, id: string) {
   return d;
 }
 
-const COMMON = ['decision_withdraw', 'message_withdraw', 'message_settle', 'goal_list', 'goal_widget_get', 'gap_report', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
+const COMMON = ['decision_withdraw', 'message_withdraw', 'message_settle', 'goal_list', 'goal_widget_get', 'gap_report', 'gap_close', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
   pm: [...COMMON, 'goal_create', 'goal_layout_set', 'person_propose', 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],
