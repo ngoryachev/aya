@@ -42,6 +42,10 @@ describe('write hook: what a statement says about the row', () => {
     expect(parseWrite("UPDATE messages SET status = 'x'", [])).toEqual({ table: 'messages', id: null, cols: {} });
     // reads are not writes
     expect(parseWrite('SELECT * FROM tasks WHERE id = ?', ['x'])).toBeNull();
+    // a statement on `main.<table>` (the archive's move) is a write of the working table; the archive's own table stays apart
+    expect(parseWrite('DELETE FROM main.events WHERE id IN (?,?)', [1, 2])).toMatchObject({ table: 'events', id: null });
+    expect(parseWrite('UPDATE main.tasks SET status = ? WHERE id = ?', ['done', 't_1'])).toMatchObject({ table: 'tasks', id: 't_1' });
+    expect(parseWrite('INSERT OR IGNORE INTO archive.events (id, kind) SELECT id, kind FROM main.events WHERE id IN (?)', [1])).toMatchObject({ table: 'archive.events' });
   });
 
   it('tells about a write once per row and counts it under its table', () => {
@@ -174,6 +178,21 @@ describe('read api edges', () => {
     expect(c.team.gateway.message(over.id).truncated).toBe(true);
     expect(c.team.gateway.readText(over.id)).toBe(text);
     expect(c.team.gateway.readText(exact.id)).toBe('a'.repeat(PREVIEW));
+  });
+
+  it('lets the owner see the whole of a read that fits the preview in characters but not in UTF-16 units', async () => {
+    const { call, team } = http();
+    const p = (await call('POST', '/projects', { name: 'Смайлы', goal: 'цель', executor: 'fake', start: false })).json;
+    const pm = team.pm(p.id)!;
+    // 3995 plain characters and five emoji: 4000 characters (not cut, kept whole in the message), 4005 UTF-16 units
+    const text = `${'a'.repeat(PREVIEW - 5)}😀😀😀😀😀`;
+    team.gateway.reader = { read: async () => ({ text, calls: [] }) } as any;
+    const r = await team.gateway.submitRead({ agentId: pm.id, request: 'прочитай', reason: 'нужно' });
+    expect(team.gateway.message(r.result!.id).truncated).toBe(false);
+    const one = (await call('GET', `/messages/${r.result!.id}`)).json;
+    // either the message comes whole, or it points at the whole: the end of the read must be reachable
+    const reachable = one.finalText === text || (typeof one.full === 'string' && (await call('GET', one.full.replace(/^\/api/, ''))).text === text);
+    expect(reachable).toBe(true);
   });
 
   it('an ETag goes stale with every table the answer is built from', async () => {

@@ -524,7 +524,8 @@ function MsgHead({ m }) {
 /** A message's text as the list has it: its beginning, with the rest a tap away. */
 function MsgText({ m, cls = '' }) {
   const [full, setFull] = useState(null);
-  const more = m.length > m.text.length;
+  // counted in characters, as the server counts `length`; a cut text ends in «…»
+  const more = m.length > [...m.text.replace(/…$/, '')].length;
   const load = async () => { if (m.full) { const r = await fetch(m.full); setFull(await r.text()); } else { const d = await get(`/messages/${m.id}`); setFull(d.finalText || d.draftText); } };
   return html`<div class=${`quote ${cls}`}>${full ?? m.text}</div>${more && full == null ? html`<button class="link small" onClick=${load}>Показать целиком (${m.length} знаков)</button>` : null}`;
 }

@@ -17,7 +17,11 @@ export const PREVIEW_CHARS = 600;
 export const DETAIL_CHARS = 4000;
 export const PAGE = 30;
 
-const clip = (t: string | null | undefined, n: number) => { const s = t ?? ''; return s.length > n ? `${s.slice(0, n)}…` : s; };
+/** Where the first `n` characters of a text end, counted as SQLite counts them (code points): a cut never splits a character. */
+const endOf = (s: string, n: number) => { let end = 0; for (let k = 0; end < s.length && k < n; k++) end += s.codePointAt(end)! > 0xffff ? 2 : 1; return end; };
+/** How many characters a text has, counted the same way. */
+const charCount = (s: string) => { let k = 0; for (let i = 0; i < s.length; k++) i += s.codePointAt(i)! > 0xffff ? 2 : 1; return k; };
+const clip = (t: string | null | undefined, n: number) => { const s = t ?? ''; const end = endOf(s, n); return end < s.length ? `${s.slice(0, end)}…` : s; };
 
 /** An opaque cursor of a list ordered newest first: the time and the id of the last row given out. */
 export const cursor = {
@@ -206,7 +210,7 @@ export function consoleApi(team: Team, runtime: Runtime) {
   function messageView(m: Message, lengths: Map<string, number>, chars = PREVIEW_CHARS) {
     const { draftText, finalText, ...rest } = m;
     const shown = ['blocked', 'rejected', 'pending_approval', 'pending_contact'].includes(m.status) ? draftText : (finalText || draftText);
-    const length = m.truncated ? lengths.get(m.id) ?? shown.length : shown.length;
+    const length = m.truncated ? lengths.get(m.id) ?? charCount(shown) : charCount(shown);
     return { ...rest, text: clip(shown, chars), length, ...(m.status === 'pending_approval' ? { draftText } : {}), ...(m.truncated ? { full: `/api/messages/${m.id}/full` } : {}) };
   }
   const lengthsOf = (ms: Message[]) => team.gateway.readLengths(ms.filter((m) => m.truncated).map((m) => m.id));
@@ -274,7 +278,7 @@ export function consoleApi(team: Team, runtime: Runtime) {
     const notPinned = pinned.length ? ` AND id NOT IN (${pinned.map(() => '?').join(',')})` : '';
     const rows = db.query<WakeRow>(`SELECT ${WAKE_COLS} FROM wakeups WHERE reason = 'owner_note' AND agent_id IN (${marks})${notPinned}${k.sql} ORDER BY created_at DESC, id DESC LIMIT ${n + 1}`, ...agentIds, ...pinned, ...k.params);
     const page = rows.slice(0, n); const last = page[page.length - 1];
-    const short = (w: WakeRow) => { const x = assignmentFull(w, pinned, all, ps); return { ...x, answer: clip(x.answer, PREVIEW_CHARS), answerLength: x.answer.length, gist: gist(x.answer) }; };
+    const short = (w: WakeRow) => { const x = assignmentFull(w, pinned, all, ps); return { ...x, answer: clip(x.answer, PREVIEW_CHARS), answerLength: charCount(x.answer), gist: gist(x.answer) }; };
     const top = !c && pinned.length ? db.query<WakeRow>(`SELECT ${WAKE_COLS} FROM wakeups WHERE reason = 'owner_note' AND agent_id IN (${marks}) AND id IN (${pinned.map(() => '?').join(',')}) ORDER BY created_at DESC`, ...agentIds, ...pinned) : [];
     const counts = Object.fromEntries(db.query<{ p: string; n: number }>("SELECT a.project_id p, COUNT(*) n FROM wakeups w JOIN agents a ON a.id = w.agent_id WHERE w.reason = 'owner_note' GROUP BY a.project_id").map((r) => [r.p, r.n]));
     return { projectId: q ?? null, pinned: top.map(short), items: page.map(short), next: rows.length > n && last ? cursor.encode(last.createdAt, last.id) : null, counts, projects: ps.map((p) => ({ id: p.id, name: p.name })) };
