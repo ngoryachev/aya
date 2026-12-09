@@ -20,6 +20,7 @@ function fakeApi() {
     username: async () => 'own_bot',
     answer: async (_token, id, text) => { answered.push(`${id}:${text}`); },
     edit: async (_token, _chat, messageId, text) => { edited.push({ messageId, text }); },
+    download: async (_token, fileId, dir) => { const f = `${dir}/${fileId}.oga`; (await import('node:fs')).writeFileSync(f, fileId); return f; },
   };
   return { api, queue, sent, offsets, answered, edited };
 }
@@ -108,6 +109,37 @@ describe('a project\'s own Telegram bot', () => {
     expect(text).toContain('В сообщении фото, в его чате с ботом @own_bot');
     expect(t.sent.map((s) => s.text)).not.toContain('Пока понимаю только текст и голосовые: напиши, пожалуйста, словами.');
     expect(c.team.db.setting(`bot.offset.${own.id}`)).toBe('23');
+    bots.stop();
+  });
+});
+
+describe('voice messages in a project bot', () => {
+  it('passes what the owner said, heard by the transcriber; no speech is asked again, a failure falls back to the chat', async () => {
+    const c = makeTeam(); const t = fakeApi(); const fs = await import('node:fs');
+    const own = createProject(c.team, { name: 'Своё', goal: 'x', executor: 'fake', start: false, team: [{ alias: 'Рита', role: 'pm' }] });
+    c.team.db.update('projects', own.id, { telegram: { tokenEnv: 'OWN_BOT', chatId: '42' } });
+    const heardFiles: string[] = [];
+    const transcribe = async (file: string) => { heardFiles.push(file); const id = fs.readFileSync(file, 'utf8'); if (id === 'broken') throw new Error('whisper failed'); return id === 'silence' ? null : 'Запиши меня к стоматологу на пятницу'; };
+    const bots = new ProjectBots(c.team, 'http://aya.test', t.api, (n) => ({ OWN_BOT: 'tok' } as Record<string, string>)[n], transcribe);
+    bots.sync();
+    const voice = (updateId: number, fileId: string) => parseMessage(updateId, { chat: { id: 42 }, date: 1796630000, voice: { duration: 5, file_id: fileId } });
+    expect(voice(1, 'v1').voice).toMatchObject({ seconds: 5, fileId: 'v1' });
+
+    t.queue.push(voice(1, 'v1')); await tick(80);
+    let notes = c.team.db.all<{ payload: { text: string } }>('wakeups', "reason = 'owner_note'");
+    expect(notes).toHaveLength(1);
+    expect(notes[0]!.payload.text).toContain('Голосовое сообщение владельца, 5 с');
+    expect(notes[0]!.payload.text).toContain('Расшифровано автоматически');
+    expect(notes[0]!.payload.text).toContain('Запиши меня к стоматологу на пятницу');
+    expect(heardFiles.every((f) => !fs.existsSync(f))).toBe(true);   // the audio is not kept
+
+    t.queue.push(voice(2, 'silence')); await tick(80);
+    expect(t.sent.map((s) => s.text)).toContain('Не разобрал речь в голосовом: повтори, пожалуйста, или напиши текстом.');
+    expect(c.team.db.all('wakeups', "reason = 'owner_note'")).toHaveLength(1);
+
+    t.queue.push(voice(3, 'broken')); await tick(80);
+    notes = c.team.db.all<{ payload: { text: string } }>('wakeups', "reason = 'owner_note'");
+    expect(notes.map((n) => n.payload.text).join('\n')).toContain('Если можешь читать чаты владельца, найди его там и расшифруй');
     bots.stop();
   });
 });
