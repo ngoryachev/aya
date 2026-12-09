@@ -225,9 +225,15 @@ export function consoleApi(team: Team, runtime: Runtime) {
     const total = db.query<{ n: number }>(`SELECT COUNT(*) n FROM messages WHERE project_id = ? AND ${where}`, projectId)[0]!.n;
     return { projectId, section, items: page.map((m) => messageView(m, lengths)), next: rows.length > n && last ? cursor.encode(last.createdAt, last.id) : null, total };
   }
+  /**
+   * One message. Only what a read brought back is cut (its beginning, with a link to the whole); any other text comes
+   * whole: a draft waiting for the owner is what he edits and sends, a cut one would go out cut.
+   */
   function message(id: string) {
     const m = team.gateway.message(id);
-    return { ...messageView(m, lengthsOf([m]), DETAIL_CHARS), draftText: clip(m.draftText, DETAIL_CHARS), finalText: m.finalText == null ? null : clip(m.finalText, DETAIL_CHARS) };
+    const dump = m.kind === 'read' && m.direction === 'in';
+    const cut = (t: string) => (dump ? clip(t, DETAIL_CHARS) : t);
+    return { ...messageView(m, lengthsOf([m]), DETAIL_CHARS), draftText: cut(m.draftText), finalText: m.finalText == null ? null : cut(m.finalText) };
   }
   function thread(q: string | null | undefined, threadId: string) {
     const projectId = projectIdOf(q);

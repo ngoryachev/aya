@@ -173,6 +173,7 @@ describe('changed', () => {
     const goal = team.goals.create({ projectId: P, title: 'Цель' }, OWNER);
     const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'aya-changes-')), 'report.txt'); fs.writeFileSync(file, 'отчёт'); dirs.push(path.dirname(file));
     let created: any = {};
+    const gapToClose = team.reportGap(dasha.id, { what: 'Прогнать нагрузочный тест', needed: 'стенд под нагрузку' }).gap;
 
     const cases: { tool: string; run: () => Promise<unknown>; want: Want[] | 'none' | 'error'; note?: string }[] = [
       { tool: 'team_roster', run: as(pm, 'team_roster', {}), want: 'none' },
@@ -229,6 +230,8 @@ describe('changed', () => {
       { tool: 'goal_create', run: as(pm, 'goal_create', { title: 'Вторая цель', done_criterion: 'в проде' }), want: [{ kind: 'goal', projectId: P }] },
       { tool: 'goal_layout_set', run: as(pm, 'goal_layout_set', { goal_id: goal.id, layout: { tracks: [{ title: 'Бэкенд', items: [] }], assembly: [] } }), want: [{ kind: 'goal', id: goal.id, projectId: P }] },
       { tool: 'goal_widget_get', run: as(pm, 'goal_widget_get', { goal_id: goal.id }), want: 'none' },
+      // an agent closes a gap itself (main after 13ad59c): the gap changes, its author is woken
+      ...(TOOLS.some((t) => t.name === 'gap_close') ? [{ tool: 'gap_close', run: as(pm, 'gap_close', { gap_id: gapToClose.id, note: 'стенд нашёлся у соседней команды' }), want: [{ kind: 'meta' as const, id: gapToClose.id, projectId: P }, { kind: 'agent' as const, id: dasha.id, projectId: P }] }] : []),
     ];
     expect(cases.map((c) => c.tool).sort()).toEqual(TOOLS.map((t) => t.name).sort());
     for (const k of cases) {

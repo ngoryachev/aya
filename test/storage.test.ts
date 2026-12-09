@@ -91,6 +91,14 @@ describe('storage', () => {
     expect(r.isError).toBe(false); expect(r.text).toContain(BIG);
     const m = c.db.one<{ id: string; draftText: string; truncated: boolean }>('messages', "kind = 'read' AND direction = 'in'")!;
     expect(m.draftText.length).toBe(PREVIEW); expect(m.truncated).toBe(true);
+    // a character outside the basic plane at the cut is kept whole, counted as the migration counts: by characters
+    const emoji = `${'а'.repeat(PREVIEW - 1)}😀😀${'б'.repeat(10)}`;
+    c.team.gateway.reader = { read: async () => ({ text: emoji, calls: [] }) } as any;
+    const r2 = await callTool(tool, { team: c.team, agent: pm }, { request: 'прочитай ещё', reason: 'нужно для задачи' });
+    expect(r2.text).toContain(emoji);
+    const e = c.db.one<{ draftText: string }>('messages', "kind = 'read' AND direction = 'in' AND draft_text LIKE 'аа%'")!;
+    expect([...e.draftText].length).toBe(PREVIEW); expect(e.draftText.endsWith('😀')).toBe(true);
+    expect(c.db.query<{ n: number }>("SELECT length(draft_text) n FROM messages WHERE draft_text LIKE 'аа%'")[0]!.n).toBe(PREVIEW);
   });
 
   it('leaves the database as it was when the migration fails', () => {
@@ -140,7 +148,10 @@ describe('storage', () => {
     const api = consoleApi(team, runtime);
     const before = { metrics: api.metrics(p.id), spent: api.agentsOf(p.id).map((a) => a.costUsd), assignments: api.assignmentsOf(team.agents(p.id)) };
     const runsBefore = db.query<{ n: number }>('SELECT COUNT(*) n FROM agent_runs')[0]!.n;
+    const revs = db.rev(['agent_runs', 'wakeups', 'events', 'read_bodies']);
     const r = await runArchive(db, NOW, 3);
+    // the move is a write of the working tables: answers built from them get new ETags
+    expect(db.rev(['agent_runs', 'wakeups', 'events', 'read_bodies'])).toBeGreaterThan(revs);
     const inMain = (id: number) => db.query('SELECT 1 FROM main.events WHERE id = ?', id).length === 1;
     const inArchive = (id: number) => db.query('SELECT 1 FROM archive.events WHERE id = ?', id).length === 1;
     for (const k of ['chattyOld', 'runOld', 'actionOld', 'otherOld', 'reportDone', 'closedTask'] as const) { expect(inArchive(ids[k]), k).toBe(true); expect(inMain(ids[k]), k).toBe(false); }

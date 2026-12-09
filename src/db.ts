@@ -256,7 +256,8 @@ export interface WriteInfo { table: string; id: string | null; cols: Record<stri
 
 /** The table a statement writes to, and what it says about the row: the columns of an INSERT, the `col = ?` of a WHERE. */
 export function parseWrite(sql: string, params: SqlValue[]): WriteInfo | null {
-  const s = sql.replace(/\s+/g, ' ').trim();
+  // `main.events` is `events`: a move to the archive changes the working table as any other write does
+  const s = sql.replace(/\s+/g, ' ').trim().replace(/\b(INTO|FROM|UPDATE) main\./gi, '$1 ');
   const ins = /^(?:INSERT|REPLACE)(?: OR \w+)? INTO ([\w.]+) ?\(([^)]*)\) ?VALUES ?\(([^)]*)\)/i.exec(s);
   if (ins) {
     const cols: Record<string, SqlValue> = {}; const names = ins[2]!.split(',').map((x) => x.trim()); const vals = ins[3]!.split(',').map((x) => x.trim());

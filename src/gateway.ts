@@ -447,7 +447,9 @@ export class Gateway {
     }
     team.db.update('messages', m.id, { status: 'sent', finalText: request, threadId: m.id, sentAt: now() });
     // raw Slack output runs to tens of thousands of characters: the message keeps its beginning, the whole text is kept apart
-    const truncated = read.text.length > PREVIEW; const preview = truncated ? read.text.slice(0, PREVIEW) : read.text;
+    // counted in characters, as the migration's substr() counts them: a cut never splits a character in two
+    let end = 0; for (let n = 0; end < read.text.length && n < PREVIEW; n++) end += read.text.codePointAt(end)! > 0xffff ? 2 : 1;
+    const truncated = end < read.text.length; const preview = truncated ? read.text.slice(0, end) : read.text;
     const result: Message = {
       id: newId('m'), projectId: m.projectId, direction: 'in', channel: 'slack', agentId: agent.id, personaId: null, kind: 'read', threadId: m.id, decisionId: null, taskId: m.taskId,
       draftText: preview, finalText: preview, status: 'received', edited: false, violations: [], externalId: null, rejectReason: null, action: null, createdAt: now(), sentAt: null, truncated,

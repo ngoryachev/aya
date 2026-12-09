@@ -183,6 +183,27 @@ describe('console api', () => {
     expect((await call('GET', '/lessons', undefined, { 'if-none-match': lessons })).status).toBe(304);
   });
 
+  it('gives a draft waiting for the owner whole, however long, so that approving it sends it as written', async () => {
+    const { call, team, p, pm } = await seeded();
+    const ira = team.personas().find((x) => x.name === 'Ира')!;
+    const long = `Длинный черновик. ${'слово '.repeat(1000)}`.trim();
+    expect(long.length).toBeGreaterThan(5000);
+    // the owner may let longer messages out: the policy is his
+    team.db.update('projects', p.id, { policy: { denyPatterns: [], maxChars: 20_000, allowCode: false } });
+    const m = await team.gateway.submit({ agentId: pm.id, personaId: ira.id, kind: 'question', text: long });
+    expect(m.status).toBe('pending_approval');
+    // what the approval card reads: the list, and the message by itself when a change names it
+    const listed = (await call('GET', `/messages?project=${p.id}&section=pending`)).json.items.find((x: any) => x.id === m.id);
+    expect(listed.draftText).toBe(long);
+    const one = (await call('GET', `/messages/${m.id}`)).json;
+    expect(one.draftText).toBe(long);
+    // the card sends back what it shows: the message goes out as written, not as an edit of the owner
+    const sent = (await call('POST', `/messages/${m.id}/approve`, { text: one.draftText })).json;
+    expect(sent).toMatchObject({ status: 'sent', edited: false });
+    expect(sent.finalText).toContain(long);
+    expect(team.gateway.lessons()).toHaveLength(0);
+  });
+
   it('shows the beginning of a message in a list and the whole of it on request', async () => {
     const { call, team, p, pm } = await seeded();
     team.gateway.reader = { read: async () => ({ text: 'x'.repeat(9000), calls: [] }) } as any;
