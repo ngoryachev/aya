@@ -45,9 +45,15 @@ async function api(method, path, body) {
 async function act(method, path, body, okText) { await api(method, path, body); dirty = false; if (okText) toast(okText); await load(true); }
 
 const projectQuery = () => (S && S.projectId ? `?project=${S.projectId}` : '');
+/**
+ * The project is kept for this tab: another tab (a goal's board of another project, say) choosing its own must not
+ * move this one. The last choice anywhere is what a new tab opens with.
+ */
+function chooseProject(id) { sessionStorage.setItem('aya.project', id); localStorage.setItem('aya.project', id); }
 async function load(force) {
-  const chosen = localStorage.getItem('aya.project');
+  const chosen = sessionStorage.getItem('aya.project') || localStorage.getItem('aya.project');
   S = await api('GET', `/state${chosen ? `?project=${chosen}` : ''}`);
+  if (S.projectId) sessionStorage.setItem('aya.project', S.projectId);
   if (route === 'inbox') REQ = await api('GET', '/assignments');
   if (route === 'goal' && routeArg) await loadWidget();
   if (force || !dirty) render();
@@ -113,7 +119,7 @@ function render() {
   $('#nav').replaceChildren(h('div', { class: 'brand' }, 'aya'), ...PAGES.map(([id, title]) => h('a', { href: `#${id}`, class: route === id ? 'on' : '' }, title, att[id] ? h('span', { class: 'badge' }, att[id]) : null)));
   const p = S.projects.find((x) => x.id === S.projectId);
   $('#top').replaceChildren(
-    S.projects.length ? h('select', { onchange: (e) => { localStorage.setItem('aya.project', e.target.value); if (routeArg) location.hash = '#overview'; load(true); } }, S.projects.map((x) => h('option', { value: x.id, selected: x.id === S.projectId }, x.name))) : h('span', { class: 'muted' }, 'Проектов пока нет'),
+    S.projects.length ? h('select', { onchange: (e) => { chooseProject(e.target.value); if (routeArg) location.hash = '#overview'; load(true); } }, S.projects.map((x) => h('option', { value: x.id, selected: x.id === S.projectId }, x.name))) : h('span', { class: 'muted' }, 'Проектов пока нет'),
     p ? h('span', { class: `chip ${p.status === 'active' ? 'ok' : 'warn'}` }, p.status === 'active' ? 'идёт' : 'на паузе') : null,
     p ? h('button', { onclick: () => act('PATCH', `/projects/${p.id}`, { status: p.status === 'active' ? 'paused' : 'active' }) }, p.status === 'active' ? 'Пауза' : 'Возобновить') : null,
     h('span', { class: 'spacer' }),
@@ -135,7 +141,7 @@ window.addEventListener('hashchange', () => { [route, routeArg] = parseRoute(); 
 async function loadWidget() {
   // a goal that is not there (a stale link) must not stop the rest of the page from loading
   try { W = await api('GET', `/goals/${routeArg}/widget`); } catch { W = { missing: routeArg }; return; }
-  if (S && W.goal.projectId !== S.projectId) { localStorage.setItem('aya.project', W.goal.projectId); S = await api('GET', `/state?project=${W.goal.projectId}`); }
+  if (S && W.goal.projectId !== S.projectId) { chooseProject(W.goal.projectId); S = await api('GET', `/state?project=${W.goal.projectId}`); }
 }
 
 // ------------------------------------------------------------------ pages
@@ -148,7 +154,7 @@ function newProject() {
     h('p', { class: 'muted small', style: 'margin-top:10px' }, 'Команда создаётся сразу: ПМ, техлид, архитектор и два разработчика. ПМ начнёт с разбора цели на задачи.'),
     h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'primary', onclick: async () => {
       const p = await api('POST', '/projects', { name: f.name.value, goal: f.goal.value, repoPath: f.repo.value || null, executor: f.exec.value, pipeline: f.pipe.value || null, trackerProject: f.tracker.value || null, budgetUsd: f.budget.value ? Number(f.budget.value) : null });
-      localStorage.setItem('aya.project', p.id); dirty = false; location.hash = '#overview'; route = 'overview'; await load(true);
+      chooseProject(p.id); dirty = false; location.hash = '#overview'; route = 'overview'; await load(true);
     } }, 'Создать и запустить'), S.projectId ? h('button', { onclick: () => { route = 'overview'; render(); } }, 'Отмена') : null),
   )];
 }
@@ -276,7 +282,7 @@ const VIEWS = {
     const all = REQ.assignments; const shown = reqProject ? all.filter((x) => x.projectId === reqProject) : all;
     const projects = [...new Map(all.map((x) => [x.projectId, x.project])).entries()];
     const stat = (n, l, attn) => h('div', { class: `card stat ${attn ? 'attn' : ''}` }, h('div', { class: 'n' }, n), h('div', { class: 'l' }, l));
-    const go = (w) => { localStorage.setItem('aya.project', w.projectId); location.hash = `#${w.page}`; load(true); };
+    const go = (w) => { chooseProject(w.projectId); location.hash = `#${w.page}`; load(true); };
     const row = (x) => { const [label, chip] = L[x.status] || [x.status, '']; const ask = x.text.replace(/^\s*(Задача от владельца|Ответ владельца|Решение владельца)[^.:]*[.:]\s*/, '');
           const gist = (x.answer.split('\n').map((l) => l.replace(/^[#>*\-\s]+/, '').replace(/[*`]/g, '').trim()).find((l) => l.length > 20) || '').slice(0, 220);
           const d = h('details', { class: 'card', open: reqOpen.has(x.id) }, h('summary', { style: 'cursor:pointer' }, h('button', { style: 'float:right;margin-left:8px', title: x.pinned ? 'Убрать из закреплённых' : 'Держать наверху, чтобы не уходило в историю', onclick: (e) => { e.preventDefault(); e.stopPropagation(); actHere('POST', `/assignments/${x.id}/pin`, { pinned: !x.pinned }, x.pinned ? 'Откреплено' : 'Закреплено'); } }, x.pinned ? 'Открепить' : 'Закрепить'), h('span', { class: `chip ${chip}` }, label), ' ', h('span', { class: 'chip acc' }, x.project), ' ', h('b', {}, x.agent), h('span', { class: 'muted small' }, ` ${x.role} · ${new Date(x.createdAt).toLocaleString('ru')}${x.answeredAt ? ` → ${time(x.answeredAt)}` : ''}${x.costUsd ? ` · $${x.costUsd.toFixed(2)}` : ''}`),
