@@ -134,3 +134,32 @@ describe('gaps the team had nothing to do with', () => {
     expect(c.team.db.all<{ agentId: string }>('wakeups', "reason = 'gap_closed'").map((x) => x.agentId)).toEqual([timur.id]);
   });
 });
+
+describe('gap triage', () => {
+  it('sends a new gap to the techlead of the team that maintains aya, not to the owner, and lets it close the gap with the way to do it', async () => {
+    const c = makeTeam(); const sent: string[] = [];
+    const { OwnerNotifier } = await import('../src/notify.js');
+    const n = new OwnerNotifier(c.team, { send: async (t) => { sent.push(t); } }, 'http://aya.test', 60_000);
+    const work = createProject(c.team, { name: 'Работа', goal: 'x', executor: 'fake', start: false, team: [{ alias: 'Майя', role: 'pm' }] });
+    const ayaTeam = createProject(c.team, { name: 'Своё', goal: 'x', executor: 'fake', start: false, team: [{ alias: 'Маша', role: 'pm' }, { alias: 'Тимур', role: 'techlead', boss: 'Маша' }] });
+    const maya = c.team.agentByAlias(work.id, 'Майя'); const timur = c.team.agentByAlias(ayaTeam.id, 'Тимур');
+
+    // without triage the owner hears of it as before
+    c.team.reportGap(maya.id, { what: 'Ответить в чужой тред', needed: 'инструмента ответа в тред' });
+    await n.flush(); expect(sent.join('\n')).toContain('команде нечем сделать');
+
+    c.team.gapTriage = ayaTeam.id; sent.length = 0;
+    const g = c.team.reportGap(maya.id, { what: 'Снять ожидание ответа', needed: 'способа закрыть ожидание' }).gap;
+    await n.flush(); expect(sent.join('\n')).not.toContain('команде нечем сделать');
+    const w = c.team.db.all<{ agentId: string; payload: { gapId: string } }>('wakeups', "reason = 'gap_triage'");
+    expect(w.map((x) => [x.agentId, x.payload.gapId])).toEqual([[timur.id, g.id]]);
+
+    const r = await callTool(toolsFor('techlead', []).find((t) => t.name === 'gap_close')!, { team: c.team, agent: timur }, { gap_id: g.id, note: 'есть message_settle: закрой им ожидание' });
+    expect(r.isError).toBe(false);
+    expect(c.team.db.all<{ agentId: string }>('wakeups', "reason = 'gap_closed'").map((x) => x.agentId)).toEqual([maya.id]);
+    // the triager's own gap is not sent to itself
+    c.team.reportGap(timur.id, { what: 'Своё дело без инструмента', needed: 'инструмента для дела' });
+    expect(c.team.db.all('wakeups', "reason = 'gap_triage'")).toHaveLength(1);
+    n.close();
+  });
+});

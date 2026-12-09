@@ -33,6 +33,12 @@ export interface TeamOptions {
  */
 export class Team {
   readonly db: Db;
+  /**
+   * The project whose team maintains aya itself: a gap reported anywhere goes first to its techlead, who answers it
+   * with a tool that already exists, turns it into work on aya or, for an access or a decision, brings it to the owner.
+   * Null: gaps go to the owner as before.
+   */
+  gapTriage: string | null = null;
   /** The owner's keys (bot tokens, secrets of role tool servers); set by the service. */
   secrets: Secrets | null = null;
   /** A key by name: from the owner's keys, else from the service's environment. */
@@ -445,7 +451,9 @@ export class Team {
     if (same) return { gap: same, added: false };
     const g: Gap = { id: newId('g'), projectId: a.projectId, agentId: a.id, taskId: input.taskId ?? null, what: input.what.trim(), needed: input.needed.trim(), status: 'open', note: null, createdAt: now(), closedAt: null };
     this.db.insert('gaps', g);
-    this.emit({ type: 'gap.reported', projectId: g.projectId, actor: { kind: 'agent', id: a.id }, taskId: g.taskId, summary: `${a.alias}: команде нечем сделать — ${g.what.slice(0, 140)}. Не хватает: ${g.needed.slice(0, 140)}`, payload: { gapId: g.id } });
+    const triage = this.triager();
+    this.emit({ type: 'gap.reported', projectId: g.projectId, actor: { kind: 'agent', id: a.id }, taskId: g.taskId, summary: `${a.alias}: команде нечем сделать — ${g.what.slice(0, 140)}. Не хватает: ${g.needed.slice(0, 140)}`, payload: { gapId: g.id, ...(triage && triage.id !== a.id ? { triagedBy: triage.id } : {}) } });
+    if (triage && triage.id !== a.id) this.wake(triage.id, 'gap_triage', { gapId: g.id }, `triage:${g.id}`);
     return { gap: g, added: true };
   }
   /**
@@ -460,6 +468,11 @@ export class Team {
     const byAgent = new Map<string, string[]>();
     for (const g of this.gaps(undefined, 'open')) byAgent.set(g.agentId, [...(byAgent.get(g.agentId) ?? []), g.id]);
     for (const [agentId, gapIds] of byAgent) if (this.db.get('agents', agentId)) this.wake(agentId, 'aya_updated', { gapIds, changes: changes.slice(0, 40) }, `upd:${version}:${agentId}`);
+  }
+  /** Who sorts out the gaps: the techlead (or else the PM) of the project that maintains aya. */
+  triager(): Agent | undefined {
+    if (!this.gapTriage || !this.db.get('projects', this.gapTriage)) return undefined;
+    return this.lead(this.gapTriage) ?? this.pm(this.gapTriage);
   }
   closeGap(id: string, note?: string, by: Actor = OWNER): Gap {
     const g = this.db.get<Gap>('gaps', id); if (!g) throw new TeamError(`запись ${id} не найдена`, 404);
