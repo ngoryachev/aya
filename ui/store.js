@@ -8,6 +8,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { get } from './api.js';
+import { retrier } from './retry.js';
 
 // ------------------------------------------------------------------ the stream
 const live = { epoch: null, rev: 0, connected: false };
@@ -66,15 +67,20 @@ export const inProject = (projectId) => (it) => !it.projectId || !projectId || i
  */
 export function useQuery(url, { kinds = [], match = null, throttle = 250 } = {}) {
   const [st, setSt] = useState(() => ({ data: url ? cache.get(url) : undefined, error: null, url }));
-  const s = useRef({ busy: false, again: false, last: 0, timer: null, url, data: st.data });
+  const s = useRef({ busy: false, again: false, last: 0, timer: null, url, data: st.data, retry: null });
   s.current.url = url;
   const load = useCallback(async () => {
     const r = s.current; const u = r.url; if (!u) return;
     if (r.busy) { r.again = true; return; }
     r.busy = true;
-    try { const data = await get(u); cache.set(u, data); if (r.url === u) { r.data = data; setSt({ data, error: null, url: u }); } } catch (e) { if (r.url === u) setSt((x) => ({ ...x, error: e })); }
+    try { const data = await get(u); cache.set(u, data); r.retry?.ok(); if (r.url === u) { r.data = data; setSt({ data, error: null, url: u, stale: false }); } } catch (e) {
+      // no connection: what is shown is marked stale and read again soon, and at once when the browser is back online
+      if (e.network) r.retry?.failed();
+      if (r.url === u) setSt((x) => ({ ...x, error: e, stale: !!e.network }));
+    }
     finally { r.busy = false; r.last = Date.now(); if (r.again) { r.again = false; schedule(); } }
   }, []);
+  if (!s.current.retry) s.current.retry = retrier(() => load());
   const schedule = useCallback(() => {
     const r = s.current; if (r.timer) return;
     r.timer = setTimeout(() => { r.timer = null; load(); }, Math.max(30, throttle - (Date.now() - r.last)));
@@ -88,9 +94,9 @@ export function useQuery(url, { kinds = [], match = null, throttle = 250 } = {})
       if (!items) return schedule();
       if (items.some((it) => kinds.includes(it.kind) && (!match || match(it, s.current.data)))) schedule();
     });
-    return () => { off(); clearTimeout(s.current.timer); s.current.timer = null; };
+    return () => { off(); clearTimeout(s.current.timer); s.current.timer = null; s.current.retry.ok(); };
   }, [url]);
-  return { data: st.url === url ? st.data : cache.get(url), error: st.error, reload: load };
+  return { data: st.url === url ? st.data : cache.get(url), error: st.error, stale: !!st.stale, reload: load };
 }
 
 /**
@@ -103,9 +109,13 @@ export function useEntity(kind, id, initial, url) {
   useEffect(() => { const n = JSON.stringify(initial); if (n !== sig.current) { sig.current = n; setData(initial); } }, [initial]);
   useEffect(() => {
     if (!url) return undefined;
-    const refetch = () => get(url).then((d) => { stale.delete(`${kind}:${id}`); sig.current = JSON.stringify(d); setData(d); }).catch((e) => { if (e.status === 404) setData(null); });
-    if (stale.has(`${kind}:${id}`)) refetch();
-    return onChanged((items) => { if (items && items.some((it) => it.kind === kind && it.id === id)) refetch(); });
+    const key = `${kind}:${id}`;
+    // a refetch lost to the network leaves the entity marked stale and is tried again, as a page read is
+    const again = retrier(() => refetch());
+    const refetch = () => get(url).then((d) => { stale.delete(key); again.ok(); sig.current = JSON.stringify(d); setData(d); }).catch((e) => { if (e.status === 404) setData(null); else if (e.network) { stale.add(key); again.failed(); } });
+    if (stale.has(key)) refetch();
+    const off = onChanged((items) => { if (items && items.some((it) => it.kind === kind && it.id === id)) refetch(); });
+    return () => { off(); again.stop(); };
   }, [kind, id, url]);
   return data;
 }

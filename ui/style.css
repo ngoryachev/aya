@@ -102,6 +102,8 @@ details.switches > summary { margin: 0; }
 /* a finger needs room: every control is at least 40px high on a touch screen or a narrow one; nothing depends on hover */
 @media (pointer: coarse), (max-width: 899px) {
   button, select, input[type=text], input[type=number], input[type=date], input[type=time], input[type=password] { min-height: 40px; }
+  input[type=file] { min-height: 40px; padding: 6px 0; max-width: 100%; }
+  input[type=file]::file-selector-button { min-height: 40px; padding: 8px 14px; }
   button { padding: 8px 14px; }
   button.link { min-height: 0; padding: 8px 0; }
   input[type=checkbox] { width: 22px; height: 22px; }
