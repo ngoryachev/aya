@@ -89,7 +89,7 @@ export class JiraTracker implements Tracker {
     return (r?.issues ?? []).map((i) => this.issue(i));
   }
 
-  async update(key: string, patch: { status?: string; comment?: string; author?: string }): Promise<TrackerIssue> {
+  async update(key: string, patch: { status?: string; comment?: string; author?: string; attachment?: string }): Promise<TrackerIssue> {
     if (!KEY.test(key)) throw new TeamError(`«${key}» не похоже на ключ задачи`);
     if (!(await this.get(key))) throw new TeamError(`задача ${key} не найдена в трекере`, 404);
     if (patch.status) {
@@ -104,6 +104,12 @@ export class JiraTracker implements Tracker {
       await this.call('POST', `/rest/api/3/issue/${key}/transitions`, { transition: { id: hit.id } });
     }
     if (patch.comment) await this.call('POST', `/rest/api/3/issue/${key}/comment`, { body: textToAdf(patch.comment) });
+    if (patch.attachment) {
+      const form = new FormData();
+      form.append('file', new Blob([fs.readFileSync(patch.attachment)]), path.basename(patch.attachment));
+      const r = await this.fetchFn(`${this.base}/rest/api/3/issue/${key}/attachments`, { method: 'POST', headers: { authorization: this.auth, accept: 'application/json', 'x-atlassian-token': 'no-check' }, body: form, signal: AbortSignal.timeout(120_000) });
+      if (!r.ok) throw new TeamError(`Jira не приняла вложение: ${r.status} ${(await r.text()).slice(0, 300)}`);
+    }
     return (await this.get(key))!;
   }
 }

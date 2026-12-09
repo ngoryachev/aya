@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { newId, now } from './db.js';
@@ -55,8 +57,11 @@ export class MockChannel implements Channel {
 export interface Tracker {
   get(key: string): Promise<TrackerIssue | null>;
   list(project?: string): Promise<TrackerIssue[]>;
-  update(key: string, patch: { status?: string; comment?: string; author?: string }): Promise<TrackerIssue>;
+  /** `attachment`: a file to attach to the issue, by its path. */
+  update(key: string, patch: { status?: string; comment?: string; author?: string; attachment?: string }): Promise<TrackerIssue>;
 }
+/** What a file attached to a tracker issue may weigh. */
+export const MAX_ATTACHMENT = 10 * 1024 * 1024;
 
 export class MockTracker implements Tracker {
   constructor(private team: Team) {}
@@ -67,9 +72,10 @@ export class MockTracker implements Tracker {
     this.team.db.insert('tracker_issues', i);
     return i;
   }
-  async update(key: string, patch: { status?: string; comment?: string; author?: string }) {
+  async update(key: string, patch: { status?: string; comment?: string; author?: string; attachment?: string }) {
     const i = await this.get(key); if (!i) throw new TeamError(`задача ${key} не найдена в трекере`, 404);
-    const comments = patch.comment ? [...i.comments, { at: now(), author: patch.author ?? 'team', text: patch.comment }] : i.comments;
+    const attached = patch.attachment ? [{ at: now(), author: patch.author ?? 'team', text: `[вложение] ${path.basename(patch.attachment)}` }] : [];
+    const comments = [...i.comments, ...(patch.comment ? [{ at: now(), author: patch.author ?? 'team', text: patch.comment }] : []), ...attached];
     this.team.db.update('tracker_issues', key, { status: patch.status ?? i.status, comments, updatedAt: now() }, 'key');
     return (await this.get(key))!;
   }
@@ -365,16 +371,25 @@ export class Gateway {
   }
 
   /** A bare change of status is a kind of its own: the owner may let it through while comments, which people read, still wait for him. */
-  async submitTracker(input: { agentId: string; key: string; status?: string; comment?: string; taskId?: string | null }): Promise<Message> {
+  async submitTracker(input: { agentId: string; key: string; status?: string; comment?: string; attachment?: string; taskId?: string | null }): Promise<Message> {
     const { team } = this; const agent = team.agent(input.agentId); const project = team.project(agent.projectId);
     if (!(await this.tracker.get(input.key))) throw new TeamError(`задача ${input.key} не найдена в трекере`);
-    const text = [input.status ? `Статус → ${input.status}` : '', input.comment ? `Комментарий: ${input.comment}` : ''].filter(Boolean).join('\n');
-    if (!text) throw new TeamError('нужен статус или комментарий');
+    const file = input.attachment?.trim() || undefined;
+    let attached = '';
+    if (file) {
+      if (!path.isAbsolute(file)) throw new TeamError('вложение: нужен абсолютный путь к файлу');
+      const st = fs.statSync(file, { throwIfNoEntry: false });
+      if (!st?.isFile()) throw new TeamError(`вложение: файла ${file} нет`);
+      if (st.size > MAX_ATTACHMENT) throw new TeamError(`вложение: файл больше ${MAX_ATTACHMENT / 1024 / 1024} МБ`);
+      attached = `Вложение: ${path.basename(file)} (${Math.max(1, Math.round(st.size / 1024))} КБ), ${file}`;
+    }
+    const text = [input.status ? `Статус → ${input.status}` : '', input.comment ? `Комментарий: ${input.comment}` : '', attached].filter(Boolean).join('\n');
+    if (!text) throw new TeamError('нужен статус, комментарий или вложение');
     const violations = this.checkPolicy(project, input.comment ?? '');
     const m: Message = {
       id: newId('m'), projectId: project.id, direction: 'out', channel: 'tracker', agentId: agent.id, personaId: null, kind: input.comment ? 'tracker' : 'tracker_status', threadId: input.key, decisionId: null, taskId: input.taskId ?? null,
       draftText: text, finalText: null, status: violations.length ? 'blocked' : 'pending_approval', edited: false, violations, externalId: null, rejectReason: null,
-      action: { type: 'tracker_update', key: input.key, status: input.status, comment: input.comment }, createdAt: now(), sentAt: null,
+      action: { type: 'tracker_update', key: input.key, status: input.status, comment: input.comment, ...(file ? { attachment: file } : {}) }, createdAt: now(), sentAt: null,
     };
     team.db.insert('messages', m);
     if (violations.length) { team.emit({ type: 'gateway.blocked', projectId: project.id, actor: { kind: 'agent', id: agent.id }, summary: `Запись в трекер остановлена политикой: ${violations.join('; ')}`, payload: { messageId: m.id, violations } }); return m; }
@@ -433,7 +448,8 @@ export class Gateway {
   /** Past the contact check: either wait for the owner or go out. */
   private async advance(id: string) {
     const m = this.message(id);
-    if (this.requiresApproval(m.kind, m.personaId)) {
+    // a file leaves only with the owner's look at it, whatever the rules for tracker writes say
+    if (this.requiresApproval(m.kind, m.personaId) || (m.action?.type === 'tracker_update' && m.action.attachment)) {
       if (m.status !== 'pending_approval') this.team.db.update('messages', m.id, { status: 'pending_approval' });
       this.team.emit({ type: 'gateway.approval_needed', projectId: m.projectId, actor: SYSTEM, decisionId: m.decisionId, taskId: m.taskId, summary: 'Сообщение ждёт одобрения владельца', payload: { messageId: m.id } });
       return;
@@ -515,7 +531,7 @@ export class Gateway {
     const signed = sign(text);
     let externalId: string | null = null; let threadId = m.threadId;
     if (m.action?.type === 'tracker_update') {
-      await this.tracker.update(m.action.key, { status: m.action.status, comment: m.action.comment ? sign(m.action.comment) : undefined, author: agent?.alias });
+      await this.tracker.update(m.action.key, { status: m.action.status, comment: m.action.comment ? sign(m.action.comment) : undefined, author: agent?.alias, attachment: m.action.attachment });
     } else if (m.action?.type === 'thread_reply') {
       const channel = this.channels.get('slack');
       if (!channel) throw new TeamError('канал Slack не подключён');
