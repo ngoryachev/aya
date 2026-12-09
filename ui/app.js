@@ -486,7 +486,10 @@ function decisionCard(d, mode) {
       title: `Ступень 3 для роли «${r.title}» и класса «${S.classes[d.klass]}» в этом проекте: решает сам, тебе приходит только случайная выборка. Вернуть можно на странице «Автономия». Необратимые решения по-прежнему идут к тебе.`,
       onclick: async () => { if (!confirm(`Дальше решения класса «${S.classes[d.klass]}» роль «${r.title}» (${who.alias}) принимает без твоей проверки. Согласен?`)) return; await api('POST', `/decisions/${d.id}/review`, { ok: true }); await act('POST', '/autonomy', { roleId: r.id, klass: d.klass, level: 3, projectId: S.projectId }, `«${S.classes[d.klass]}»: ${who.alias} решает без проверки`); },
     }, `Согласен, дальше «${S.classes[d.klass]}» ${who.alias} решает без проверки`) : null;
-    return h('div', { class: 'card attn' }, ...body, h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'primary', onclick: () => act('POST', `/decisions/${d.id}/review`, { ok: true }, 'Отмечено') }, 'Согласен'), handOver, h('span', { class: 'muted small' }, 'или измени:')), sample, overrideForm(d, 'Изменить решение'));
+    // folded to its title: most of these the owner does not read; opened, it stays open across reloads of the state
+    const el = h('details', { class: 'card attn', open: reviewOpen.has(d.id) }, h('summary', { style: 'cursor:pointer' }, h('b', {}, d.title), ` → ${optionLabel(d, d.chosen)}`, h('span', { class: 'muted small' }, ` · ${agentName(d.agentId)} · ${date(d.createdAt)}`)), ...body, h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'primary', onclick: () => act('POST', `/decisions/${d.id}/review`, { ok: true }, 'Отмечено') }, 'Согласен'), handOver, h('span', { class: 'muted small' }, 'или измени:')), sample, overrideForm(d, 'Изменить решение'));
+    el.addEventListener('toggle', () => { if (el.open) reviewOpen.add(d.id); else reviewOpen.delete(d.id); });
+    return el;
   }
   if (mode === 'await') {
     const mine = d.decider?.kind === 'owner';
@@ -734,7 +737,7 @@ function personaCard(p) {
 }
 
 // ------------------------------------------------------------------ live updates
-let REQ = null; let reqProject = ''; const reqOpen = new Set();
+let REQ = null; let reqProject = ''; const reqOpen = new Set(); const reviewOpen = new Set();
 /** Does something from the dashboard and shows the result there: the page stays where the owner is. */
 async function actHere(method, path, body, okText) { await api(method, path, body); if (okText) toast(okText); REQ = await api('GET', '/assignments'); await load(true); }
 
