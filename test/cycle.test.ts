@@ -674,6 +674,22 @@ describe('gateway', () => {
     expect((await write(undefined, 'Просто комментарий')).status).toBe('pending_approval');
   });
 
+  it('attaches a file to a tracker issue only after the owner saw it, whatever the rules say', async () => {
+    start(); await c.runtime.settle();
+    (c.team.gateway.tracker as any).create({ key: 'DEMO-3', project: 'DEMO', title: 'Внешняя задача' });
+    const pm = c.team.pm(project.id)!;
+    c.team.gateway.setApprovalRule('tracker_status', '*', false);
+    const fs = await import('node:fs'); const os = await import('node:os'); const path = await import('node:path');
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'aya-att-')), 'research.md'); fs.writeFileSync(file, '# Research');
+    await expect(c.team.gateway.submitTracker({ agentId: pm.id, key: 'DEMO-3', attachment: 'research.md' })).rejects.toThrow('абсолютный путь');
+    await expect(c.team.gateway.submitTracker({ agentId: pm.id, key: 'DEMO-3', attachment: `${file}.missing` })).rejects.toThrow('нет');
+    const m = await c.team.gateway.submitTracker({ agentId: pm.id, key: 'DEMO-3', attachment: file });
+    expect(m.status).toBe('pending_approval');
+    expect(m.draftText).toContain('Вложение: research.md (1 КБ)');
+    await c.team.gateway.approve(m.id);
+    expect((await c.team.gateway.tracker.get('DEMO-3'))!.comments.map((x) => x.text)).toEqual(['[вложение] research.md']);
+  });
+
   it('lets a message out without approval once the owner lifted it for the kind', async () => {
     start(); await c.runtime.settle();
     const dev = c.team.agentByAlias(project.id, 'Даша');

@@ -250,9 +250,9 @@ export const TOOLS: ToolDef[] = [
     handler: async ({ team }, a) => (await team.gateway.tracker.get(a.key)) ?? `Задача ${a.key} не найдена.`,
   },
   {
-    name: 'tracker_update', description: 'Записать в трекер компании: сменить статус и/или оставить комментарий. Идёт через шлюз. Смена статуса без комментария может не требовать одобрения владельца, комментарий обычно требует: чтобы статус не ждал вместе с текстом, подай их двумя вызовами.',
-    schema: { key: z.string(), status: z.string().optional(), comment: z.string().optional(), task_id: z.string().optional() },
-    handler: async ({ team, agent }, a) => { const m = await team.gateway.submitTracker({ agentId: agent.id, key: a.key, status: a.status, comment: a.comment, taskId: a.task_id ?? null }); return m.status === 'blocked' ? { not_sent: true, blocked_by_policy: m.violations } : { status: m.status }; },
+    name: 'tracker_update', description: 'Записать в трекер компании: сменить статус, оставить комментарий и/или приложить файл. Идёт через шлюз. Смена статуса без комментария может не требовать одобрения владельца, комментарий обычно требует: чтобы статус не ждал вместе с текстом, подай их двумя вызовами.',
+    schema: { key: z.string(), status: z.string().optional(), comment: z.string().optional(), attachment: z.string().optional().describe('Абсолютный путь к файлу, который приложить к задаче (до 10 МБ). Вложение всегда ждёт одобрения владельца.'), task_id: z.string().optional() },
+    handler: async ({ team, agent }, a) => { const m = await team.gateway.submitTracker({ agentId: agent.id, key: a.key, status: a.status, comment: a.comment, attachment: a.attachment, taskId: a.task_id ?? null }); return m.status === 'blocked' ? { not_sent: true, blocked_by_policy: m.violations } : { status: m.status }; },
   },
   {
     name: 'review_request', description: 'Объявить в канале ревью PR, который открыл сам владелец, чтобы ревьюеры его увидели: сообщение в принятом в канале виде с упоминанием ревьюеров. Ты указываешь только PR. Что он владельца, открыт, не черновик, создан после включения этой возможности и ещё не объявлен, шлюз проверяет сам; текст тоже его.',
