@@ -6,7 +6,7 @@ import { Hono } from 'hono';
 import { getCookie, setCookie } from 'hono/cookie';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
-import { CLASS_TITLES, DECISION_CLASSES, TASK_STATUSES, type Agent, type AgentRun, type Package, type Project, type Role, type Task, type Wakeup } from './types.js';
+import { CLASS_TITLES, DECISION_CLASSES, TASK_STATUSES, type Agent, type AgentRun, type Message, type Package, type Project, type Role, type Task, type Wakeup } from './types.js';
 import { OWNER, TeamError, type Team } from './team.js';
 import { newId, now } from './db.js';
 import { MockTracker } from './gateway.js';
@@ -41,6 +41,11 @@ const personaBody = z.object({
   responseHours: z.number().positive().optional(), contactLimitPerWeek: z.number().int().positive().nullable().optional(), classesRequired: z.array(klass).optional(), classesAdvisory: z.array(klass).optional(),
   substituteOn: z.boolean().optional(), substituteClasses: z.array(klass).optional(), notes: z.string().optional(),
 });
+
+/** What a read brought back is raw Slack output, often tens of thousands of characters: the console shows its beginning, the full text stays with the agent. */
+const CLIP = 4000;
+const clipText = (t: string | null) => (t && t.length > CLIP ? `${t.slice(0, CLIP)}\n\n[в консоли показано начало: ${CLIP} из ${t.length} знаков]` : t);
+const clipRead = (m: Message): Message => (m.kind === 'read' && m.direction === 'in' ? { ...m, draftText: clipText(m.draftText) ?? '', finalText: clipText(m.finalText) } : m);
 
 function safeEq(a: string, b: string) { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && crypto.timingSafeEqual(x, y); }
 
@@ -163,8 +168,9 @@ export function createHttpApp(team: Team, runtime: Runtime) {
     };
     return c.json({
       ...base, agents, tasks, goals, decisions, metrics,
-      messages: team.gateway.messages(projectId), contacts: team.gateway.contacts().filter((x) => agents.some((a) => a.id === x.agentId)),
-      checkpoints: team.exec.checkpoints(projectId), packages: db.all<Package>('packages', 'project_id = ? ORDER BY created_at DESC', projectId),
+      messages: team.gateway.messages(projectId).map(clipRead), contacts: team.gateway.contacts().filter((x) => agents.some((a) => a.id === x.agentId)),
+      // a closed checkpoint is shown by its summary only: its plan or diff is what made the page heavy
+      checkpoints: team.exec.checkpoints(projectId).map((cp) => (cp.status === 'open' || cp.status === 'proposed' ? cp : { ...cp, payload: null, response: null })), packages: db.all<Package>('packages', 'project_id = ? ORDER BY created_at DESC', projectId),
       // what the owner asked the agents for, each with the answer of the turn that took it
       assignments: assignmentsOf(agents),
       schedules: team.schedules.list(projectId).map((s) => ({ ...s, when: team.schedules.describe(s) })),
