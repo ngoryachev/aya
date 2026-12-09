@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { makeTeam } from './fakes.js';
-import { ProjectBots, parseMessage, type BotApi, type BotUpdate } from '../src/bots.js';
+import { OwnerBot, ProjectBots, parseMessage, parsePress, type BotApi, type BotUpdate } from '../src/bots.js';
 import { OwnerNotifier } from '../src/notify.js';
-import { createProject } from '../src/seed.js';
+import { createPersona, createProject } from '../src/seed.js';
+import type { Button } from '../src/approvals.js';
 
 /** A Telegram that hands out the queued updates once and records what the bot sends. */
 function fakeApi() {
-  const queue: BotUpdate[] = []; const sent: { token: string; chat: string; text: string }[] = []; const offsets: number[] = [];
+  const queue: BotUpdate[] = []; const sent: { token: string; chat: string; text: string; buttons?: Button[][] }[] = []; const offsets: number[] = [];
+  const answered: string[] = []; const edited: { messageId: number; text: string }[] = [];
   const api: BotApi = {
     async updates(_token, offset, _t, signal) {
       offsets.push(offset);
@@ -14,10 +16,12 @@ function fakeApi() {
       if (signal.aborted) throw new Error('aborted');
       return queue.splice(0).filter((u) => u.updateId >= offset);
     },
-    target: (token, chat) => ({ send: async (text) => { sent.push({ token, chat, text }); } }),
+    target: (token, chat) => ({ send: async (text, buttons) => { sent.push({ token, chat, text, ...(buttons ? { buttons } : {}) }); } }),
     username: async () => 'own_bot',
+    answer: async (_token, id, text) => { answered.push(`${id}:${text}`); },
+    edit: async (_token, _chat, messageId, text) => { edited.push({ messageId, text }); },
   };
-  return { api, queue, sent, offsets };
+  return { api, queue, sent, offsets, answered, edited };
 }
 const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
 
@@ -105,5 +109,65 @@ describe('a project\'s own Telegram bot', () => {
     expect(t.sent.map((s) => s.text)).not.toContain('Пока понимаю только текст и голосовые: напиши, пожалуйста, словами.');
     expect(c.team.db.setting(`bot.offset.${own.id}`)).toBe('23');
     bots.stop();
+  });
+});
+
+describe('approvals from Telegram', () => {
+  it('sends a contact and a message as cards with buttons, and the owner allows, approves and rejects right in the chat', async () => {
+    const c = makeTeam(); const t = fakeApi();
+    const p = createProject(c.team, { name: 'Работа', goal: 'x', executor: 'fake', start: false });
+    const lead = c.team.lead(p.id)!; const oleg = createPersona(c.team, { name: 'Олег' });
+    const bot = new OwnerBot(c.team, 'tok', '42', 'http://aya.test', () => true, t.api, 10).start();
+
+    // a first message to a new person: a contact card, with the message it waits with
+    const first = await c.team.gateway.submit({ agentId: lead.id, personaId: oleg.id, kind: 'question', text: 'Когда будет готов staging?' });
+    await tick(40);
+    const contact = t.sent.find((s) => s.buttons && s.text.includes('просит разрешить контакт'))!;
+    expect(contact.text).toContain('aya · Работа');
+    expect(contact.text).toContain('Тимур просит разрешить контакт с Олег');
+    expect(contact.text).toContain('Когда будет готов staging?');
+    expect(contact.buttons!.flat().map((b) => b.text)).toEqual(['✅ Разрешить', '🚫 Запретить']);
+
+    // allowed: the message comes to approval as a card with its whole text
+    t.queue.push(parsePress(1, { id: 'q1', data: contact.buttons![0]![0]!.data, message: { chat: { id: 42 }, message_id: 100, text: contact.text } }));
+    await tick(80);
+    expect(c.team.gateway.contact(lead.id, oleg.id)?.status).toBe('approved');
+    expect(t.answered).toContain('q1:Выполняю…');
+    expect(t.edited).toContainEqual({ messageId: 100, text: `${contact.text}\n\n✅ Контакт разрешён` });
+    const card = t.sent.find((s) => s.buttons && s.text.includes('Сообщение ждёт одобрения'))!;
+    expect(card.text).toContain('Тимур → Олег');
+    expect(card.text).toContain('Когда будет готов staging?');
+    expect(card.buttons!.flat().map((b) => b.data)).toEqual([`m+:${first.id}`, `m-:${first.id}`]);
+
+    // approved from the chat: it goes out
+    t.queue.push(parsePress(2, { id: 'q2', data: `m+:${first.id}`, message: { chat: { id: 42 }, message_id: 101, text: card.text } }));
+    await tick(80);
+    expect(c.team.gateway.message(first.id).status).toBe('sent');
+    expect(t.edited.at(-1)).toEqual({ messageId: 101, text: `${card.text}\n\n✅ Одобрено и отправлено` });
+
+    // a press on a card that was settled elsewhere says so and does nothing
+    t.queue.push(parsePress(3, { id: 'q3', data: `m-:${first.id}`, message: { chat: { id: 42 }, message_id: 101, text: card.text } }));
+    await tick(80);
+    expect(c.team.gateway.message(first.id).status).toBe('sent');
+    expect(t.edited.at(-1)!.text).toContain('Уже не ждёт');
+
+    // a reply to a card rejects the message with the owner's words as the reason; a stranger's press does nothing
+    const second = await c.team.gateway.submit({ agentId: lead.id, personaId: oleg.id, kind: 'question', text: 'И ещё вопрос' });
+    await tick(40);
+    const card2 = t.sent.filter((s) => s.buttons).at(-1)!;
+    t.queue.push(parsePress(4, { id: 'q4', data: `m+:${second.id}`, message: { chat: { id: 999 }, message_id: 5, text: 'x' } }));
+    t.queue.push(parseMessage(5, { chat: { id: 42 }, text: 'Спроси сначала у Ани', reply_to_message: { reply_markup: { inline_keyboard: card2.buttons!.map((r) => r.map((b) => ({ callback_data: b.data }))) } } }));
+    await tick(80);
+    const m2 = c.team.gateway.message(second.id);
+    expect(m2).toMatchObject({ status: 'rejected', rejectReason: 'Спроси сначала у Ани' });
+    expect(t.sent.at(-1)!.text).toBe('❌ Отклонено: Спроси сначала у Ани');
+    expect(t.answered).not.toContain('q4:Выполняю…');
+
+    // anything else written to the common bot is not taken as a word to the team
+    t.queue.push({ updateId: 6, chatId: '42', text: 'привет' });
+    await tick(40);
+    expect(t.sent.at(-1)!.text).toContain('Здесь уведомления aya и кнопки одобрения');
+    expect(c.team.db.setting('bot.offset.owner')).toBe('7');
+    bot.close();
   });
 });

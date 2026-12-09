@@ -4,25 +4,32 @@ import path from 'node:path';
 import YAML from 'yaml';
 import type { TeamEvent } from './types.js';
 import type { Team } from './team.js';
+import { approvalCard, type Button } from './approvals.js';
 
-/** Where the owner is told that something needs them. */
-export interface NotifyTarget { send(text: string): Promise<void> }
+/** Where the owner is told that something needs them; buttons go under the message where the chat has them. */
+export interface NotifyTarget { send(text: string, buttons?: Button[][]): Promise<void> }
 
 export class TelegramTarget implements NotifyTarget {
   constructor(private token: string, private chatId: string) {}
 
   /** The bot the local sdlc server already uses: its token and chat. One-way sends only, so the two do not interfere. */
   static fromSdlc(home = process.env.SDLC_HOME ?? path.join(os.homedir(), '.sdlc')): TelegramTarget {
+    const { token, chat } = TelegramTarget.sdlc(home);
+    if (!token || !chat) throw new Error('sdlc has no Telegram bot configured (token or chat_id is missing)');
+    return new TelegramTarget(token, chat);
+  }
+  /** What sdlc has set for its bot; the owner's chat is the same for a bot of aya's own. */
+  static sdlc(home = process.env.SDLC_HOME ?? path.join(os.homedir(), '.sdlc')): { token: string | null; chat: string | null } {
     const cfgFile = path.join(home, 'config.yaml'); const envFile = path.join(home, 'env');
     const cfg = (fs.existsSync(cfgFile) ? YAML.parse(fs.readFileSync(cfgFile, 'utf8')) : {}) as { telegram?: { bot_token?: string; chat_id?: string | number } };
     const fromEnv = fs.existsSync(envFile) ? /^SDLC_TELEGRAM_TOKEN=(.+)$/m.exec(fs.readFileSync(envFile, 'utf8'))?.[1]?.trim().replace(/^["']|["']$/g, '') : undefined;
-    const token = fromEnv ?? cfg.telegram?.bot_token; const chat = cfg.telegram?.chat_id;
-    if (!token || !chat) throw new Error('sdlc has no Telegram bot configured (token or chat_id is missing)');
-    return new TelegramTarget(token, String(chat));
+    const chat = cfg.telegram?.chat_id;
+    return { token: fromEnv ?? cfg.telegram?.bot_token ?? null, chat: chat == null ? null : String(chat) };
   }
 
-  async send(text: string) {
-    const r = await fetch(`https://api.telegram.org/bot${this.token}/sendMessage`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ chat_id: this.chatId, text: text.slice(0, 3900), disable_web_page_preview: true }), signal: AbortSignal.timeout(15_000) });
+  async send(text: string, buttons?: Button[][]) {
+    const markup = buttons?.length ? { reply_markup: { inline_keyboard: buttons.map((row) => row.map((b) => ({ text: b.text, callback_data: b.data }))) } } : {};
+    const r = await fetch(`https://api.telegram.org/bot${this.token}/sendMessage`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ chat_id: this.chatId, text: text.slice(0, 3900), disable_web_page_preview: true, ...markup }), signal: AbortSignal.timeout(15_000) });
     if (!r.ok) throw new Error(`telegram: ${r.status} ${(await r.text()).slice(0, 200)}`);
   }
 }
@@ -32,6 +39,11 @@ export interface NotifierOptions {
   only?: (projectId: string | null) => boolean;
   /** A project's own chat: answers and reports are sent whole. */
   full?: boolean;
+  /**
+   * The chat's bot reads the owner's presses: a message to approve comes on its own with its whole text and buttons,
+   * a contact to allow too, instead of a line with a link to the console.
+   */
+  actions?: boolean;
 }
 
 /**
@@ -69,6 +81,11 @@ export class OwnerNotifier {
   private onEvent(e: TeamEvent) {
     if (this.opts.only && !this.opts.only(e.projectId)) return;
     if (this.opts.full && this.fullText(e)) return;
+    if (this.opts.actions && (e.type === 'gateway.approval_needed' || e.type === 'gateway.contact_requested')) {
+      let card = null;
+      try { card = approvalCard(this.team, e, this.publicUrl); } catch { /* a notification must never break the change */ }
+      if (card) { void this.sendWhole(card.text, card.buttons); return; }
+    }
     if (e.type === 'decision.candidate' && e.decisionId) {
       // autonomy may classify it right away; the owner is told only about what really waits for them
       const id = e.decisionId;
@@ -96,10 +113,11 @@ export class OwnerNotifier {
   }
   /** One after another: the parts of a long answer must not mix with the next message. */
   private sending: Promise<void> = Promise.resolve();
-  private sendWhole(text: string): Promise<void> {
+  private sendWhole(text: string, buttons?: Button[][]): Promise<void> {
     this.sending = this.sending.then(async () => {
       for (let i = 0; i < text.length; i += 3800) {
-        try { await this.target.send(text.slice(i, i + 3800)); } catch (e) { console.error('[aya] notification failed:', e instanceof Error ? e.message : e); return; }
+        // the buttons go under the last part
+        try { await this.target.send(text.slice(i, i + 3800), i + 3800 >= text.length ? buttons : undefined); } catch (e) { console.error('[aya] notification failed:', e instanceof Error ? e.message : e); return; }
       }
     });
     return this.sending;

@@ -1,0 +1,90 @@
+import { TeamError, type Team } from './team.js';
+import type { Message, TeamEvent } from './types.js';
+
+/** A button under a chat message: what it says and what pressing it sends back. */
+export interface Button { text: string; data: string }
+/** A chat message the owner can act on right there: the text and its buttons. */
+export interface Card { text: string; buttons: Button[][] }
+
+/** What a press asks for; it fits Telegram's 64 bytes of button data. */
+const DATA = /^(m|c)([+-]):([a-z]+_[a-z0-9]+)(?::([a-z]+_[a-z0-9]+))?$/;
+/** What of a draft fits a card: a Telegram message is at most 4096 characters. */
+const DRAFT = 3000;
+
+const clip = (t: string, n: number) => (t.length > n ? `${t.slice(0, n)}…\n[дальше в консоли: показано ${n} из ${t.length} знаков]` : t);
+
+/** Where a message goes, as the owner reads it. */
+function whereTo(team: Team, m: Message): string {
+  const who = m.personaId ? team.persona(m.personaId).name : null;
+  const a = m.action;
+  if (a?.type === 'tracker_update') return `трекер ${a.key}`;
+  if (a?.type === 'review_mark' || a?.type === 'review_request') return 'канал ревью';
+  if (a?.type === 'thread_reply') return `${who ?? 'тред'} (ответ в треде канала)`;
+  if (a?.type === 'channel_post') return `${who ?? 'канал'} (в канале, с упоминанием)`;
+  return who ? `${who}${m.channel ? ` (${m.channel})` : ''}` : m.channel;
+}
+
+/**
+ * The card of what waits for the owner in the gateway, for a chat whose bot reads his presses: a message to let out,
+ * with its whole text, or a contact to allow. Anything else is not a card.
+ */
+export function approvalCard(team: Team, e: TeamEvent, publicUrl: string): Card | null {
+  const p = (e.payload ?? {}) as Record<string, unknown>;
+  const project = e.projectId ? team.db.get<{ name: string }>('projects', e.projectId)?.name : null;
+  const head = `aya${project ? ` · ${project}` : ''}`;
+  if (e.type === 'gateway.approval_needed' && typeof p.messageId === 'string') {
+    const m = team.gateway.message(p.messageId);
+    if (m.status !== 'pending_approval') return null;
+    const who = m.agentId ? team.agent(m.agentId).alias : 'команда';
+    const title = m.kind === 'read' ? `Запрос на чтение Slack ждёт одобрения: ${who}` : `Сообщение ждёт одобрения: ${who} → ${whereTo(team, m)}`;
+    return {
+      text: `${head}\n${title}\n\n${clip(m.draftText.trim(), DRAFT)}\n\nОтветь на это сообщение текстом, чтобы отклонить его с этой причиной. Поправить текст можно в консоли: ${publicUrl}/#messages`,
+      buttons: [[{ text: '✅ Одобрить', data: `m+:${m.id}` }, { text: '❌ Отклонить', data: `m-:${m.id}` }]],
+    };
+  }
+  if (e.type === 'gateway.contact_requested' && typeof p.agentId === 'string' && typeof p.personaId === 'string') {
+    const agent = team.agent(p.agentId); const persona = team.persona(p.personaId);
+    const first = team.db.one<Message>('messages', "agent_id = ? AND persona_id = ? AND status = 'pending_contact' ORDER BY created_at", agent.id, persona.id);
+    const about = [persona.title, persona.expertise].filter(Boolean).join(', ');
+    return {
+      text: `${head}\n${agent.alias} просит разрешить контакт с ${persona.name}${about ? ` (${about})` : ''}, ${persona.channel}.${first ? `\n\nПервое сообщение (после разрешения придёт на одобрение отдельно):\n${clip(first.draftText.trim(), 1500)}` : ''}`,
+      buttons: [[{ text: '✅ Разрешить', data: `c+:${agent.id}:${persona.id}` }, { text: '🚫 Запретить', data: `c-:${agent.id}:${persona.id}` }]],
+    };
+  }
+  return null;
+}
+
+/** What a press did: a short note for the owner and a line that settles the card, or null when the card stays open. */
+export interface Outcome { note: string; line: string | null }
+
+/** Carries out a press on a card, or a rejection the owner wrote in reply to one. Never throws. */
+export async function act(team: Team, data: string, reason?: string): Promise<Outcome> {
+  const d = DATA.exec(data);
+  if (!d) return { note: 'Не понял кнопку', line: null };
+  const [, what, sign, id, persona] = d as unknown as [string, 'm' | 'c', '+' | '-', string, string | undefined];
+  try {
+    if (what === 'm') {
+      if (sign === '+') {
+        const m = await team.gateway.approve(id);
+        return m.status === 'sent' ? { note: 'Отправлено', line: '✅ Одобрено и отправлено' } : { note: `Статус: ${m.status}`, line: `✅ Одобрено, статус сообщения: ${m.status}` };
+      }
+      const status = team.gateway.message(id).status;
+      if (status !== 'pending_approval' && status !== 'pending_contact') return { note: `Уже не ждёт: ${status}`, line: `Уже не ждёт: сообщение в статусе ${status}` };
+      const why = reason?.trim() || 'Владелец отклонил в Telegram без комментария.';
+      team.gateway.reject(id, why);
+      return { note: 'Отклонено', line: `❌ Отклонено${reason?.trim() ? `: ${why}` : ''}` };
+    }
+    if (!persona) return { note: 'Не понял кнопку', line: null };
+    team.gateway.setContact(id, persona, sign === '+' ? 'approved' : 'denied');
+    return sign === '+' ? { note: 'Контакт разрешён', line: '✅ Контакт разрешён' } : { note: 'Контакт запрещён', line: '🚫 Контакт запрещён' };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    // already decided in the console, or gone: the card is settled with what happened
+    if (e instanceof TeamError && e.status === 409) return { note: msg, line: `Уже не ждёт: ${msg}` };
+    if (e instanceof TeamError && e.status === 404) return { note: msg, line: `Не найдено: ${msg}` };
+    return { note: `Не вышло: ${msg}`.slice(0, 190), line: null };
+  }
+}
+
+/** Whether a reply to this card is a rejection with a reason: the card's reject button. */
+export const rejectOf = (datas: string[]): string | null => datas.find((x) => x.startsWith('m-:')) ?? null;

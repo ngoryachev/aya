@@ -1,6 +1,7 @@
 import type { Team } from './team.js';
 import type { Agent, Project } from './types.js';
 import { OwnerNotifier, TelegramTarget, type NotifyTarget } from './notify.js';
+import { act, rejectOf } from './approvals.js';
 
 /** What a bot needs from Telegram; replaced in tests. */
 export interface BotApi {
@@ -8,17 +9,28 @@ export interface BotApi {
   target(token: string, chatId: string): NotifyTarget;
   /** The bot's own @username, for telling an agent where to look. */
   username(token: string): Promise<string | null>;
+  /** Tells the chat a press was taken: a short note over the chat. */
+  answer(token: string, callbackId: string, text: string): Promise<void>;
+  /** Replaces a message's text and takes its buttons away. */
+  edit(token: string, chatId: string, messageId: number, text: string): Promise<void>;
 }
 /**
  * A message the bot got. `voice`: a voice or round video message, with its length in seconds and when it was sent.
  * `forward`: whose message the owner forwarded, as a person reads it. `kind`: what else than text it holds (a photo, a
  * file...), which the bot does not pass on itself. `at`: when it was sent.
  */
-export interface BotUpdate { updateId: number; chatId: string; text: string | null; voice?: { seconds: number; at: string } | null; forward?: string | null; kind?: string | null; at?: string }
+export interface BotUpdate {
+  updateId: number; chatId: string; text: string | null; voice?: { seconds: number; at: string } | null; forward?: string | null; kind?: string | null; at?: string;
+  /** A press on a button under one of the bot's messages: the button's data, and the message with its text. */
+  press?: { id: string; data: string; messageId: number; text: string } | null;
+  /** The owner answered one of the bot's messages: what that message's buttons carry. */
+  replyTo?: string[] | null;
+}
 
 type TgUser = { first_name?: string; last_name?: string; username?: string };
 type TgMessage = {
-  chat?: { id?: number }; date?: number; text?: string; caption?: string; voice?: { duration?: number }; video_note?: { duration?: number };
+  chat?: { id?: number }; date?: number; message_id?: number;
+  reply_to_message?: { reply_markup?: { inline_keyboard?: { callback_data?: string }[][] } }; text?: string; caption?: string; voice?: { duration?: number }; video_note?: { duration?: number };
   forward_origin?: { type?: string; date?: number; sender_user?: TgUser; sender_user_name?: string; sender_chat?: { title?: string }; chat?: { title?: string } };
 } & Partial<Record<(typeof KINDS)[number][0], unknown>>;
 /** What a message can hold besides text, in the words the agent is told. */
@@ -40,16 +52,27 @@ export function parseMessage(updateId: number, m: TgMessage | undefined): BotUpd
     voice: v ? { seconds: v.duration ?? 0, at } : null,
     forward: m?.forward_origin ? origin(m.forward_origin) : null,
     kind: KINDS.find(([k]) => m?.[k] !== undefined)?.[1] ?? null,
+    replyTo: m?.reply_to_message?.reply_markup?.inline_keyboard?.flat().map((b) => b.callback_data).filter((x): x is string => !!x) ?? null,
   };
 }
+type TgCallback = { id: string; data?: string; message?: TgMessage };
+export function parsePress(updateId: number, q: TgCallback): BotUpdate {
+  return { updateId, chatId: String(q.message?.chat?.id ?? ''), text: null, press: { id: q.id, data: q.data ?? '', messageId: q.message?.message_id ?? 0, text: q.message?.text ?? '' } };
+}
+const tg = async (token: string, method: string, body: unknown) => {
+  const r = await fetch(`https://api.telegram.org/bot${token}/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(15_000) });
+  if (!r.ok) throw new Error(`telegram: ${r.status} ${(await r.text()).slice(0, 200)}`);
+};
 
 export const telegramApi: BotApi = {
   async updates(token, offset, timeoutSec, signal) {
-    const r = await fetch(`https://api.telegram.org/bot${token}/getUpdates?offset=${offset}&timeout=${timeoutSec}&allowed_updates=%5B%22message%22%5D`, { signal });
+    const r = await fetch(`https://api.telegram.org/bot${token}/getUpdates?offset=${offset}&timeout=${timeoutSec}&allowed_updates=%5B%22message%22%2C%22callback_query%22%5D`, { signal });
     if (!r.ok) throw new Error(`telegram: ${r.status} ${(await r.text()).slice(0, 200)}`);
-    const body = await r.json() as { result?: { update_id: number; message?: TgMessage }[] };
-    return (body.result ?? []).map((u) => parseMessage(u.update_id, u.message));
+    const body = await r.json() as { result?: { update_id: number; message?: TgMessage; callback_query?: TgCallback }[] };
+    return (body.result ?? []).map((u) => (u.callback_query ? parsePress(u.update_id, u.callback_query) : parseMessage(u.update_id, u.message)));
   },
+  answer: (token, callbackId, text) => tg(token, 'answerCallbackQuery', { callback_query_id: callbackId, text: text.slice(0, 190) }),
+  edit: (token, chatId, messageId, text) => tg(token, 'editMessageText', { chat_id: chatId, message_id: messageId, text: text.slice(0, 4000), disable_web_page_preview: true }),
   target: (token, chatId) => new TelegramTarget(token, chatId),
   async username(token) {
     try { const r = await fetch(`https://api.telegram.org/bot${token}/getMe`); const b = await r.json() as { result?: { username?: string } }; return b.result?.username ?? null; } catch { return null; }
@@ -92,36 +115,23 @@ export class ProjectBots {
     const { tokenEnv, chatId } = p.telegram!; const token = this.secret(tokenEnv)!;
     const stop = new AbortController();
     const target = this.api.target(token, chatId);
-    const notifier = new OwnerNotifier(this.team, target, this.publicUrl, 3000, { only: (id) => id === p.id, full: true });
+    const notifier = new OwnerNotifier(this.team, target, this.publicUrl, 3000, { only: (id) => id === p.id, full: true, actions: true });
     this.running.set(p.id, { key: key(p, token), stop, notifier });
     void this.listen(p.id, token, chatId, target, stop.signal);
   }
   private drop(id: string) { const r = this.running.get(id); if (!r) return; r.stop.abort(); r.notifier.close(); this.running.delete(id); }
 
-  private async listen(projectId: string, token: string, chatId: string, target: NotifyTarget, signal: AbortSignal) {
-    const offsetKey = `bot.offset.${projectId}`;
-    let failures = 0;
-    while (!signal.aborted) {
-      try {
-        const offset = Number(this.team.db.setting(offsetKey) ?? 0);
-        const updates = await this.api.updates(token, offset, 50, signal);
-        failures = 0;
-        // what came together goes as one word of the owner: his comment and the messages he forwarded with it
-        const notes: string[] = [];
-        for (const u of updates) {
-          if (u.chatId !== chatId) continue;   // somebody else found the bot
-          const note = await this.take(u, token, target);
-          if (note) notes.push(note);
-        }
-        if (notes.length) this.pass(projectId, notes.join('\n\n'), target);
-        if (updates.length) this.team.db.setSetting(offsetKey, String(updates[updates.length - 1]!.updateId + 1));
-      } catch (e) {
-        if (signal.aborted) return;
-        failures++;
-        if (failures === 1 || failures % 30 === 0) console.warn(`[aya] project bot: ${e instanceof Error ? e.message : String(e)}`);
-        await new Promise((r) => setTimeout(r, Math.min(60_000, 2000 * failures)));
+  private listen(projectId: string, token: string, chatId: string, target: NotifyTarget, signal: AbortSignal) {
+    return poll(this.team, this.api, token, chatId, `bot.offset.${projectId}`, 'project bot', signal, async (updates) => {
+      // what came together goes as one word of the owner: his comment and the messages he forwarded with it
+      const notes: string[] = [];
+      for (const u of updates) {
+        if (await ownerAction(this.team, this.api, token, chatId, target, u)) continue;
+        const note = await this.take(u, token, target);
+        if (note) notes.push(note);
       }
-    }
+      if (notes.length) this.pass(projectId, notes.join('\n\n'), target);
+    });
   }
 
   /** What the head agent is told about one message, or nothing when there is nothing it could do with it. */
@@ -154,3 +164,73 @@ export class ProjectBots {
 
 /** What a running bot depends on: a changed token or chat restarts it. */
 const key = (p: Project, token: string) => `${p.telegram!.tokenEnv}:${p.telegram!.chatId}:${token}`;
+
+/**
+ * Reads the bot's updates from its chat one batch after another, from where it stopped last time; whatever else
+ * found the bot is left out. Errors are waited out, longer each time.
+ */
+async function poll(team: Team, api: BotApi, token: string, chatId: string, offsetKey: string, label: string, signal: AbortSignal, handle: (updates: BotUpdate[]) => Promise<void>) {
+  let failures = 0;
+  while (!signal.aborted) {
+    try {
+      const offset = Number(team.db.setting(offsetKey) ?? 0);
+      const updates = await api.updates(token, offset, 50, signal);
+      failures = 0;
+      await handle(updates.filter((u) => u.chatId === chatId));   // somebody else found the bot
+      if (updates.length) team.db.setSetting(offsetKey, String(updates[updates.length - 1]!.updateId + 1));
+    } catch (e) {
+      if (signal.aborted) return;
+      failures++;
+      if (failures === 1 || failures % 30 === 0) console.warn(`[aya] ${label}: ${e instanceof Error ? e.message : String(e)}`);
+      await new Promise((r) => setTimeout(r, Math.min(60_000, 2000 * failures)));
+    }
+  }
+}
+
+/**
+ * The owner acts on a card in the chat: a press on its button, or a text in reply to a message card, which rejects
+ * the message with that text as the reason. The press is answered at once, since sending may take a while; then the
+ * card shows what was done and loses its buttons. Anything else is not for here.
+ */
+export async function ownerAction(team: Team, api: BotApi, token: string, chatId: string, target: NotifyTarget, u: BotUpdate): Promise<boolean> {
+  if (u.press) {
+    const { id, data, messageId, text } = u.press;
+    await api.answer(token, id, data.includes('+:') ? 'Выполняю…' : 'Принято').catch(() => {});
+    const r = await act(team, data);
+    if (r.line) await api.edit(token, chatId, messageId, `${text}\n\n${r.line}`).catch(() => {});
+    else await target.send(r.note).catch(() => {});
+    return true;
+  }
+  const reject = u.replyTo ? rejectOf(u.replyTo) : null;
+  if (reject && u.text?.trim()) {
+    const r = await act(team, reject, u.text);
+    await target.send(r.line ?? r.note).catch(() => {});
+    return true;
+  }
+  return false;
+}
+
+/**
+ * aya's own bot for the owner's common chat: the news of the projects that have no bot of their own, and the cards
+ * of the gateway with buttons, since aya reads the presses there. The bot of sdlc cannot do it: sdlc reads its presses.
+ * Words to the team are not taken here: they go in the console or in a project's own bot.
+ */
+export class OwnerBot {
+  private stop = new AbortController();
+  readonly notifier: OwnerNotifier;
+  private target: NotifyTarget;
+  constructor(private team: Team, private token: string, private chatId: string, publicUrl: string, only: (projectId: string | null) => boolean, private api: BotApi = telegramApi, delayMs = 5000) {
+    this.target = api.target(token, chatId);
+    this.notifier = new OwnerNotifier(team, this.target, publicUrl, delayMs, { only, actions: true });
+  }
+  start() {
+    void poll(this.team, this.api, this.token, this.chatId, 'bot.offset.owner', 'owner bot', this.stop.signal, async (updates) => {
+      for (const u of updates) {
+        if (await ownerAction(this.team, this.api, this.token, this.chatId, this.target, u)) continue;
+        if (u.text || u.voice || u.kind) await this.target.send('Здесь уведомления aya и кнопки одобрения. Команде пиши в консоли или в боте проекта; чтобы отклонить сообщение с причиной, ответь текстом на его карточку.').catch(() => {});
+      }
+    });
+    return this;
+  }
+  close() { this.stop.abort(); this.notifier.close(); }
+}
