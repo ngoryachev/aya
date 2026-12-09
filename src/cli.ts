@@ -60,6 +60,8 @@ async function main() {
     if (ownToken && ownChat) { new OwnerBot(team, ownToken, ownChat, publicUrl, (id) => !bots.hasBot(id)).start(); console.log('[aya] telegram notifications: on (aya\'s own bot, with approval buttons)'); }
     else if (tg === 'sdlc') { new OwnerNotifier(team, TelegramTarget.fromSdlc(), publicUrl, 5000, { only: (id) => !bots.hasBot(id) }); console.log('[aya] telegram notifications: on (the sdlc bot)'); }
   } catch (e) { console.warn(`[aya] telegram notifications are off: ${e instanceof Error ? e.message : String(e)}`); }
+  // gaps go first to the team that maintains aya, when there is one
+  team.gapTriage = process.env.AYA_GAP_TRIAGE_PROJECT?.trim() || null;
   runtime.recover();
   // a new version may answer what the team had nothing to do with: the authors of open gaps check them
   void (async () => {

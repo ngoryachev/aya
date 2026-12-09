@@ -430,7 +430,7 @@ export const TOOLS: ToolDef[] = [
     schema: { gap_id: z.string(), note: z.string().min(10).describe('Почему закрыт: чем сделано или почему больше не нужно') },
     handler: ({ team, agent }, a) => {
       const g = team.gaps().find((x) => x.id === a.gap_id); if (!g) throw new TeamError(`пробел ${a.gap_id} не найден`);
-      if (g.agentId !== agent.id && team.pm(g.projectId)?.id !== agent.id) throw new TeamError('это не твой пробел: закрыть его может автор или ПМ проекта');
+      if (g.agentId !== agent.id && team.pm(g.projectId)?.id !== agent.id && team.triager()?.id !== agent.id) throw new TeamError('это не твой пробел: закрыть его может автор, ПМ проекта или тот, кто разбирает пробелы');
       return { closed: team.closeGap(g.id, a.note, { kind: 'agent', id: agent.id }).id };
     },
   },

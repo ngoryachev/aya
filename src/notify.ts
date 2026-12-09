@@ -73,7 +73,9 @@ export class OwnerNotifier {
       case 'runtime.budget_exhausted': case 'runtime.rate_limited': case 'agent.run_failed': return { text: e.summary, page: 'team' };
       case 'package.result': case 'task.merged': case 'pr.landed': return { text: e.summary, page: 'tasks' };
       case 'assignment.answered': return { text: e.summary, page: 'inbox' };
-      case 'gap.reported': case 'agent.report': return { text: e.summary, page: 'inbox' };
+      // a gap that the team maintaining aya sorts out comes to the owner only if it needs him, as that team's report
+      case 'gap.reported': return p.triagedBy ? null : { text: e.summary, page: 'inbox' };
+      case 'agent.report': return { text: e.summary, page: 'inbox' };
       default: return null;
     }
   }
