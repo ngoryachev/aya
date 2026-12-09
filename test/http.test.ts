@@ -3,10 +3,12 @@ import { makeTeam } from './fakes.js';
 import { createHttpApp, ensureToken } from '../src/http.js';
 import { createPersona } from '../src/seed.js';
 
+let currentApp: ReturnType<typeof createHttpApp> | null = null; let currentToken = '';
 function setup() {
   const c = makeTeam();
   const app = createHttpApp(c.team, c.runtime);
   const token = ensureToken(c.team);
+  currentApp = app; currentToken = token;
   const call = async (method: string, path: string, body?: unknown, auth = true) => {
     const r = await app.request(`/api${path}`, { method, headers: { 'content-type': 'application/json', ...(auth ? { authorization: `Bearer ${token}` } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
     return { status: r.status, json: await r.json() as any };
@@ -180,4 +182,85 @@ describe('http', () => {
     expect((await call('PATCH', `/tasks/${t.id}`, { pausedReason: null })).json.pausedReason).toBeNull();
     expect((await call('PATCH', `/goals/${g.json.id}`, { status: 'achieved' })).json.status).toBe('achieved');
   });
+
+  it('compresses answers and files, but never the event stream, whose first frame comes at once', async () => {
+    const { app, token, call } = setup();
+    await call('POST', '/projects', { name: 'Демо', goal: 'цель', executor: 'fake', start: false });
+    const auth = { authorization: `Bearer ${token}` };
+    const state = await app.request('/api/state', { headers: { ...auth, 'accept-encoding': 'gzip' } });
+    expect(state.headers.get('content-encoding')).toBe('gzip');
+    const plain = await app.request('/api/state', { headers: auth });
+    expect(plain.headers.get('content-encoding')).toBeNull();
+    const js = await app.request('/app.js', { headers: { 'accept-encoding': 'gzip' } });
+    expect(js.headers.get('content-encoding')).toBe('gzip');
+    const sse = await app.request('/api/events', { headers: { ...auth, 'accept-encoding': 'gzip' } });
+    expect(sse.headers.get('content-type')).toContain('text/event-stream');
+    expect(sse.headers.get('content-encoding')).toBeNull();
+    const reader = sse.body!.getReader();
+    const first = await Promise.race([reader.read(), new Promise<null>((r) => setTimeout(() => r(null), 500))]);
+    expect(first).not.toBeNull();
+    expect(new TextDecoder().decode(first!.value)).toContain('event: hello');
+    await reader.cancel();
+  });
+
+  it('sends what changed over the stream, in a batch, after the first frame', async () => {
+    const c = makeTeam(); const app = createHttpApp(c.team, c.runtime, { changesMs: 20 }); const token = ensureToken(c.team);
+    const sse = await app.request('/api/events', { headers: { authorization: `Bearer ${token}` } });
+    const reader = sse.body!.getReader(); let text = '';
+    const read = async (until: string) => { const end = Date.now() + 2000; while (!text.includes(until) && Date.now() < end) { const r = await Promise.race([reader.read(), new Promise<null>((res) => setTimeout(() => res(null), 100))]); if (r && !r.done) text += new TextDecoder().decode(r.value); } };
+    await read('event: hello');
+    const hello = JSON.parse(/event: hello\ndata: (.*)\n/.exec(text)![1]!);
+    expect(hello).toEqual({ epoch: c.db.epoch, rev: 0 });
+    const p = (await app.request('/api/projects', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify({ name: 'Поток', goal: 'цель', executor: 'fake', start: false }) })).json() as any;
+    await read('event: changed');
+    const batch = JSON.parse(/event: changed\ndata: (.*)\n/.exec(text)![1]!);
+    expect(batch.epoch).toBe(c.db.epoch); expect(batch.rev).toBeGreaterThan(0);
+    expect(batch.items).toContainEqual({ kind: 'project', id: (await p).id, projectId: (await p).id });
+    expect(text).toContain('event: event');   // the log keeps coming as before
+    await reader.cancel();
+  });
+
+  it('does an action sent twice with one request id once, and answers the second time from memory', async () => {
+    const { call, team } = setup();
+    const p = (await call('POST', '/projects', { name: 'Демо', goal: 'цель', executor: 'fake', start: false })).json;
+    const pm = team.pm(p.id)!; const ira = createPersona(team, { name: 'Ира' }); team.gateway.setContact(pm.id, ira.id, 'approved');
+    const m = await team.gateway.submit({ agentId: pm.id, personaId: ira.id, kind: 'question', text: 'Нужен ли экспорт?' });
+    const mock = team.gateway.channels.get('mock') as unknown as { sent: unknown[] };
+    const before = mock.sent.length;
+    const id = { 'x-request-id': 'req-approve-1' };
+    // the first one and its retry race: the retry waits for the first and gets its answer
+    const [a, b] = await Promise.all([callWith(call, `/messages/${m.id}/approve`, id), callWith(call, `/messages/${m.id}/approve`, id)]);
+    expect(a.status).toBe(200); expect(b.status).toBe(200); expect(b.json).toEqual(a.json);
+    const later = await callWith(call, `/messages/${m.id}/approve`, id);
+    expect(later.status).toBe(200); expect(later.json.status).toBe('sent'); expect(later.headers.get('x-replayed')).toBe('1');
+    expect(mock.sent.length - before).toBe(1);
+    // another id is another action: this one is refused, the message is already out
+    expect((await callWith(call, `/messages/${m.id}/approve`, { 'x-request-id': 'req-approve-2' })).status).toBe(409);
+  });
+
+  it('serves the console with ETags and the libraries with a long cache', async () => {
+    const { app } = setup();
+    const page = await app.request('/');
+    expect(page.status).toBe(200);
+    const html = await page.text();
+    const v = /\/vendor\/preact\.mjs\?v=([^"]+)"/.exec(html)![1]!;
+    expect(v).toMatch(/^\d+\.\d+\.\d+-\d+\.\d+\.\d+$/);
+    const etag = page.headers.get('etag')!;
+    expect(page.headers.get('cache-control')).toBe('no-cache');
+    expect((await app.request('/', { headers: { 'if-none-match': etag } })).status).toBe(304);
+    for (const f of ['preact.mjs', 'hooks.mjs', 'htm.mjs']) {
+      const r = await app.request(`/vendor/${f}?v=${v}`);
+      expect(r.status, f).toBe(200);
+      expect(r.headers.get('cache-control')).toContain('immutable');
+      expect(r.headers.get('content-type')).toContain('javascript');
+      expect((await r.text()).length).toBeGreaterThan(500);
+    }
+    expect((await app.request('/vendor/nope.mjs')).status).toBe(404);
+  });
 });
+
+async function callWith(call: (m: string, p: string, b?: unknown) => Promise<{ status: number; json: any }>, path: string, headers: Record<string, string>) {
+  void call;
+  const r = await currentApp!.request(`/api${path}`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${currentToken}`, ...headers }, body: '{}' });
+  return { status: r.status, json: await r.json() as any, headers: r.headers };
+}

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { newId, now } from './db.js';
+import { PREVIEW, newId, now } from './db.js';
 import type { Agent, Contact, Decision, Message, MessageKind, Persona, Project, StyleLesson, TrackerIssue } from './types.js';
 import { OWNER, SYSTEM, TeamError, type Team } from './team.js';
 import type { Reader } from './connector.js';
@@ -134,6 +134,22 @@ export class Gateway {
   }
 
   message(id: string): Message { const m = this.team.db.get<Message>('messages', id); if (!m) throw new TeamError(`сообщение ${id} не найдено`, 404); return m; }
+  /**
+   * The whole text of a message: for a read result, everything the read brought back, wherever it is kept. The only
+   * way the full text of a read reaches anybody; the message itself holds its beginning.
+   */
+  readText(id: string): string {
+    const m = this.message(id);
+    if (!m.truncated) return m.finalText ?? m.draftText;
+    const r = this.team.db.query<{ text: string }>('SELECT text FROM main.read_bodies WHERE message_id = ? UNION ALL SELECT text FROM archive.read_bodies WHERE message_id = ? LIMIT 1', id, id)[0];
+    return r?.text ?? m.finalText ?? m.draftText;
+  }
+  /** How long the whole texts of these truncated messages are. */
+  readLengths(ids: string[]): Map<string, number> {
+    if (!ids.length) return new Map();
+    const marks = ids.map(() => '?').join(',');
+    return new Map(this.team.db.query<{ id: string; n: number }>(`SELECT message_id id, length(text) n FROM main.read_bodies WHERE message_id IN (${marks}) UNION ALL SELECT message_id id, length(text) n FROM archive.read_bodies WHERE message_id IN (${marks})`, ...ids, ...ids).map((r) => [r.id, r.n]));
+  }
   messages(projectId?: string, status?: string): Message[] {
     const where: string[] = []; const params: string[] = [];
     if (projectId) { where.push('project_id = ?'); params.push(projectId); }
@@ -430,11 +446,16 @@ export class Gateway {
       throw new TeamError(reason);
     }
     team.db.update('messages', m.id, { status: 'sent', finalText: request, threadId: m.id, sentAt: now() });
+    // raw Slack output runs to tens of thousands of characters: the message keeps its beginning, the whole text is kept apart
+    const truncated = read.text.length > PREVIEW; const preview = truncated ? read.text.slice(0, PREVIEW) : read.text;
     const result: Message = {
       id: newId('m'), projectId: m.projectId, direction: 'in', channel: 'slack', agentId: agent.id, personaId: null, kind: 'read', threadId: m.id, decisionId: null, taskId: m.taskId,
-      draftText: read.text, finalText: read.text, status: 'received', edited: false, violations: [], externalId: null, rejectReason: null, action: null, createdAt: now(), sentAt: null,
+      draftText: preview, finalText: preview, status: 'received', edited: false, violations: [], externalId: null, rejectReason: null, action: null, createdAt: now(), sentAt: null, truncated,
     };
-    team.db.insert('messages', result);
+    team.db.tx(() => {
+      team.db.insert('messages', result);
+      if (truncated) team.db.insert('read_bodies', { messageId: result.id, text: read.text });
+    });
     team.emit({ type: 'gateway.read_done', projectId: m.projectId, actor: { kind: 'agent', id: agent.id }, taskId: m.taskId, summary: `Прочитано в Slack для ${agent.alias}: ${read.calls.filter((c) => !c.isError).map((c) => c.tool).join(', ')}`, payload: { messageId: m.id, resultId: result.id, calls: read.calls.map((c) => ({ tool: c.tool, input: c.input, isError: c.isError })) } });
     if (wake) team.wake(agent.id, 'read_result', { messageId: result.id, requestId: m.id });
     return result;

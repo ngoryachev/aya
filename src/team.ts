@@ -397,7 +397,7 @@ export class Team {
     const e = this.db.one<{ id: number; projectId: string | null; type: string }>('events', 'id = ?', eventId);
     if (!e || e.type !== 'agent.report') throw new TeamError(`сообщение владельцу ${eventId} не найдено`, 404);
     if (by.kind === 'agent' && by.id && this.agent(by.id).projectId !== e.projectId) throw new TeamError('это сообщение другого проекта');
-    if (this.db.raw.prepare('SELECT 1 FROM report_settled WHERE event_id = ?').get(eventId)) return;
+    if (this.db.query('SELECT 1 FROM report_settled WHERE event_id = ?', eventId).length) return;
     this.db.run('INSERT INTO report_settled (event_id, by_kind, by_id, why, at) VALUES (?,?,?,?,?)', eventId, by.kind, by.id ?? null, why.trim(), now());
     this.emit({ type: 'report.settled', projectId: e.projectId ?? undefined, actor: by, summary: `Сообщение владельцу снято (${this.actorName(by)})${why.trim() ? `: ${why.trim().slice(0, 200)}` : ''}`, payload: { reportId: eventId } });
   }

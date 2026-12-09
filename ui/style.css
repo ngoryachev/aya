@@ -79,16 +79,48 @@ details > summary { cursor: pointer; color: var(--accent); margin: 6px 0; }
 #toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--bg); padding: 9px 16px; border-radius: 9px; z-index: 20; max-width: 80vw; }
 #toast.err { background: var(--bad); color: #fff; }
 .empty { color: var(--muted); padding: 10px 0; }
-@media (max-width: 760px) {
-  #app { flex-direction: column; } #nav { width: auto; height: auto; position: static; display: flex; flex-wrap: wrap; gap: 4px; padding: 8px; border-right: none; border-bottom: 1px solid var(--line); }
-  #nav .brand { width: 100%; padding-bottom: 4px; } #page { padding: 14px 16px 50px; } #top { padding: 8px 16px; }
+/* the shell: the menu folds behind a button on a narrow screen */
+#top .menu { display: none; position: relative; font-size: 18px; line-height: 1; }
+#top .menu .badge { position: absolute; top: -6px; right: -8px; }
+details.switches { width: 100%; }
+details.switches > summary { margin: 0; }
+@media (max-width: 899px) {
+  #app { flex-direction: column; }
+  #nav { display: none; width: auto; height: auto; position: static; border-right: none; border-bottom: 1px solid var(--line); padding: 6px; }
+  #app.nav-open #nav { display: flex; flex-direction: column; }
+  #nav a { padding: 11px 12px; }
+  #nav .brand { display: none; }
+  #top { padding: 8px 12px; gap: 8px; }
+  #top .menu { display: inline-block; }
+  #top select { max-width: 60vw; }
+  details.switches > .row { margin-top: 6px; }
+  #page { padding: 14px 12px 60px; }
   .feed .ev { grid-template-columns: 54px 1fr; } .feed .ev .ty { display: none; }
+  .row > .grow { flex-basis: 100%; }
+  .card { padding: 12px; }
+}
+/* a finger needs room: every control is at least 40px high on a touch screen or a narrow one; nothing depends on hover */
+@media (pointer: coarse), (max-width: 899px) {
+  button, select, input[type=text], input[type=number], input[type=date], input[type=time], input[type=password] { min-height: 40px; }
+  button { padding: 8px 14px; }
+  button.link { min-height: 0; padding: 8px 0; }
+  input[type=checkbox] { width: 22px; height: 22px; }
+  details > summary { padding: 8px 0; }
+  .gw-line { min-height: 40px; }
+  .gw-blk button { min-height: 40px; padding: 6px 12px; font-size: 13px; }
 }
 
-/* an action is on its way: nothing else can be pressed until it is over */
-body.acting { cursor: progress; }
-body.acting button { pointer-events: none; opacity: .5; }
-body.acting::after { content: 'Выполняется…'; position: fixed; right: 16px; bottom: 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 7px; padding: 6px 12px; z-index: 50; }
+/* a card that changed while the owner worked with it */
+.strip { display: block; width: 100%; margin: -4px 0 10px; text-align: left; background: var(--warn-soft); color: var(--warn); border: 1px dashed var(--warn); border-radius: 7px; padding: 6px 10px; font-size: 13px; }
+/* what did not reach the server stays on screen until it is closed */
+#errors { position: sticky; top: 0; z-index: 30; display: flex; flex-direction: column; gap: 4px; padding: 6px 12px; background: var(--bad-soft); border-bottom: 1px solid var(--bad); }
+#errors .err-row { display: flex; gap: 8px; align-items: center; color: var(--bad); }
+button.busy { cursor: progress; opacity: .6; }
+button.more { display: block; margin: 4px 0 16px; }
+.field { min-width: 0; }
+.card.off { opacity: .55; }
+.card-wrap { display: contents; }
+.attn-in > summary { cursor: pointer; }
 
 /* goals: overview cards and the progress-to-goal widget */
 .goal-card { display: block; text-decoration: none; color: inherit; }

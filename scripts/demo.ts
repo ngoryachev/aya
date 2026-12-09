@@ -5,6 +5,7 @@ import { makeTeam, type Script } from '../test/fakes.js';
 import { createHttpApp, ensureToken } from '../src/http.js';
 import { createPersona, createProject } from '../src/seed.js';
 import { OWNER } from '../src/team.js';
+import { scheduleArchive } from '../src/archive.js';
 
 const c = makeTeam();
 const port = Number(process.argv[2] ?? 7460);
@@ -65,6 +66,8 @@ createPersona(c.team, { name: 'Анна Соколова', title: 'Дизайн�
 const project = createProject(c.team, { name: 'Сервис заказов', goal: 'Сделать первую версию сервиса заказов: модель данных, API и выгрузку в CSV.', repoPath: process.cwd(), executor: 'fake', trackerProject: 'DEMO' });
 await seedGoal(project.id);
 c.team.exec.startTicker(1500);
+// as the service does: old rows go to the archive at start and once a day (the demo's rows are all fresh)
+scheduleArchive(c.db);
 
 /** A goal with three tracks and an assembly task, every kind of blocker and a paused task: the widget as the owner meets it. */
 async function seedGoal(projectId: string) {

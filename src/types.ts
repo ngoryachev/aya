@@ -226,6 +226,8 @@ export interface Message {
   author?: string | null;
   /** a sent question the team no longer waits an answer to, and why: answered elsewhere or no longer needed */
   settled?: string | null;
+  /** a read result longer than the message keeps: the whole text is in `read_bodies`, given out by `Gateway.readText` */
+  truncated?: boolean;
 }
 
 /** A rule learnt from the owner's feedback: for every agent, for a role, or — learnt in an isolated project — for that project only. */
