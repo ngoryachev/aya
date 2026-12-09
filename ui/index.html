@@ -2,19 +2,22 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>aya</title>
 <link rel="stylesheet" href="/style.css">
+<!-- the libraries come from node_modules as they are; their address carries the version, so they are cached for good -->
+<script type="importmap">
+{ "imports": {
+  "preact": "/vendor/preact.mjs?v=__VENDOR__",
+  "preact/hooks": "/vendor/hooks.mjs?v=__VENDOR__",
+  "htm": "/vendor/htm.mjs?v=__VENDOR__"
+} }
+</script>
 </head>
 <body>
-<div id="app">
-  <aside id="nav"></aside>
-  <div id="main">
-    <header id="top"></header>
-    <main id="page"></main>
-  </div>
-</div>
+<div id="root"></div>
 <div id="toast" hidden></div>
+<noscript>Консоли нужен JavaScript.</noscript>
 <script type="module" src="/app.js"></script>
 </body>
 </html>

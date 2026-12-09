@@ -7,6 +7,9 @@ const nano = customAlphabet('0123456789abcdefghijklmnopqrstuvwxyz', 10);
 export const newId = (prefix: string) => `${prefix}_${nano()}`;
 export const now = () => new Date().toISOString();
 
+/** How much of what a read brought back the message itself keeps; the whole text is in `read_bodies`. */
+export const PREVIEW = 4000;
+
 /** Append only: an existing entry is never edited. */
 const MIGRATIONS: string[] = [
   `
@@ -210,7 +213,20 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE projects ADD COLUMN watch_owner_slack INTEGER NOT NULL DEFAULT 0;
   `,
+  // what a read brought back is kept whole on its own: the message holds its beginning and a mark that there is more
+  `
+  CREATE TABLE read_bodies (message_id TEXT PRIMARY KEY, text TEXT NOT NULL);
+  ALTER TABLE messages ADD COLUMN truncated INTEGER NOT NULL DEFAULT 0;
+  INSERT INTO read_bodies (message_id, text)
+    SELECT id, COALESCE(final_text, draft_text) FROM messages WHERE kind = 'read' AND direction = 'in' AND length(COALESCE(final_text, draft_text)) > ${PREVIEW};
+  UPDATE messages SET draft_text = substr(draft_text, 1, ${PREVIEW}), final_text = substr(final_text, 1, ${PREVIEW}), truncated = 1
+    WHERE id IN (SELECT message_id FROM read_bodies);
+  `,
 ];
+/** The migration that moved read results out of `messages`: the database is copied aside before it runs. */
+const CONSOLE_MIGRATION = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE read_bodies')) + 1;
+/** The schema in steps, for tests that build a database of an earlier version. */
+export const SCHEMA_STEPS: readonly string[] = MIGRATIONS;
 
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */
 const JSON_COLS: Record<string, string[]> = {
@@ -223,32 +239,140 @@ const JSON_COLS: Record<string, string[]> = {
 const BOOL_COLS: Record<string, string[]> = {
   personas: ['substitute_on', 'is_owner'], projects: ['isolated', 'watch_owner_slack'], tasks: ['taken_over', 'stale_base', 'merged'],
   decisions: ['reversible', 'proposed_pivotal', 'pivotal', 'by_substitute', 'needs_review', 'reviewed'],
-  messages: ['edited'], style_lessons: ['active'], approval_rules: ['require_approval'], schedules: ['enabled'],
+  messages: ['edited', 'truncated'], style_lessons: ['active'], approval_rules: ['require_approval'], schedules: ['enabled'],
 };
 
 const snake = (s: string) => s.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
 const camel = (s: string) => s.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
 
 type Row = Record<string, unknown>;
-type SqlValue = string | number | bigint | null | Uint8Array;
+export type SqlValue = string | number | bigint | null | Uint8Array;
+
+/**
+ * A write that went through the Db: the table, the id of the row when the statement names one, and the columns it
+ * set or matched on (snake_case, as stored). Bulk statements carry no id.
+ */
+export interface WriteInfo { table: string; id: string | null; cols: Record<string, SqlValue> }
+
+/** The table a statement writes to, and what it says about the row: the columns of an INSERT, the `col = ?` of a WHERE. */
+export function parseWrite(sql: string, params: SqlValue[]): WriteInfo | null {
+  // `main.events` is `events`: a move to the archive changes the working table as any other write does
+  const s = sql.replace(/\s+/g, ' ').trim().replace(/\b(INTO|FROM|UPDATE) main\./gi, '$1 ');
+  const ins = /^(?:INSERT|REPLACE)(?: OR \w+)? INTO ([\w.]+) ?\(([^)]*)\) ?VALUES ?\(([^)]*)\)/i.exec(s);
+  if (ins) {
+    const cols: Record<string, SqlValue> = {}; const names = ins[2]!.split(',').map((x) => x.trim()); const vals = ins[3]!.split(',').map((x) => x.trim());
+    let p = 0; names.forEach((n, k) => { if (vals[k] === '?') cols[n] = params[p++] ?? null; });
+    const first = names[0] ? cols[names[0]] : undefined;
+    return { table: ins[1]!, id: cols.id != null ? String(cols.id) : first != null ? String(first) : null, cols };
+  }
+  const m = /^(?:UPDATE ([\w.]+) SET|DELETE FROM ([\w.]+)|INSERT(?: OR \w+)? INTO ([\w.]+))/i.exec(s);
+  if (!m) return null;
+  const cols: Record<string, SqlValue> = {};
+  const where = /\bWHERE\b(.*)$/i.exec(s);
+  if (where) {
+    const before = s.slice(0, where.index).split('?').length - 1;
+    let k = before; const re = /(\w+) ?= ?\?|\?/g; let x: RegExpExecArray | null;
+    while ((x = re.exec(where[1]!))) { if (x[1]) cols[x[1]] = params[k] ?? null; k++; }
+  }
+  return { table: (m[1] ?? m[2] ?? m[3])!, id: cols.id != null ? String(cols.id) : null, cols };
+}
+
+export interface DbOptions {
+  /**
+   * Where the attached archive lives: next to the database by default, in memory for an in-memory database.
+   * Rows moved there are read back through `archive.<table>`.
+   */
+  archive?: string;
+}
 
 export class Db {
   readonly raw: DatabaseSync;
-  constructor(file: string) {
+  /** Changes with every start of the process: a client that saw another epoch reads everything again. */
+  readonly epoch = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  /** What happened when the database was opened: whether the migration of read results ran, and where the copy is. */
+  readonly opened: { migrated: number; backup: string | null; vacuumed: boolean } = { migrated: 0, backup: null, vacuumed: false };
+  private revs = new Map<string, number>();
+  private hooks = new Set<(w: WriteInfo) => void>();
+  private quietDepth = 0;
+  constructor(readonly file: string, opts: DbOptions = {}) {
     if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
     this.raw = new DatabaseSync(file);
     this.raw.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
     this.migrate();
+    this.attachArchive(opts.archive ?? (file === ':memory:' ? ':memory:' : path.join(path.dirname(file), 'archive.db')));
   }
 
   private migrate() {
     this.raw.exec('CREATE TABLE IF NOT EXISTS schema_version (v INTEGER NOT NULL)');
     const cur = (this.raw.prepare('SELECT MAX(v) v FROM schema_version').get() as { v: number | null }).v ?? 0;
+    // a database made before read results moved out is copied aside first; without the copy nothing is changed
+    if (cur > 0 && cur < CONSOLE_MIGRATION && this.file !== ':memory:') this.backup();
     for (let i = cur; i < MIGRATIONS.length; i++) {
       this.raw.exec('BEGIN');
       try { this.raw.exec(MIGRATIONS[i]!); this.raw.prepare('INSERT INTO schema_version (v) VALUES (?)').run(i + 1); this.raw.exec('COMMIT'); }
       catch (e) { this.raw.exec('ROLLBACK'); throw e; }
+      this.opened.migrated++;
     }
+    // the moved text leaves free pages behind: the file is compacted once, right after
+    if (cur > 0 && cur < CONSOLE_MIGRATION && this.file !== ':memory:') { this.raw.exec('VACUUM'); this.opened.vacuumed = true; }
+  }
+
+  /** The copy of the database taken before the migration of read results: `<file>.before-console`. An earlier copy is kept as it is. */
+  private backup() {
+    const to = `${this.file}.before-console`;
+    if (fs.existsSync(to) && fs.statSync(to).isFile()) { this.opened.backup = to; return; }
+    try {
+      this.raw.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      this.raw.prepare('VACUUM INTO ?').run(to);
+    } catch (e) {
+      try { fs.rmSync(to, { force: true }); } catch { /* nothing to clean */ }
+      throw new Error(`не удалось сохранить копию базы в ${to} перед миграцией, база не изменена: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    this.opened.backup = to;
+  }
+
+  /** Tables whose old rows are moved to the archive: the same columns, the same keys. */
+  static readonly ARCHIVED = ['events', 'agent_runs', 'wakeups', 'read_bodies'] as const;
+  private attachArchive(file: string) {
+    if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
+    this.raw.prepare("ATTACH DATABASE ? AS archive").run(file);
+    if (file !== ':memory:') this.raw.exec('PRAGMA archive.journal_mode = WAL');
+    for (const t of Db.ARCHIVED) {
+      const ddl = (this.raw.prepare("SELECT sql FROM main.sqlite_master WHERE type = 'table' AND name = ?").get(t) as { sql: string }).sql;
+      // the archive keeps the keys of the rows, not the counter of new ones
+      this.raw.exec(ddl.replace(/^CREATE TABLE (\w+)/, 'CREATE TABLE IF NOT EXISTS archive.$1').replace(/\s+AUTOINCREMENT/i, ''));
+      const have = new Set((this.raw.prepare(`PRAGMA archive.table_info(${t})`).all() as { name: string }[]).map((c) => c.name));
+      for (const c of this.raw.prepare(`PRAGMA main.table_info(${t})`).all() as { name: string; type: string }[]) if (!have.has(c.name)) this.raw.exec(`ALTER TABLE archive.${t} ADD COLUMN ${c.name} ${c.type}`);
+    }
+    this.raw.exec('CREATE INDEX IF NOT EXISTS archive.idx_events_project ON events(project_id, id)');
+    this.raw.exec('CREATE INDEX IF NOT EXISTS archive.idx_runs_agent ON agent_runs(agent_id, started_at)');
+  }
+
+  /** The columns of a table, in order. */
+  columns(table: string, schema = 'main'): string[] { return (this.raw.prepare(`PRAGMA ${schema}.table_info(${table})`).all() as { name: string }[]).map((c) => c.name); }
+
+  // ------------------------------------------------------------------ what was written
+  /** Called after every write that goes through the Db. Returns the unsubscribe function. */
+  onWrite(fn: (w: WriteInfo) => void): () => void { this.hooks.add(fn); return () => { this.hooks.delete(fn); }; }
+  /**
+   * How many writes a table has seen since the process started. A setting counts under `settings:<key>`; an event of
+   * the owner also under `events:owner`, a report of an agent under `events:report`.
+   */
+  rev(keys: readonly string[]): number { let n = 0; for (const k of keys) n += this.revs.get(k) ?? 0; return n; }
+  /** Writes made inside are counted but nobody is told: moving rows to the archive changes nothing anyone sees. */
+  quiet<T>(fn: () => T): T { this.quietDepth++; try { return fn(); } finally { this.quietDepth--; } }
+  /** Runs `fn` in one transaction: all of it is written, or nothing. */
+  tx<T>(fn: () => T): T {
+    if (this.raw.isTransaction) return fn();
+    this.raw.exec('BEGIN');
+    try { const r = fn(); this.raw.exec('COMMIT'); return r; } catch (e) { this.raw.exec('ROLLBACK'); throw e; }
+  }
+  private wrote(w: WriteInfo) {
+    const keys = w.table === 'settings' ? [`settings:${w.id}`] : [w.table];
+    if (w.table === 'events') { if (w.cols.actor_kind === 'owner') keys.push('events:owner'); if (w.cols.type === 'agent.report') keys.push('events:report'); }
+    for (const k of keys) this.revs.set(k, (this.revs.get(k) ?? 0) + 1);
+    if (this.quietDepth) return;
+    for (const h of this.hooks) { try { h(w); } catch (e) { console.warn('[db] write hook failed:', e); } }
   }
 
   private enc(table: string, col: string, v: unknown): SqlValue {
@@ -275,6 +399,8 @@ export class Db {
     const cols = Object.keys(obj).map(snake);
     const vals = Object.entries(obj).map(([k, v]) => this.enc(table, snake(k), v));
     this.raw.prepare(`INSERT INTO ${table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`).run(...vals);
+    const row = Object.fromEntries(cols.map((c, i) => [c, vals[i]!]));
+    this.wrote({ table, id: row.id != null ? String(row.id) : row.key != null ? String(row.key) : row[cols[0]!] != null ? String(row[cols[0]!]) : null, cols: row });
     return obj;
   }
 
@@ -284,6 +410,7 @@ export class Db {
     const sets = entries.map(([k]) => `${snake(k)} = ?`).join(', ');
     const vals = entries.map(([k, v]) => this.enc(table, snake(k), v));
     this.raw.prepare(`UPDATE ${table} SET ${sets} WHERE ${idCol} = ?`).run(...vals, id);
+    this.wrote({ table, id, cols: Object.fromEntries(entries.map(([k], i) => [snake(k), vals[i]!])) });
   }
 
   get<T>(table: string, id: string, idCol = 'id'): T | undefined {
@@ -296,13 +423,25 @@ export class Db {
     return (this.raw.prepare(sql).all(...params) as Row[]).map((r) => this.dec<T>(table, r)!);
   }
 
+  /** Rows of `table` read from any SQL (a union with the archive, say), decoded as rows of `table`. */
+  rows<T>(table: string, sql: string, ...params: SqlValue[]): T[] { return (this.raw.prepare(sql).all(...params) as Row[]).map((r) => this.dec<T>(table, r)!); }
+
   one<T>(table: string, where: string, ...params: SqlValue[]): T | undefined { return this.all<T>(table, `${where} LIMIT 1`, ...params)[0]; }
 
   query<T = Row>(sql: string, ...params: SqlValue[]): T[] { return this.raw.prepare(sql).all(...params) as T[]; }
-  run(sql: string, ...params: SqlValue[]) { return this.raw.prepare(sql).run(...params); }
+  /** A write in plain SQL: an upsert, a bulk change. The table and what the statement says about the row are taken from the SQL for the write hook. */
+  run(sql: string, ...params: SqlValue[]) {
+    const r = this.raw.prepare(sql).run(...params);
+    const w = parseWrite(sql, params);
+    if (w) this.wrote(w);
+    return r;
+  }
 
   setting(key: string): string | null { return (this.raw.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined)?.value ?? null; }
-  setSetting(key: string, value: string) { this.raw.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value); }
+  setSetting(key: string, value: string) {
+    this.raw.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
+    this.wrote({ table: 'settings', id: key, cols: { key, value } });
+  }
 
   close() { this.raw.close(); }
 }

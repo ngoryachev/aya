@@ -1,12 +1,14 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
+import { compress } from 'hono/compress';
 import { getCookie, setCookie } from 'hono/cookie';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
-import { CLASS_TITLES, DECISION_CLASSES, TASK_STATUSES, type Agent, type AgentRun, type Message, type Package, type Project, type Role, type Task, type Wakeup } from './types.js';
+import { CLASS_TITLES, DECISION_CLASSES, TASK_STATUSES, type Agent, type AgentRun, type Message, type Package, type Project, type Role } from './types.js';
 import { OWNER, TeamError, type Team } from './team.js';
 import { newId, now } from './db.js';
 import { MockTracker } from './gateway.js';
@@ -14,9 +16,42 @@ import { builtinPrompt, createPersona, createProject } from './seed.js';
 import { REVERT_REASONS, type Setup } from './knowledge.js';
 import { REASON_TITLES, rolePromptText, type Runtime } from './runtime.js';
 import { TOOLS, WEB_TOOLS } from './tools.js';
+import { Changes, DEPS, Idempotency } from './changes.js';
+import { consoleApi } from './console-api.js';
+import { eventsWithArchive } from './archive.js';
 
 const UI_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'ui');
-const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
+const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
+/** The libraries the console runs on, served from node_modules as they are: no build step. */
+const need = createRequire(import.meta.url);
+/** The folder of an installed package: up from its main file to the package.json that names it (not every package exports its package.json). */
+const pkgDir = (name: string) => {
+  for (let d = path.dirname(need.resolve(name)); d !== path.dirname(d); d = path.dirname(d)) {
+    const f = path.join(d, 'package.json');
+    if (fs.existsSync(f) && (JSON.parse(fs.readFileSync(f, 'utf8')) as { name?: string }).name === name) return d;
+  }
+  throw new Error(`package ${name} is not installed`);
+};
+const pkgVersion = (name: string) => (JSON.parse(fs.readFileSync(path.join(pkgDir(name), 'package.json'), 'utf8')) as { version: string }).version;
+const VENDOR: Record<string, () => string> = {
+  'preact.mjs': () => path.join(pkgDir('preact'), 'dist', 'preact.mjs'),
+  'hooks.mjs': () => path.join(pkgDir('preact'), 'hooks', 'dist', 'hooks.mjs'),
+  'htm.mjs': () => path.join(pkgDir('htm'), 'dist', 'htm.module.js'),
+};
+/** Changes when a library is updated: the address of a library file is cached for a year. */
+export const VENDOR_VERSION = (() => { try { return `${pkgVersion('preact')}-${pkgVersion('htm')}`; } catch { return '0'; } })();
+/** Files of the console with their hash, read once per change of the file on disk. */
+const files = new Map<string, { mtime: number; body: Buffer; etag: string }>();
+function staticFile(file: string): { body: Buffer; etag: string } {
+  const st = fs.statSync(file); const hit = files.get(file);
+  if (hit && hit.mtime === st.mtimeMs) return hit;
+  let body = fs.readFileSync(file);
+  if (path.basename(file) === 'index.html') body = Buffer.from(body.toString('utf8').replaceAll('__VENDOR__', VENDOR_VERSION));
+  const entry = { mtime: st.mtimeMs, body, etag: `"${crypto.createHash('sha1').update(body).digest('base64url')}"` };
+  files.set(file, entry);
+  return entry;
+}
+const matches = (header: string | undefined, etag: string) => !!header && header.split(',').map((x) => x.trim().replace(/^W\//, '')).includes(etag.replace(/^W\//, ''));
 
 const klass = z.enum(DECISION_CLASSES);
 const decider = z.object({ kind: z.enum(['self', 'agent', 'persona', 'owner']), id: z.string().nullable().optional() });
@@ -44,9 +79,13 @@ const personaBody = z.object({
 
 /** What a read brought back is raw Slack output, often tens of thousands of characters: the console shows its beginning, the full text stays with the agent. */
 const CLIP = 4000;
-const clipText = (t: string | null) => (t && t.length > CLIP ? `${t.slice(0, CLIP)}\n\n[в консоли показано начало: ${CLIP} из ${t.length} знаков]` : t);
-const clipRead = (m: Message): Message => {
-  const x = m.kind === 'read' && m.direction === 'in' ? { ...m, draftText: clipText(m.draftText) ?? '', finalText: clipText(m.finalText) } : m;
+/** The read result keeps its beginning; `length` is how long the whole text is, wherever it is kept. */
+const clipText = (t: string | null, length = t?.length ?? 0) => (t && length > CLIP ? `${t.slice(0, CLIP)}\n\n[в консоли показано начало: ${CLIP} из ${length} знаков]` : t);
+const clipRead = (msg: Message, lengths: Map<string, number>): Message => {
+  // `/api/state` keeps its shape: the mark of a kept-apart text is the console's business, not its readers'
+  const { truncated, ...m } = msg;
+  const full = truncated ? lengths.get(m.id) : undefined;
+  const x = m.kind === 'read' && m.direction === 'in' ? { ...m, draftText: clipText(m.draftText, full ?? m.draftText.length) ?? '', finalText: clipText(m.finalText, full ?? m.finalText?.length) } : m;
   // a message gone or come unchanged carries its text twice: the console shows the final one
   return (x.status === 'sent' || x.status === 'received') && x.finalText && x.finalText === x.draftText ? { ...x, draftText: '' } : x;
 };
@@ -59,9 +98,18 @@ export function ensureToken(team: Team): string {
   return t;
 }
 
-export function createHttpApp(team: Team, runtime: Runtime) {
+export interface HttpOptions {
+  /** How often the changes are sent to the console, in ms. */
+  changesMs?: number;
+}
+
+export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = {}) {
   const token = ensureToken(team);
   const app = new Hono();
+  const { db } = team;
+  const api = consoleApi(team, runtime);
+  const changes = new Changes(team, opts.changesMs ?? 250);
+  const idem = new Idempotency();
 
   app.onError((err, c) => {
     if (err instanceof TeamError) return c.json({ error: err.message }, err.status as 400);
@@ -81,28 +129,78 @@ export function createHttpApp(team: Team, runtime: Runtime) {
     }
     await next();
   });
+  // answers and files go out compressed; the event stream goes out as it is written, frame by frame
+  const gzip = compress();
+  app.use('*', async (c, next) => (c.req.path === '/api/events' ? next() : gzip(c, next)));
   app.use('/api/*', async (c, next) => {
     if (c.req.path === '/api/health') return next();
     const auth = c.req.header('authorization'); const bearer = auth?.startsWith('Bearer ') ? auth.slice(7) : undefined; const cookie = getCookie(c, 'aya_token');
     if ((bearer && safeEq(bearer, token)) || (cookie && safeEq(cookie, token))) return next();
     return c.json({ error: 'unauthorized' }, 401);
   });
+  // an action sent again with the same request id (the answer was lost on the way) gets the first answer and is not done twice
+  app.use('/api/*', async (c, next) => {
+    const rid = c.req.header('x-request-id');
+    if (c.req.method === 'GET' || c.req.method === 'HEAD' || !rid) return next();
+    const key = `${c.req.method} ${c.req.path} ${rid}`;
+    const replay = (r: { status: number; contentType: string | null; body: ArrayBuffer }) => new Response(r.body.byteLength ? r.body : null, { status: r.status, headers: { ...(r.contentType ? { 'content-type': r.contentType } : {}), 'x-request-id': rid, 'x-replayed': '1' } });
+    const slot = idem.enter(key);
+    if ('wait' in slot) {
+      const seen = await slot.wait;
+      if (seen) { c.res = replay(seen); return; }
+      return c.json({ error: 'предыдущая попытка этого действия не удалась на сервере: повтори' }, 503);
+    }
+    try {
+      await next();
+      slot.finish({ status: c.res.status, contentType: c.res.headers.get('content-type'), body: await c.res.clone().arrayBuffer() });
+    } catch (e) { slot.finish(null); throw e; }
+    c.res.headers.set('x-request-id', rid);
+  });
 
   app.get('/api/health', (c) => c.json({ ok: true, name: 'aya' }));
 
+  /**
+   * A read of the console with an ETag made of the process's epoch and the writes to the tables it is built from:
+   * nothing written there since the client's copy, and it gets 304 without the answer being built.
+   */
+  const read = (deps: readonly string[], build: (c: Context) => unknown) => (c: Context) => {
+    const etag = `W/"${db.epoch}.${db.rev(deps)}"`;
+    const headers = { ETag: etag, 'Cache-Control': 'no-cache' };
+    if (matches(c.req.header('if-none-match'), etag)) return c.body(null, 304, headers);
+    return c.json(build(c), 200, headers);
+  };
+  const q = (c: Context, name: string) => c.req.query(name) || undefined;
+
+  // ------------------------------------------------------------------ what each page of the console reads
+  app.get('/api/meta', read(DEPS.meta, (c) => api.meta(q(c, 'project'))));
+  app.get('/api/summary', read(DEPS.summary, (c) => api.summary(q(c, 'project'))));
+  app.get('/api/tasks', read(DEPS.tasks, (c) => api.tasks(q(c, 'project'))));
+  app.get('/api/tasks/:id', read(DEPS.tasks, (c) => api.task(c.req.param('id')!)));
+  app.get('/api/checkpoints/:id', read(DEPS.checkpoints, (c) => team.exec.checkpoint(c.req.param('id')!)));
+  app.get('/api/decisions', read(DEPS.decisions, (c) => api.decisions(q(c, 'project'), q(c, 'section') ?? 'open', q(c, 'cursor'), q(c, 'limit'))));
+  app.get('/api/decisions/:id', read(DEPS.decisions, (c) => api.decision(c.req.param('id')!)));
+  app.get('/api/messages', read(DEPS.messages, (c) => api.messages(q(c, 'project'), q(c, 'section') ?? 'pending', q(c, 'cursor'), q(c, 'limit'))));
+  app.get('/api/messages/stats', read(DEPS.messages, (c) => api.messageStats(q(c, 'project'))));
+  app.get('/api/messages/:id', read(DEPS.messages, (c) => api.message(c.req.param('id')!)));
+  // the whole text of a read, as it came back: the one place the console gets more than its beginning
+  app.get('/api/messages/:id/full', (c) => c.text(team.gateway.readText(c.req.param('id'))));
+  app.get('/api/threads/:id', read(DEPS.messages, (c) => api.thread(q(c, 'project'), c.req.param('id')!)));
+  app.get('/api/inbox', read(DEPS.inbox, (c) => api.inbox(q(c, 'project'))));
+  app.get('/api/assignments/list', read(DEPS.assignments, (c) => api.assignments(q(c, 'project'), q(c, 'cursor'), q(c, 'limit'))));
+  app.get('/api/assignments/:id', read(DEPS.assignments, (c) => api.assignment(c.req.param('id')!)));
+  app.get('/api/agents', read(DEPS.agents, (c) => api.agents(q(c, 'project'))));
+  app.get('/api/agents/:id/memory', read(DEPS.memory, (c) => api.agentMemory(c.req.param('id')!)));
+  app.get('/api/memory/project', read(DEPS.memory, (c) => api.projectMemory(q(c, 'project'))));
+  app.get('/api/memory/global', read(DEPS.memory, () => api.globalMemory()));
+  app.get('/api/roles/:id/text', read(DEPS.memory, (c) => api.roleText(c.req.param('id')!)));
+  app.get('/api/lessons', read(DEPS.lessons, () => api.lessons()));
+  app.get('/api/autonomy', read(DEPS.autonomy, (c) => api.autonomy(q(c, 'project'))));
+  app.get('/api/knowledge', read(DEPS.knowledge, () => api.knowledge()));
+  app.get('/api/world', read(DEPS.world, (c) => api.world(q(c, 'project'))));
+  app.get('/api/packages', read(DEPS.packages, (c) => api.packages(q(c, 'project'))));
+
   // ------------------------------------------------------------------ everything the UI shows, in one read
-  const { db } = team;
-  // assignments the owner wants to keep in sight: they stay on the page however many came after
   const pins = (): string[] => { try { return JSON.parse(db.setting('assignments.pinned') ?? '[]') as string[]; } catch { return []; } };
-  const assignmentsOf = (agents: Agent[]) => { const pinned = pins(); const ids = agents.map((a) => a.id); const marks = (xs: string[]) => xs.map(() => '?').join(',') || "''";
-    const cols = 'id, agent_id agentId, payload, status, created_at createdAt, started_at startedAt';
-    const recent = db.query<{ id: string; agentId: string; payload: string; status: string; createdAt: string; startedAt: string | null }>(`SELECT ${cols} FROM wakeups WHERE reason = 'owner_note' AND agent_id IN (${marks(ids)}) ORDER BY created_at DESC LIMIT 200`, ...ids);
-    const kept = pinned.length ? db.query<(typeof recent)[number]>(`SELECT ${cols} FROM wakeups WHERE reason = 'owner_note' AND agent_id IN (${marks(ids)}) AND id IN (${marks(pinned)})`, ...ids, ...pinned).filter((w) => !recent.some((r) => r.id === w.id)) : [];
-    return [...recent, ...kept].map((w) => {
-    const p = JSON.parse(w.payload) as { text?: string; taskId?: string | null };
-    const run = w.startedAt ? db.one<AgentRun>('agent_runs', 'agent_id = ? AND started_at >= ? ORDER BY started_at', w.agentId, w.startedAt) : undefined;
-    return { id: w.id, agentId: w.agentId, text: p.text ?? '', taskId: p.taskId ?? null, createdAt: w.createdAt, status: w.status === 'queued' ? 'queued' : !run || run.status === 'running' ? 'running' : run.status, answer: run && run.status !== 'running' ? run.summary : '', error: run?.error ?? null, answeredAt: run?.endedAt ?? null, costUsd: run?.costUsd ?? 0, pinned: pinned.includes(w.id) };
-  }); };
   app.post('/api/assignments/:id/pin', async (c) => {
     const b = z.object({ pinned: z.boolean() }).parse(await c.req.json()); const id = c.req.param('id');
     if (!db.query("SELECT id FROM wakeups WHERE id = ? AND reason = 'owner_note'", id).length) throw new TeamError('поручение не найдено', 404);
@@ -110,36 +208,8 @@ export function createHttpApp(team: Team, runtime: Runtime) {
     return c.json({ ok: true, pinned: b.pinned });
   });
   /** The owner's assignments of every project in one list: what a page outside the console shows. */
-  app.get('/api/assignments', (c) => {
-    const projects = db.all<Project>('projects'); const all = db.all<Agent>('agents');
-    const name = (id: string) => projects.find((p) => p.id === id)?.name ?? '';
-    // what stands still until the owner acts, in any project
-    const waiting = [
-      ...projects.flatMap((p) => team.decisions.list(p.id).filter((d) => d.status === 'candidate' || (d.status === 'awaiting' && d.decider?.kind === 'owner')).map((d) => { const t = d.taskId ? db.get<Task>('tasks', d.taskId) : undefined; return {
-        projectId: p.id, project: p.name, kind: 'decision' as const, page: 'decisions', id: d.id, title: d.title, at: d.createdAt, status: d.status,
-        by: all.find((a) => a.id === d.agentId)?.alias ?? '', context: d.context, rationale: d.rationale, options: d.options, recommendation: d.recommendation,
-        proposedPivotal: d.proposedPivotal, proposedDecider: d.proposedDecider, proposedDeciderName: d.proposedDecider.kind === 'self' ? all.find((a) => a.id === d.agentId)?.alias ?? 'агент' : d.proposedDecider.kind === 'agent' ? all.find((a) => a.id === d.proposedDecider.id)?.alias ?? 'агент' : d.proposedDecider.kind === 'persona' && d.proposedDecider.id ? team.persona(d.proposedDecider.id).name : 'владелец',
-        executorUrl: t ? team.exec.pageUrl(t) : null, prUrl: t?.prUrl ?? null }; })),
-      ...projects.flatMap((p) => team.gateway.messages(p.id, 'pending_approval').map((m) => ({ projectId: p.id, project: p.name, kind: 'message' as const, page: 'messages', id: m.id, at: m.createdAt, title: m.draftText.replace(/\s+/g, ' ').slice(0, 200), draft: m.draftText,
-        by: all.find((a) => a.id === m.agentId)?.alias ?? '', to: m.action?.type === 'tracker_update' ? `трекер ${m.action.key}` : m.action?.type === 'thread_reply' ? `тред в канале ${m.action.conversation}` : m.action ? 'канал ревью' : m.kind === 'read' ? 'чтение Slack' : m.personaId ? team.persona(m.personaId).name : '' }))),
-      // finished work the owner merges himself: it goes nowhere until he does
-      ...projects.filter((p) => p.mergeBy === 'owner').flatMap((p) => team.tasks(p.id).filter((t) => (t.executorRef || t.prUrl) && !t.merged && (t.status === 'verify' || t.status === 'done')).map((t) => ({
-        projectId: p.id, project: p.name, kind: 'merge' as const, page: 'tasks', id: t.id, title: t.title, at: t.updatedAt, status: t.status, prUrl: t.prUrl, executorUrl: team.exec.pageUrl(t),
-        by: t.assigneeId ? all.find((a) => a.id === t.assigneeId)?.alias ?? '' : '', into: t.workBase ?? p.baseBranch ?? 'основная ветка', accepted: t.status === 'done' }))),
-      ...team.personProposals('proposed').map((x) => ({ projectId: x.projectId, project: name(x.projectId), kind: 'person' as const, page: 'personas', id: x.id, title: `${x.name}${x.title ? `, ${x.title}` : ''}`, at: x.createdAt, by: all.find((y) => y.id === x.agentId)?.alias ?? '', expertise: x.expertise, why: x.why, source: x.source, address: x.address, similarTo: x.similarTo })),
-      ...team.gateway.contacts().filter((x) => x.status === 'pending').map((x) => { const a = all.find((y) => y.id === x.agentId); return a ? { projectId: a.projectId, project: name(a.projectId), kind: 'contact' as const, page: 'messages', agentId: x.agentId, personaId: x.personaId, title: `${a.alias} → ${team.persona(x.personaId).name}`, at: x.createdAt } : null; }).filter((x): x is NonNullable<typeof x> => !!x),
-    ];
-    return c.json({ exportedAt: new Date().toISOString(), waiting, assignments: assignmentsOf(all).map((x) => { const a = all.find((y) => y.id === x.agentId)!; return { ...x, agent: a.alias, role: team.role(a.roleId).title, projectId: a.projectId, project: name(a.projectId) }; }),
-      // what the teams had no means to do: things to add to the tool, not questions to answer
-      gaps: team.gaps(undefined, 'open').map((g) => ({ ...g, project: name(g.projectId), agent: all.find((a) => a.id === g.agentId)?.alias ?? '', task: g.taskId ? db.get<Task>('tasks', g.taskId)?.title ?? null : null })),
-      // what the agents wanted the owner to know at once, the latest first
-      reports: team.openReports().map((e) => ({ id: e.id, at: e.ts, projectId: e.projectId, project: e.projectId ? name(e.projectId) : '', agent: all.find((a) => a.id === e.actorId)?.alias ?? '', text: e.payload.text ?? '' })),
-      // work that is with the executor right now: the owner may want to look at it there
-      atExecutor: db.all<Task>('tasks', "executor_ref IS NOT NULL AND status = 'in_progress'").map((t) => ({ projectId: t.projectId, project: name(t.projectId), taskId: t.id, title: t.title, executorStatus: t.executorStatus, executorUrl: team.exec.pageUrl(t) })) });
-  });
-
+  app.get('/api/assignments', (c) => c.json(api.exportAll()));
   app.get('/api/state', (c) => {
-    const { db } = team;
     // every project shows its repositories as the team sees them, the single one of an older project included
     const projects = db.all<Project>('projects', '1=1 ORDER BY created_at DESC').map((p) => ({ ...p, repos: team.repos(p) }));
     const projectId = c.req.query('project') || projects[0]?.id;
@@ -147,54 +217,49 @@ export function createHttpApp(team: Team, runtime: Runtime) {
     const roles = db.all<Role>('roles').map((r) => ({ ...r, promptText: rolePromptText(r), customPrompt: !r.prompt.endsWith('.md'), builtin: !!builtinPrompt(r.name) }));
     const base = { globalMemory: team.globalMemory(), knowledge: team.knowledge.list(), revertReasons: REVERT_REASONS, learning: team.knowledge.status(), projects, projectId: projectId ?? null, roles, personas: team.personas(), classes: CLASS_TITLES, taskStatuses: TASK_STATUSES, reasonTitles: REASON_TITLES, lessons: team.gateway.lessons(), approvalRules: team.gateway.approvalRules(), tracker: db.all('tracker_issues', '1=1 ORDER BY key'), nodes: db.all('nodes') };
     if (!projectId) return c.json(base);
-    const agents = team.agents(projectId).map((a) => ({
-      ...a, running: runtime.isRunning(a.id),
-      queued: db.all<Wakeup>('wakeups', "agent_id = ? AND status = 'queued' ORDER BY created_at", a.id).map((w) => ({ id: w.id, reason: w.reason, title: REASON_TITLES[w.reason] ?? w.reason })),
-      lastRun: db.one<AgentRun>('agent_runs', 'agent_id = ? ORDER BY started_at DESC', a.id) ?? null,
-      costUsd: db.query<{ s: number | null }>('SELECT SUM(cost_usd) s FROM agent_runs WHERE agent_id = ?', a.id)[0]!.s ?? 0,
-    }));
+    const agents = api.agentsOf(projectId);
     const all = team.tasks(projectId); const goalOf = team.goals.goalsOf(all);
     const tasks = all.map((t) => ({ ...t, dependsOn: team.deps(t.id), ready: team.isReady(t), goal: goalOf.get(t.id) ?? null }));
     // the goals with the counters of their widgets, from one read of the project
     const counts = team.goals.summaries(projectId);
     const goals = team.goals.list(projectId).map(({ layout: _, ...g }) => ({ ...g, counts: counts.get(g.id) }));
     const decisions = team.decisions.list(projectId).map((d) => ({ ...d, precedents: d.status === 'candidate' ? team.decisions.precedents(projectId, `${d.title} ${d.context}`, d.klass).filter((x) => x.decision.id !== d.id).map((x) => ({ id: x.decision.id, title: x.decision.title, chosen: x.decision.chosen, label: team.decisions.label(x.decision, x.decision.chosen ?? '') })) : [] }));
-    const spent = agents.reduce((s, a) => s + a.costUsd, 0);
-    const ownerActions = db.query<{ n: number }>("SELECT COUNT(*) n FROM events WHERE project_id = ? AND actor_kind = 'owner' AND type NOT IN ('project.created','agent.created','persona.created')", projectId)[0]!.n;
-    const classified = decisions.filter((d) => d.classifiedBy === 'owner');
-    const metrics = {
-      spentUsd: spent, ownerActions,
-      decisions: { total: decisions.length, open: decisions.filter((d) => d.status === 'candidate' || d.status === 'awaiting').length, autonomous: decisions.filter((d) => d.classifiedBy === 'autonomy').length },
-      selfAssessmentMatch: classified.length ? classified.filter((d) => d.reinforcement.pivotalMatch && d.reinforcement.deciderMatch && d.reinforcement.classMatch).length / classified.length : null,
-      recommendationMatch: (() => { const r = decisions.filter((d) => d.status === 'resolved'); return r.length ? r.filter((d) => d.reinforcement.recommendationMatch).length / r.length : null; })(),
-      misses: decisions.filter((d) => d.classifiedBy === 'autonomy' && d.reinforcement.overridden).length,
-      expertRequests: db.query<{ n: number }>("SELECT COUNT(*) n FROM messages WHERE project_id = ? AND direction = 'out' AND status = 'sent' AND kind IN ('decision_package','question')", projectId)[0]!.n,
-    };
+    // spend and the owner's actions are counted over the archive too: moving old rows there changes no number
+    const metrics = api.metrics(projectId, decisions);
+    const messages = team.gateway.messages(projectId); const lengths = team.gateway.readLengths(messages.filter((m) => m.truncated).map((m) => m.id));
     return c.json({
       ...base, agents, tasks, goals, decisions, metrics,
-      messages: team.gateway.messages(projectId).map(clipRead), contacts: team.gateway.contacts().filter((x) => agents.some((a) => a.id === x.agentId)),
+      messages: messages.map((m) => clipRead(m, lengths)), contacts: team.gateway.contacts().filter((x) => agents.some((a) => a.id === x.agentId)),
       // a closed checkpoint is shown by its summary only: its plan or diff is what made the page heavy
       checkpoints: team.exec.checkpoints(projectId).map((cp) => (cp.status === 'open' || cp.status === 'proposed' ? cp : { ...cp, payload: null, response: null })), packages: db.all<Package>('packages', 'project_id = ? ORDER BY created_at DESC', projectId),
       // what the owner asked the agents for, each with the answer of the turn that took it
-      assignments: assignmentsOf(agents),
+      assignments: api.assignmentsOf(agents),
       schedules: team.schedules.list(projectId).map((s) => ({ ...s, when: team.schedules.describe(s) })),
       autonomy: team.decisions.stats(projectId), autonomyLevels: db.query('SELECT role_id roleId, klass, level FROM autonomy'), projectAutonomy: projectId ? db.query('SELECT role_id roleId, klass, level FROM project_autonomy WHERE project_id = ?', projectId) : [], messageStats: team.gateway.stats(projectId),
     });
   });
 
-  app.get('/api/events/history', (c) => c.json({ events: team.events({ since: Number(c.req.query('since') ?? 0), projectId: c.req.query('project') || undefined, taskId: c.req.query('task') || undefined, decisionId: c.req.query('decision') || undefined, limit: Number(c.req.query('limit') ?? 300) }) }));
+  // the log; with archive=1 the archived part too, and `before` pages back from the oldest event shown
+  app.get('/api/events/history', (c) => {
+    const o = { since: Number(c.req.query('since') ?? 0), projectId: c.req.query('project') || undefined, taskId: c.req.query('task') || undefined, decisionId: c.req.query('decision') || undefined, limit: Number(c.req.query('limit') ?? 300) };
+    if (c.req.query('archive') !== '1') return c.json({ events: team.events(o) });
+    return c.json({ events: eventsWithArchive(db, { ...o, before: Number(c.req.query('before')) || undefined }) });
+  });
+  // `event`: the log as it is written; `changed`: what to read again, in batches; `hello`: where the stream starts
   app.get('/api/events', (c) => streamSSE(c, async (stream) => {
-    let closed = false; const queue: string[] = []; let wake: (() => void) | null = null;
+    let closed = false; const queue: { event: string; data: string }[] = []; let wake: (() => void) | null = null;
     stream.onAbort(() => { closed = true; wake?.(); });
-    const off = team.onEvent((e) => { queue.push(JSON.stringify(e)); wake?.(); });
-    await stream.writeSSE({ event: 'hello', data: '{}' });
+    const off = team.onEvent((e) => { queue.push({ event: 'event', data: JSON.stringify(e) }); wake?.(); });
+    const offChanges = changes.on((b) => { queue.push({ event: 'changed', data: JSON.stringify(b) }); wake?.(); });
+    await stream.writeSSE({ event: 'hello', data: JSON.stringify(changes.hello()) });
     try {
       while (!closed) {
         if (!queue.length) { await Promise.race([new Promise<void>((r) => { wake = r; }), new Promise<void>((r) => setTimeout(r, 15_000))]); wake = null; if (!queue.length && !closed) { await stream.writeSSE({ event: 'ping', data: '' }); continue; } }
-        while (queue.length && !closed) await stream.writeSSE({ event: 'event', data: queue.shift()! });
+        while (queue.length && !closed) await stream.writeSSE(queue.shift()!);
       }
-    } finally { off(); }
+    } finally { off(); offChanges(); }
   }));
+
 
   // ------------------------------------------------------------------ projects, personas, agents
   app.post('/api/projects', async (c) => {
@@ -357,7 +422,7 @@ export function createHttpApp(team: Team, runtime: Runtime) {
   // ------------------------------------------------------------------ executor
   // ------------------------------------------------------------------ assignments by the clock
   const scheduleBody = z.object({ agentId: z.string(), title: z.string().min(1), text: z.string().min(1), at: z.string().nullable().optional(), days: z.array(z.number().int()).nullable().optional(), everyMinutes: z.number().int().nullable().optional(), minMinutes: z.number().int().min(1).nullable().optional(), hours: z.string().nullable().optional() });
-  app.get('/api/schedules', (c) => c.json({ schedules: team.schedules.list(c.req.query('project') || undefined) }));
+  app.get('/api/schedules', read(DEPS.schedules, (c) => ({ schedules: team.schedules.list(c.req.query('project') || undefined).map((s) => ({ ...s, when: team.schedules.describe(s) })) })));
   app.post('/api/schedules', async (c) => c.json(team.schedules.create(scheduleBody.parse(await c.req.json())), 201));
   app.patch('/api/schedules/:id', async (c) => c.json(team.schedules.update(c.req.param('id'), scheduleBody.omit({ agentId: true }).partial().extend({ enabled: z.boolean().optional() }).parse(await c.req.json()))));
   app.delete('/api/schedules/:id', (c) => { team.schedules.remove(c.req.param('id')); return c.json({ ok: true }); });
@@ -375,12 +440,23 @@ export function createHttpApp(team: Team, runtime: Runtime) {
   });
 
   // ------------------------------------------------------------------ static UI
+  // the libraries: the address carries their version, so a browser keeps them for a year and never asks again
+  app.get('/vendor/:file', (c) => {
+    const where = VENDOR[c.req.param('file')]; if (!where) return c.text('not found', 404);
+    const f = staticFile(where());
+    if (matches(c.req.header('if-none-match'), f.etag)) return c.body(null, 304, { ETag: f.etag, 'Cache-Control': 'public, max-age=31536000, immutable' });
+    return c.body(new Uint8Array(f.body), 200, { 'content-type': MIME['.mjs']!, ETag: f.etag, 'Cache-Control': 'public, max-age=31536000, immutable' });
+  });
+  // the console's own files are checked on every load and come again only when they changed
   app.get('/*', (c) => {
     const rel = c.req.path === '/' ? 'index.html' : c.req.path.replace(/^\/+/, '');
     const file = path.join(UI_DIR, path.normalize(rel));
     const target = file.startsWith(UI_DIR) && fs.existsSync(file) && fs.statSync(file).isFile() ? file : path.join(UI_DIR, 'index.html');
     if (!fs.existsSync(target)) return c.text('UI is not built', 404);
-    return c.body(fs.readFileSync(target), 200, { 'content-type': MIME[path.extname(target)] ?? 'application/octet-stream', 'cache-control': 'no-cache' });
+    const f = staticFile(target);
+    const headers = { ETag: f.etag, 'Cache-Control': 'no-cache' };
+    if (matches(c.req.header('if-none-match'), f.etag)) return c.body(null, 304, headers);
+    return c.body(new Uint8Array(f.body), 200, { ...headers, 'content-type': MIME[path.extname(target)] ?? 'application/octet-stream' });
   });
 
   return app;

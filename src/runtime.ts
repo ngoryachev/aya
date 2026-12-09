@@ -7,6 +7,7 @@ import type { OwnerMessage } from './gateway.js';
 import type { Workspace, Workspaces } from './workspace.js';
 import { SYSTEM, type Team } from './team.js';
 import { toolsFor, type ToolCtx, type ToolDef } from './tools.js';
+import { spentByProject } from './archive.js';
 
 export interface RunSpec {
   agent: Agent; role: Role; project: Project; systemPrompt: string; prompt: string; resume: string | null;
@@ -107,7 +108,7 @@ export class Runtime {
       }
       const p = this.team.project(a.projectId);
       if (p.budgetUsd != null) {
-        const spent = this.team.db.query<{ s: number | null }>('SELECT SUM(r.cost_usd) s FROM agent_runs r JOIN agents a ON a.id = r.agent_id WHERE a.project_id = ?', p.id)[0]!.s ?? 0;
+        const spent = spentByProject(this.team.db, p.id);
         if (spent >= p.budgetUsd) { this.team.db.update('projects', p.id, { status: 'paused' }); this.team.emit({ type: 'runtime.budget_exhausted', projectId: p.id, actor: SYSTEM, summary: `Бюджет проекта исчерпан ($${spent.toFixed(2)} из $${p.budgetUsd}): проект на паузе` }); continue; }
       }
       void this.runTurn(a);
@@ -252,7 +253,7 @@ export class Runtime {
         return `Пришёл ответ от ${per.name}${m.decisionId ? ` по решению ${m.decisionId}` : ''}${m.taskId ? ` (задача ${m.taskId})` : ''}. Идентификатор сообщения: ${m.id} (чтобы ответить в том же треде, укажи его в reply_to).\n\n${external(per.name, m.draftText)}${m.decisionId && team.decisions.get(m.decisionId).status === 'awaiting' ? '\n\nОднозначного выбора варианта в ответе нет. Задай уточняющий вопрос (message_send) или дождись владельца.' : ''}${waitingTo(team, m.agentId!, m.personaId!)}`;
       }
       case 'message_rejected': { const m = team.db.get<Message>('messages', p.messageId)!; if (m.kind === 'read') return `Твой запрос на чтение не выполнен. Причина: ${m.rejectReason}\n\nЗапрос был:\n${m.draftText}`; return `Владелец отклонил твоё сообщение. Причина: ${m.rejectReason}\n\nТвой текст был:\n${m.draftText}\n\nЕсли сообщение всё ещё нужно, перепиши его с учётом причины.`; }
-      case 'read_result': { const m = team.db.get<Message>('messages', p.messageId)!; const req = team.db.get<Message>('messages', p.requestId)!; return `Владелец одобрил твой запрос на чтение${m.taskId ? ` (задача ${m.taskId})` : ''}: «${req.finalText ?? req.draftText}».\n\n${external('Slack', m.draftText)}`; }
+      case 'read_result': { const m = team.db.get<Message>('messages', p.messageId)!; const req = team.db.get<Message>('messages', p.requestId)!; return `Владелец одобрил твой запрос на чтение${m.taskId ? ` (задача ${m.taskId})` : ''}: «${req.finalText ?? req.draftText}».\n\n${external('Slack', team.gateway.readText(m.id))}`; }
       case 'schedule': return `Поручение по расписанию «${p.title}»:\n\n${p.text}`;
       case 'owner_slack': {
         const items = (p.items as OwnerMessage[]).map((m) => `— ${m.author}, ${m.where === 'DM' ? 'в личку владельцу' : `${m.where}${m.threadTs ? ', в треде' : ''}`} (channel_id ${m.conversation}, ts ${m.ts}${m.threadTs ? `, thread_ts ${m.threadTs}` : ''})${m.link ? ` ${m.link}` : ''}:\n${m.text}`).join('\n\n');

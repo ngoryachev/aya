@@ -1,71 +1,27 @@
-// aya: the owner's console. No build step: plain DOM, one state read, live refresh over SSE.
+// aya: the owner's console. Preact + htm from node_modules through an import map: no build step.
+// Each page reads only what it shows (/api/meta, /api/summary, /api/decisions…) and follows the server's `changed`
+// batches: an entity on screen is read again by itself, a list only when something new may belong to it. A card the
+// owner works with (an action on its way, a field in focus or edited, a form open, text selected) does not change
+// under his hands: a strip says that it changed, and shows the new state when he asks or when he is done.
 
-let S = null;                       // the last /api/state
-// a page may name what it shows: #goal/<id>, #decision/<id>, #task/<id>, #thread/<id>
-const parseRoute = () => { const [page, ...rest] = (location.hash.slice(1) || 'overview').split('/'); return [page || 'overview', rest.join('/') || null]; };
-let [route, routeArg] = parseRoute();
-let W = null;                       // the widget of the goal on screen
-const openRuns = new Set();         // accepted runs of the widget the owner unfolded
-const openLines = new Set();        // task lines whose details are shown (a phone has no hover)
-let feed = [];                      // events for the feed page
-let dirty = false;                  // the owner is typing: do not redraw under their hands
+import { h, render } from 'preact';
+import { useEffect, useRef, useState } from 'preact/hooks';
+import htm from 'htm';
+import { act, errorBar, get, toast } from './api.js';
+import { connect, inProject, onEvent, onStatus, release, useEntity, useHeld, useQuery, useStableList } from './store.js';
+import { md } from './md.js';
 
-const $ = (sel) => document.querySelector(sel);
+const html = htm.bind(h);
 
-function h(tag, attrs, ...kids) {
-  const el = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs || {})) {
-    if (v == null || v === false) continue;
-    if (k === 'class') el.className = v;
-    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
-    else if (k === 'value') el.value = v;
-    else if (k === 'checked' || k === 'selected' || k === 'disabled' || k === 'open') el[k] = !!v;
-    else el.setAttribute(k, v === true ? '' : v);
-  }
-  for (const kid of kids.flat(Infinity)) if (kid != null && kid !== false) el.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
-  return el;
-}
-
-function toast(text, err) { const t = $('#toast'); t.textContent = text; t.className = err ? 'err' : ''; t.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => { t.hidden = true; }, err ? 6000 : 2200); }
-
-// An action may take seconds (a message goes out through Slack): until it is over the page takes no other action, so a second click sends nothing twice.
-let acting = 0;
-async function api(method, path, body) {
-  const action = method !== 'GET';
-  if (action && acting) { toast('Предыдущее действие ещё выполняется'); throw new Error('busy'); }
-  if (action) { acting++; document.body.classList.add('acting'); }
-  try {
-    const r = await fetch(`/api${path}`, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) { toast(j.error || `${r.status}`, true); throw new Error(j.error || r.status); }
-    return j;
-  } finally { if (action) { acting--; if (!acting) document.body.classList.remove('acting'); } }
-}
-/** Run an action, then reload the state whatever the focus is. */
-async function act(method, path, body, okText) { await api(method, path, body); dirty = false; if (okText) toast(okText); await load(true); }
-
-const projectQuery = () => (S && S.projectId ? `?project=${S.projectId}` : '');
-/**
- * The project is kept for this tab: another tab (a goal's board of another project, say) choosing its own must not
- * move this one. The last choice anywhere is what a new tab opens with.
- */
-function chooseProject(id) { sessionStorage.setItem('aya.project', id); localStorage.setItem('aya.project', id); }
-async function load(force) {
-  const chosen = sessionStorage.getItem('aya.project') || localStorage.getItem('aya.project');
-  S = await api('GET', `/state${chosen ? `?project=${chosen}` : ''}`);
-  if (S.projectId) sessionStorage.setItem('aya.project', S.projectId);
-  if (route === 'inbox') REQ = await api('GET', '/assignments');
-  if (route === 'goal' && routeArg) await loadWidget();
-  if (force || !dirty) render();
-  else if (!$('#stale')) $('#top').append(h('button', { id: 'stale', class: 'primary', onclick: () => { dirty = false; load(true); } }, 'Есть обновления: показать'));
-}
-
-// ------------------------------------------------------------------ helpers
-const agent = (id) => S.agents?.find((a) => a.id === id);
-const role = (id) => S.roles.find((r) => r.id === id);
-const persona = (id) => S.personas.find((p) => p.id === id);
-const task = (id) => S.tasks?.find((t) => t.id === id);
+// ------------------------------------------------------------------ what every page knows: the shell's meta
+let M = { projects: [], roles: [], personas: [], agents: [], classes: {}, reasonTitles: {}, revertReasons: {}, taskStatuses: [] };
+let P = null;   // the project on screen
+const agent = (id) => M.agents.find((a) => a.id === id);
+const role = (id) => M.roles.find((r) => r.id === id);
+const persona = (id) => M.personas.find((p) => p.id === id);
+const project = () => M.projects.find((x) => x.id === P);
 const agentName = (id) => { const a = agent(id); return a ? `${a.alias} · ${role(a.roleId)?.title ?? ''}` : id; };
+const pq = (path, extra = '') => `${path}${path.includes('?') ? '&' : '?'}project=${encodeURIComponent(P ?? '')}${extra ? `&${extra}` : ''}`;
 const time = (iso) => (iso ? new Date(iso).toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' }) : '');
 const date = (iso) => (iso ? new Date(iso).toLocaleString('ru', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '');
 const pct = (x) => (x == null ? '—' : `${Math.round(x * 100)}%`);
@@ -75,7 +31,367 @@ const KIND_RU = { decision_package: 'пакет решения', question: 'во
 const MSG_RU = { pending_contact: 'ждёт утверждения контакта', pending_approval: 'ждёт одобрения', sent: 'отправлено', blocked: 'остановлено политикой', rejected: 'отклонено', received: 'получено' };
 const IMPORTANCE_RU = { low: 'низкая', medium: 'средняя', high: 'высокая' };
 const SCOPE_RU = { all: 'все сообщения', role: 'роль', persona: 'адресат' };
+const ALL_KINDS = ['task', 'decision', 'message', 'assignment', 'agent', 'checkpoint', 'goal', 'project', 'meta'];
 
+/**
+ * The project is kept for this tab: another tab (a goal's board of another project, say) choosing its own must not
+ * move this one. The last choice anywhere is what a new tab opens with.
+ */
+let setChosen = () => {};
+function chooseProject(id) { sessionStorage.setItem('aya.project', id); localStorage.setItem('aya.project', id); setChosen(id); }
+
+// ------------------------------------------------------------------ small parts
+const Empty = ({ children }) => html`<div class="empty">${children}</div>`;
+const Loading = () => html`<div class="empty">Загружаю…</div>`;
+const Section = ({ title, count, children }) => html`<h2>${title}${count != null ? html`<span class="count">${count}</span>` : null}</h2>${children}`;
+const Field = ({ label, children }) => html`<div class="field"><label>${label}</label>${children}</div>`;
+const Chip = ({ cls = '', children, ...p }) => html`<span class=${`chip ${cls}`} ...${p}>${children}</span>`;
+
+/** A draft the owner types: it follows the saved value until he changes it, then it is his until it is sent. */
+function useDraft(initial) {
+  const [st, set] = useState({ v: initial ?? '', touched: false });
+  const base = useRef(initial ?? '');
+  useEffect(() => { if (!st.touched && (initial ?? '') !== base.current) set({ v: initial ?? '', touched: false }); base.current = initial ?? ''; }, [initial]);
+  return { value: st.v, dirty: st.touched && st.v !== (initial ?? ''), set: (v) => set({ v, touched: true }), reset: (v = initial ?? '') => set({ v, touched: false }) };
+}
+const TextInput = ({ draft, wide, ...p }) => html`<input type="text" class=${wide ? 'wide' : ''} value=${draft.value} onInput=${(e) => draft.set(e.currentTarget.value)} data-dirty=${draft.dirty ? '1' : null} ...${p} />`;
+/** A text box keeps the size the owner gave it, by what it is for, across pages and reloads of the data. */
+const sizes = new Map();
+function TextArea({ draft, sizeKey, ...p }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    const el = ref.current; if (!el) return undefined;
+    const key = sizeKey ?? `${location.hash}|${p.placeholder ?? ''}`;
+    const s = sizes.get(key); if (s) { el.style.height = s.h; if (s.w) el.style.width = s.w; }
+    const keep = () => { if (el.style.height || el.style.width) sizes.set(key, { h: el.style.height, w: el.style.width }); };
+    const ro = new ResizeObserver(() => { if (el.isConnected && el.offsetHeight) keep(); }); ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  return html`<textarea ref=${ref} value=${draft.value} onInput=${(e) => draft.set(e.currentTarget.value)} data-dirty=${draft.dirty ? '1' : null} ...${p}></textarea>`;
+}
+
+/**
+ * A button that does something on the server. While it runs the button is busy (its card holds still) and a second
+ * press sends nothing; the request carries an id, so a retry after a lost answer is not done twice.
+ */
+function Act({ method = 'POST', path, body, ok, confirm: ask, then, cls = '', title, disabled, children }) {
+  const [busy, setBusy] = useState(false);
+  const run = async (e) => {
+    e?.preventDefault?.(); e?.stopPropagation?.();
+    if (busy) return;
+    if (ask && !window.confirm(typeof ask === 'function' ? ask() : ask)) return;
+    const b = typeof body === 'function' ? body() : body;
+    if (b === false) return;
+    setBusy(true);
+    try { const r = await act(method, path, b); if (ok) toast(ok); await then?.(r); } catch { /* on the error bar */ } finally { setBusy(false); release(); }
+  };
+  return html`<button class=${`${cls}${busy ? ' busy' : ''}`} title=${title} disabled=${disabled || busy} data-busy=${busy ? '1' : null} onClick=${run}>${children}</button>`;
+}
+
+/** A card that holds still while the owner works with it. `gone`: the item left its list; it stays until he lets it go. */
+function Card({ k, value, gone, drop, cls = 'card', render: draw }) {
+  const held = useHeld(value, k);
+  return html`<div ref=${held.ref} class=${cls} data-key=${k}>
+    ${gone ? html`<button class="strip" onClick=${drop}>Уже не здесь: решено в другом месте. Убрать</button>`
+      : held.changed ? html`<button class="strip" onClick=${held.show}>Изменилось: показать</button>` : null}
+    ${draw(held.shown)}
+  </div>`;
+}
+/**
+ * A list of cards keyed by id: an item that left the list while held stays until let go. With `entity`, each card
+ * is read again by itself when a change names it ({kind, url(id)}), and the new state goes through the same hold.
+ */
+function Cards({ items, keyOf = (x) => x.id, cls, render: draw, empty, entity }) {
+  const list = useStableList(items, keyOf);
+  if (!list.length) return empty ? html`<${Empty}>${empty}<//>` : null;
+  return list.map((x) => {
+    const c = typeof cls === 'function' ? cls(x.item) : cls;
+    return entity ? html`<${EntityCard} key=${x.key} k=${x.key} entity=${entity} item=${x.item} gone=${x.gone} drop=${x.drop} cls=${c} render=${draw} />`
+      : html`<${Card} key=${x.key} k=${x.key} value=${x.item} gone=${x.gone} drop=${x.drop} cls=${c} render=${draw} />`;
+  });
+}
+function EntityCard({ k, entity, item, gone, drop, cls, render: draw }) {
+  const live = useEntity(entity.kind, item.id, item, entity.url(item.id));
+  return html`<${Card} k=${k} value=${live ?? item} gone=${gone || live === null} drop=${drop} cls=${cls} render=${draw} />`;
+}
+
+// ------------------------------------------------------------------ the shell
+const PAGES = [['overview', 'Обзор'], ['inbox', 'Поручения'], ['decisions', 'Решения'], ['messages', 'Сообщения'], ['tasks', 'Задачи'], ['team', 'Команда'], ['style', 'Стиль общения'], ['autonomy', 'Автономия'], ['knowledge', 'Знания'], ['feed', 'Лента'], ['world', 'Внешний мир']];
+// a page may name what it shows: #goal/<id>, #decision/<id>, #task/<id>, #thread/<id>
+const parseRoute = () => { const [page, ...rest] = (location.hash.slice(1) || 'overview').split('/'); return [page || 'overview', rest.join('/') || null]; };
+
+function ErrorBar() {
+  const [list, setList] = useState(errorBar.list());
+  useEffect(() => errorBar.subscribe(setList), []);
+  if (!list.length) return null;
+  return html`<div id="errors" role="alert">${list.map((e) => html`<div class="err-row" key=${e.key}>
+    <span class="grow"><b>Не выполнено:</b> ${e.text} <span class="muted small">(${e.what}, ${time(e.at.toISOString())})</span></span>
+    ${e.retry ? html`<button onClick=${() => { errorBar.dismiss(e.key); e.retry(); }}>Повторить</button>` : null}
+    <button onClick=${() => errorBar.dismiss(e.key)} aria-label="Закрыть">✕</button></div>`)}</div>`;
+}
+
+function LiveDot() {
+  const [on, setOn] = useState(true);
+  useEffect(() => onStatus(setOn), []);
+  return on ? null : html`<span class="chip warn" title="Связь с сервером прервалась: переподключаюсь, страница будет перечитана">нет связи</span>`;
+}
+
+function App() {
+  const [[route, arg], setRoute] = useState(parseRoute());
+  const [chosen, choose] = useState(sessionStorage.getItem('aya.project') || localStorage.getItem('aya.project') || '');
+  const [navOpen, setNavOpen] = useState(false);
+  setChosen = choose;
+  useEffect(() => { const f = () => { setRoute(parseRoute()); setNavOpen(false); window.scrollTo(0, 0); }; window.addEventListener('hashchange', f); return () => window.removeEventListener('hashchange', f); }, []);
+  const meta = useQuery(`/meta${chosen ? `?project=${encodeURIComponent(chosen)}` : ''}`, { kinds: ['project', 'agent', 'meta'], throttle: 500, match: (it, d) => it.kind !== 'agent' || !d?.agents?.some((a) => a.id === it.id) });
+  if (meta.data) { M = meta.data; P = meta.data.projectId; }
+  useEffect(() => { if (P) sessionStorage.setItem('aya.project', P); }, [P]);
+  const summary = useQuery(P ? `/summary?project=${encodeURIComponent(P)}` : null, { kinds: ALL_KINDS, match: inProject(P), throttle: 2000 });
+
+  if (meta.error?.status === 401) return html`<div class="card" style="margin:20px">Нет доступа. Открой ссылку с токеном из журнала сервиса (вида /?t=…).</div>`;
+  if (!meta.data) return html`<div style="padding:20px">${meta.error ? html`<div class="card">Сервер недоступен: ${meta.error.message}. Повторю сам.</div>` : html`<${Loading} />`}</div>`;
+  const att = summary.data?.attention ?? {};
+  const p = project();
+  const showNew = route === 'new' || !P;
+  const Page = showNew ? NewProject : (VIEWS[route] || VIEWS.overview);
+  return html`
+    <div id="app" class=${navOpen ? 'nav-open' : ''}>
+      <aside id="nav">
+        <div class="brand">aya</div>
+        ${PAGES.map(([id, title]) => html`<a key=${id} href=${`#${id}`} class=${route === id ? 'on' : ''}>${title}${att[id] ? html`<span class="badge">${att[id]}</span>` : null}</a>`)}
+      </aside>
+      <div id="main">
+        <header id="top">
+          <button class="menu" aria-label="Меню" onClick=${() => setNavOpen(!navOpen)}>☰${att.decisions || att.messages ? html`<span class="badge">${(att.decisions || 0) + (att.messages || 0)}</span>` : null}</button>
+          ${M.projects.length ? html`<select value=${P} onChange=${(e) => { chooseProject(e.currentTarget.value); if (arg) location.hash = '#overview'; }}>${M.projects.map((x) => html`<option key=${x.id} value=${x.id}>${x.name}</option>`)}</select>` : html`<span class="muted">Проектов пока нет</span>`}
+          ${p ? html`<${Chip} cls=${p.status === 'active' ? 'ok' : 'warn'}>${p.status === 'active' ? 'идёт' : 'на паузе'}<//>` : null}
+          ${p ? html`<${Act} method="PATCH" path=${`/projects/${p.id}`} body=${{ status: p.status === 'active' ? 'paused' : 'active' }}>${p.status === 'active' ? 'Пауза' : 'Возобновить'}<//>` : null}
+          <${LiveDot} />
+          <span class="spacer"></span>
+          ${p ? html`<${ProjectSwitches} p=${p} />` : html`<button onClick=${() => { location.hash = '#new'; }}>Новый проект</button>`}
+        </header>
+        <${ErrorBar} />
+        <main id="page"><${Page} key=${`${route}|${arg ?? ''}|${showNew ? '' : P}`} arg=${arg} summary=${summary.data} /></main>
+      </div>
+    </div>`;
+}
+
+/** Whether the screen matches a media query, kept up to date. */
+function useMedia(q) {
+  const [on, setOn] = useState(() => matchMedia(q).matches);
+  useEffect(() => { const m = matchMedia(q); const f = () => setOn(m.matches); m.addEventListener('change', f); return () => m.removeEventListener('change', f); }, [q]);
+  return on;
+}
+function ProjectSwitches({ p }) {
+  const wide = useMedia('(min-width: 900px)');
+  const sel = (label, field, options, title) => html`<label class="inline" title=${title}>${label}
+    <select value=${p[field]} onChange=${(e) => act('PATCH', `/projects/${p.id}`, { [field]: e.currentTarget.value }).then(() => toast('Изменено'), () => {})}>${options.map(([v, t]) => html`<option key=${v} value=${v}>${t}</option>`)}</select></label>`;
+  const controls = html`
+    ${sel('Сливает:', 'mergeBy', [['owner', 'я сам'], ['techlead', 'техлид']])}
+    ${sel('Приёмка:', 'acceptance', [['people', 'люди'], ['executor', 'сама команда']], 'Кто принимает готовую работу. Люди: ПМ передаёт пакет тестировщикам. Сама команда: работе исполнителя хватает его фазы тестов, а то, что разработчик сделал сам, проверяет агент-тестировщик')}
+    ${sel('Способ слияния:', 'mergeMethod', [['rebase', 'rebase'], ['squash', 'squash'], ['merge', 'merge']], 'Как сливается PR, который разработчик открыл сам, без исполнителя')}
+    ${sel('Подпись:', 'signature', [['full', 'имя и роль'], ['role', 'только роль'], ['none', 'без подписи']], 'Что шлюз ставит перед сообщением агента человеку и перед комментарием в трекере')}
+    <${Act} path="/sync" body=${{}} ok="Сверено с исполнителем">Сверить с исполнителем<//>
+    <button onClick=${() => { location.hash = '#new'; }}>Новый проект</button>`;
+  // on a wide screen they stand in the bar; on a phone they fold under one button
+  return wide ? controls : html`<details class="switches"><summary>Настройки проекта, новый проект</summary><div class="row">${controls}</div></details>`;
+}
+
+// ------------------------------------------------------------------ new project
+function NewProject() {
+  const f = { name: useDraft(''), goal: useDraft(''), repo: useDraft(''), pipe: useDraft(''), tracker: useDraft(''), budget: useDraft('') };
+  return html`<h1>Новый проект</h1><div class="card">
+    <${Field} label="Название"><${TextInput} wide draft=${f.name} placeholder="Название" /><//>
+    <${Field} label="Цель"><${TextArea} draft=${f.goal} placeholder="Цель проекта: что должно получиться" /><//>
+    <${Field} label="Репозиторий (локальный путь)"><${TextInput} wide draft=${f.repo} placeholder="/путь/к/локальному/клону" /><//>
+    <div class="row">
+      <${Field} label="Исполнитель"><select><option value="sdlc">sdlc</option></select><//>
+      <${Field} label="Пайплайн исполнителя"><${TextInput} draft=${f.pipe} placeholder="по умолчанию" /><//>
+      <${Field} label="Проект в трекере"><${TextInput} draft=${f.tracker} placeholder="например DEMO" /><//>
+      <${Field} label="Бюджет агентов, $"><input type="number" min="1" placeholder="без лимита" value=${f.budget.value} onInput=${(e) => f.budget.set(e.currentTarget.value)} /><//>
+    </div>
+    <p class="muted small" style="margin-top:10px">Команда создаётся сразу: ПМ, техлид, архитектор и два разработчика. ПМ начнёт с разбора цели на задачи.</p>
+    <div class="row" style="margin-top:10px">
+      <${Act} cls="primary" path="/projects" body=${() => ({ name: f.name.value, goal: f.goal.value, repoPath: f.repo.value || null, executor: 'sdlc', pipeline: f.pipe.value || null, trackerProject: f.tracker.value || null, budgetUsd: f.budget.value ? Number(f.budget.value) : null })}
+        then=${(p) => { chooseProject(p.id); location.hash = '#overview'; }}>Создать и запустить<//>
+      ${P ? html`<button onClick=${() => { location.hash = '#overview'; }}>Отмена</button>` : null}
+    </div></div>`;
+}
+
+// ------------------------------------------------------------------ overview
+const Stat = ({ n, l, href, attn }) => (href ? html`<a class=${`card stat ${attn ? 'attn' : ''}`} href=${href} style="text-decoration:none;color:inherit"><div class="n">${n}</div><div class="l">${l}</div></a>`
+  : html`<div class=${`card stat ${attn ? 'attn' : ''}`}><div class="n">${n}</div><div class="l">${l}</div></div>`);
+
+function Overview({ summary: s }) {
+  const p = project();
+  if (!p || !s) return html`<${Loading} />`;
+  const m = s.metrics; const goals = (s.goals || []).filter((g) => g.status === 'active'); const by = s.tasks.byStatus;
+  return html`
+    <h1>${p.name}</h1><p class="muted pre">${p.goal}</p>
+    <${Section} title="Требует твоего внимания"><div class="grid">
+      <${Stat} n=${s.attention.decisions} l="решений ждут тебя" href="#decisions" />
+      <${Stat} n=${s.attention.messages} l="сообщений и контактов на одобрение" href="#messages" />
+      <${Stat} n=${by.blocked ?? 0} l="задач заблокировано" href="#tasks" />
+      <${Stat} n=${s.checkpointsOpen} l="чекпоинтов исполнителя в работе" />
+    </div><//>
+    <${Section} title="Цели" count=${goals.length}>${goals.length ? html`<div class="grid wide">${goals.map((g) => html`<${GoalCard} key=${g.id} g=${g} />`)}</div>` : html`<div class="muted small">Активных целей нет. Завести цель можно на странице «Задачи».</div>`}<//>
+    <${Section} title="Задачи" count=${s.tasks.total}><div class="row">${Object.keys(STATUS_RU).filter((k) => by[k]).map((k) => html`<${Chip} key=${k} cls=${STATUS_CHIP[k] || ''}>${STATUS_RU[k]}: ${by[k]}<//>`)}${!s.tasks.total ? html`<${Empty}>ПМ ещё не завёл задачи.<//>` : null}</div><//>
+    <${Section} title="Репозитории" count=${p.repos.length}><${Card} k="repos" value=${p} render=${(x) => html`<${ProjectRepos} p=${x} />`} /><//>
+    <${Section} title="Интеграционные ветки"><${Card} k="ib" value=${p.integrationBranches} render=${() => html`<${OneLine} p=${p} field="integrationBranches" placeholder="имена веток через запятую, например feature/big-thing" text="Ветки, где работа собирается и проверяется потом целиком. Если слияние делегировано техлиду, в них он сливает сам, без одобрения ревьюера и приёмки. В остальные ветки — только принятые задачи." />`} /><//>
+    <${Section} title="Каналы для ответов"><${Card} k="wc" value=${p.writeChannels} render=${() => html`<${OneLine} p=${p} field="writeChannels" placeholder="идентификаторы каналов через запятую, например C0BE6GMPWDN" text="Каналы Slack, где команда может отвечать в тредах от твоего имени. Каждый ответ ждёт твоего одобрения на странице «Сообщения». Новых тем в канале команда не заводит. Пусто: в каналы она не пишет вообще." />`} /><//>
+    <${Section} title="Канал ревью"><${Card} k="rc" value=${[p.reviewChannel, p.reviewers, p.announceSince]} render=${() => html`<${ReviewChannel} p=${p} />`} /><//>
+    <${Section} title="Изоляция и бот проекта"><${Card} k="priv" value=${[p.isolated, p.telegram]} render=${() => html`<${ProjectPrivacy} p=${p} />`} /><//>
+    <${Section} title="Память проекта"><${MemoryCard} url=${pq('/memory/project')} kinds=${['project']} text="Общие заметки команды: их видит каждый агент в начале каждого хода. Агенты дополняют их сами, ты можешь править." placeholder="Память проекта пуста" save=${(v) => ['PATCH', `/projects/${p.id}`, { memory: v }]} /><//>
+    <${Section} title="Общая память"><${MemoryCard} url="/memory/global" kinds=${['meta']} text="Твои правила для всех проектов и всех ролей. Их видит каждый агент в начале каждого хода. Пишешь их только ты." placeholder="Общая память пуста" save=${(v) => ['PUT', '/memory', { memory: v }]} /><//>
+    <${Section} title="Команда"><div class="row">${s.agents.map((x) => { const a = agent(x.id); return a ? html`<${Chip} key=${x.id}><span class=${`dot ${x.running ? 'working' : x.status === 'paused' ? 'paused' : ''}`}></span> ${a.alias} · ${role(a.roleId)?.title ?? ''}${x.queued ? ` (в очереди ${x.queued})` : ''}<//>` : null; })}</div><//>
+    <${Section} title="Метрики"><div class="grid">
+      <${Stat} n=${pct(m.selfAssessmentMatch)} l="самооценка агентов совпала с твоей" /><${Stat} n=${pct(m.recommendationMatch)} l="рекомендаций агентов принято" />
+      <${Stat} n=${m.misses} l="пропусков: автономное решение, которое ты отменил" /><${Stat} n=${m.decisions.autonomous} l="решений принято автономно" />
+      <${Stat} n=${m.expertRequests} l="обращений к экспертам" /><${Stat} n=${m.ownerActions} l="твоих действий" /><${Stat} n=${`$${m.spentUsd.toFixed(2)}`} l="расход агентов" />
+    </div><//>`;
+}
+
+/** A text the owner edits and saves, read when its page is opened. */
+function MemoryCard({ url, kinds, text, placeholder, save }) {
+  const q = useQuery(url, { kinds, match: inProject(P) });
+  const draft = useDraft(q.data?.memory ?? '');
+  if (!q.data) return html`<div class="card"><${Loading} /></div>`;
+  const [method, path, body] = save(draft.value);
+  return html`<${Card} k=${url} value=${q.data.memory} render=${() => html`<p class="muted small">${text}</p>
+    <${TextArea} draft=${draft} placeholder=${placeholder} sizeKey=${url} />
+    <${Act} method=${method} path=${path} body=${body} ok="Память сохранена" then=${() => draft.reset(draft.value)}>Сохранить<//>`} />`;
+}
+
+function OneLine({ p, field, placeholder, text }) {
+  const d = useDraft(p[field] || '');
+  return html`<p class="muted small">${text}</p><div class="row"><div class="grow"><${TextInput} wide draft=${d} placeholder=${placeholder} /></div>
+    <${Act} method="PATCH" path=${`/projects/${p.id}`} body=${() => ({ [field]: d.value.trim() || null })} ok="Сохранено" then=${() => d.reset(d.value.trim())}>Сохранить<//></div>`;
+}
+
+function ProjectRepos({ p }) {
+  const f = { name: useDraft(''), path: useDraft(''), branch: useDraft('') };
+  const [open, setOpen] = useState(false);
+  const body = (repos) => ({ repos: repos.map((r) => ({ name: r.name, path: r.path, baseBranch: r.baseBranch || null })) });
+  return html`<p class="muted small">Команда делает себе клон каждого репозитория, и каждый агент получает свою рабочую копию. Когда репозиториев несколько, задача в коде относится к одному из них, по имени.</p>
+    ${p.repos.length ? html`<div class="scroll"><table><tbody><tr><th>Имя</th><th>Локальный клон</th><th>Ветка проекта</th><th></th></tr>
+      ${p.repos.map((r) => html`<tr key=${r.name}><td><b>${r.name}</b></td><td class="small">${r.path}</td><td>${r.baseBranch || 'основная'}</td>
+        <td><${Act} method="PATCH" path=${`/projects/${p.id}`} confirm=${`Отвязать репозиторий «${r.name}» от проекта? Сам репозиторий и рабочие копии агентов останутся на диске.`} body=${body(p.repos.filter((x) => x.name !== r.name))} ok="Отвязан">Отвязать<//></td></tr>`)}</tbody></table></div>` : html`<${Empty}>Репозиториев нет: агенты работают без кода.<//>`}
+    <details onToggle=${(e) => setOpen(e.currentTarget.open)} data-form=${open ? 'open' : null}><summary>Добавить репозиторий</summary>
+      <div class="row"><${Field} label="Имя"><${TextInput} draft=${f.name} placeholder="например, aya" /><//><div class="grow"><${Field} label="Локальный клон"><${TextInput} wide draft=${f.path} placeholder="/путь/к/локальному/клону" /><//></div><${Field} label="Ветка проекта"><${TextInput} draft=${f.branch} placeholder="пусто: основная ветка" /><//></div>
+      <${Act} cls="primary" method="PATCH" path=${`/projects/${p.id}`} body=${() => body([...p.repos, { name: f.name.value.trim(), path: f.path.value.trim(), baseBranch: f.branch.value.trim() }])} ok="Репозиторий добавлен" then=${() => { f.name.reset(''); f.path.reset(''); f.branch.reset(''); }}>Добавить<//>
+    </details>`;
+}
+
+function ReviewChannel({ p }) {
+  const id = useDraft(p.reviewChannel || ''); const who = useDraft(p.reviewers || ''); const on = !!p.announceSince;
+  return html`<p class="muted small">Канал Slack, где команда объявляет PR на ревью. Нужен идентификатор канала, а не название. Что это твой PR и что ты сделал ревью, aya читает на GitHub сама; тексты шаблонные.</p>
+    <div class="row"><${Field} label="Канал"><${TextInput} draft=${id} placeholder="например, C0AR331R3ED" /><//><div class="grow"><${Field} label="Кого звать на ревью твоих PR"><${TextInput} wide draft=${who} placeholder="идентификаторы Slack через запятую, например U06M8H9RECQ" /><//></div>
+      <${Act} method="PATCH" path=${`/projects/${p.id}`} body=${() => ({ reviewChannel: id.value.trim() || null, reviewers: who.value.trim() || null })} ok="Сохранено" then=${() => { id.reset(id.value.trim()); who.reset(who.value.trim()); }}>Сохранить<//></div>
+    <ul class="small" style="margin:10px 0 0;padding-left:18px">
+      <li>Твои ревью: когда ты проверил открытый PR, техлид ставит на его сообщение ✅ или 💬 и строку в тред.</li>
+      <li>${on ? `Твои PR: объявляются в канале, если созданы после ${new Date(p.announceSince).toLocaleString('ru')}. ` : 'Твои PR в канале не объявляются. '}
+        <${Act} method="PATCH" path=${`/projects/${p.id}`} body=${() => ({ announceSince: on ? null : new Date().toISOString() })} ok=${on ? 'Выключено' : 'Включено с этого момента'}>${on ? 'Выключить' : 'Включить с этого момента'}<//></li>
+    </ul>`;
+}
+
+function ProjectPrivacy({ p }) {
+  const [isolated, setIsolated] = useState(!!p.isolated);
+  const tokenEnv = useDraft(p.telegram?.tokenEnv || ''); const chatId = useDraft(p.telegram?.chatId || '');
+  return html`<label class="row"><input type="checkbox" checked=${isolated} onChange=${(e) => setIsolated(e.currentTarget.checked)} data-dirty=${isolated !== !!p.isolated ? '1' : null} /><span>Изолированный проект</span>
+      <${Act} method="PATCH" path=${`/projects/${p.id}`} body=${() => ({ isolated })} ok="Сохранено">Сохранить<//></label>
+    <p class="muted small">Что выучено из твоих замечаний здесь, остаётся правилом этого проекта и не уходит другим командам. Агенты проекта не читают правила, выученные в других проектах; твою общую память читают.</p>
+    <p class="muted small" style="margin-top:10px">Свой Telegram-бот: что ты пишешь ему, получает старший агент проекта; новости проекта идут туда, а не в общий чат. Токен в базу проекта не пишется: сохрани его в «Ключах» (страница «Команда») и укажи здесь имя ключа.</p>
+    <div class="row"><div class="grow"><${TextInput} wide draft=${tokenEnv} placeholder="имя ключа с токеном, например OWN_BOT_TOKEN" /></div><${TextInput} draft=${chatId} placeholder="id чата, например 123456789" />
+      <${Act} method="PATCH" path=${`/projects/${p.id}`} body=${() => ({ telegram: tokenEnv.value.trim() && chatId.value.trim() ? { tokenEnv: tokenEnv.value.trim(), chatId: chatId.value.trim() } : null })} ok="Сохранено" then=${() => { tokenEnv.reset(tokenEnv.value.trim()); chatId.reset(chatId.value.trim()); }}>Сохранить<//></div>`;
+}
+
+// ------------------------------------------------------------------ goals
+const STATE = { not_started: ['○', 'не начата'], in_progress: ['▶', 'в работе'], check: ['🔎', 'ждёт проверки'], accepted: ['✓', 'принята'], paused: ['⏸', 'на паузе'], blocked: ['⛔', 'заблокирована'] };
+const BLOCKER = { decision: ['🧭', 'решение ждёт тебя'], approval: ['✉️', 'сообщение ждёт одобрения'], reply: ['⏳', 'ждём ответа'], blocked: ['🚧', 'заблокировано'], gap: ['🧰', 'нечем сделать'], external: ['👥', 'чужая работа'] };
+const dueText = (d) => new Date(`${d}T00:00`).toLocaleDateString('ru', { day: 'numeric', month: 'long', year: 'numeric' });
+
+function GoalCard({ g }) {
+  const c = g.counts || { accepted: 0, total: 0, blockers: 0, owner: 0 };
+  return html`<a class=${`card goal-card ${c.owner ? 'attn' : ''}`} href=${`#goal/${g.id}`}><h3>🎯 ${g.title}</h3>
+    ${g.doneCriterion ? html`<div class="small pre">${g.doneCriterion}</div>` : null}${g.dueDate ? html`<div class="small muted">срок: ${dueText(g.dueDate)}</div>` : null}
+    <div class="bar"><div style=${`width:${c.total ? Math.round((c.accepted / c.total) * 100) : 0}%`}></div></div>
+    <div class="small" style="margin-top:6px">принято ${c.accepted} из ${c.total} · блокеров ${c.blockers} · из них ждут тебя <b class=${c.owner ? 'bad' : ''}>${c.owner}</b></div></a>`;
+}
+const GoalStatus = ({ g }) => html`<label class="inline">Статус:<select value=${g.status} onChange=${(e) => act('PATCH', `/goals/${g.id}`, { status: e.currentTarget.value }).then(() => toast('Изменено'), () => {})}>${[['active', 'в работе'], ['achieved', 'достигнута'], ['dropped', 'снята']].map(([v, t]) => html`<option key=${v} value=${v}>${t}</option>`)}</select></label>`;
+
+function GoalForm() {
+  const f = { title: useDraft(''), crit: useDraft(''), due: useDraft('') }; const [open, setOpen] = useState(false);
+  return html`<details onToggle=${(e) => setOpen(e.currentTarget.open)} data-form=${open ? 'open' : null}><summary>Новая цель</summary><div class="card">
+    <${Field} label="Цель"><${TextInput} wide draft=${f.title} placeholder="Что должно получиться" /><//>
+    <${Field} label="Критерий готовности"><${TextArea} draft=${f.crit} placeholder="Критерий готовности: как понять, что цель достигнута" /><//>
+    <${Field} label="Срок"><input type="date" value=${f.due.value} onInput=${(e) => f.due.set(e.currentTarget.value)} /><//>
+    <p class="muted small" style="margin-top:8px">ПМ привяжет к цели её задачи и разложит их по трекам. С первой активной целью у ПМ появляется расписание «Виджеты целей».</p>
+    <div class="row" style="margin-top:10px"><${Act} cls="primary" path="/goals" body=${() => ({ projectId: P, title: f.title.value, doneCriterion: f.crit.value, dueDate: f.due.value || null })} ok="Цель заведена" then=${() => { f.title.reset(''); f.crit.reset(''); f.due.reset(''); }}>Завести цель<//></div></div></details>`;
+}
+
+function GoalPage({ arg }) {
+  const q = useQuery(`/goals/${encodeURIComponent(arg)}/widget`, { kinds: ['task', 'decision', 'message', 'goal', 'meta', 'checkpoint'], throttle: 1000 });
+  const [openRuns, setOpenRuns] = useState(new Set());
+  const W = q.data;
+  // a goal of another project switches the console to that project
+  useEffect(() => { if (W?.goal && W.goal.projectId !== P) chooseProject(W.goal.projectId); }, [W?.goal?.projectId]);
+  if (q.error?.status === 404) return html`<h1>Цель</h1><${Empty}>Такой цели нет.<//>`;
+  if (!W?.goal) return html`<h1>Цель</h1><${Loading} />`;
+  const g = W.goal; const c = W.counts;
+  const layoutBy = g.layoutBy ? `${agent(g.layoutBy)?.alias ?? (g.layoutBy === 'owner' ? 'владелец' : g.layoutBy)}, ${date(g.layoutAt)}` : 'по зависимостям задач';
+  const item = (x) => {
+    if (x.kind === 'task') return html`<${TaskLine} t=${x} />`;
+    if (x.kind === 'blocker') return html`<${BlockerBox} b=${x} />`;
+    const key = x.items[0].taskId; const open = openRuns.has(key);
+    const toggle = () => { const n = new Set(openRuns); if (open) n.delete(key); else n.add(key); setOpenRuns(n); };
+    return html`<button class="gw-line gw-accepted gw-run" title=${open ? 'Свернуть' : x.items.map((t) => t.title).join('\n')} onClick=${toggle}><span class="gw-icon">✓</span><span class="gw-label">${open ? `${x.count} принято, свернуть` : `${x.count}`}</span></button>${open ? x.items.map((t) => html`<${TaskLine} key=${t.taskId} t=${t} />`) : null}`;
+  };
+  return html`
+    <div class="row" style="margin-bottom:6px"><a href="#overview">← Обзор</a><span class="grow"></span><${GoalStatus} g=${g} /></div>
+    <h1>🎯 ${g.title}</h1>
+    <div class="row small" style="margin-bottom:12px"><${Chip} cls="ok">принято ${c.accepted} из ${c.total}<//><${Chip} cls=${c.blockers ? 'warn' : ''}>блокеров ${c.blockers}<//><${Chip} cls=${c.owner ? 'bad' : ''}>из них ждут тебя ${c.owner}<//><span class="muted">раскладка: ${layoutBy}</span></div>
+    <div class="gw">
+      <div class="gw-cap gw-start">Начало</div>
+      ${W.tracks.length ? html`<div class="gw-tracks">${W.tracks.map((tr, i) => html`<div class="gw-track" key=${i}>${tr.title ? html`<div class="gw-title">${tr.title}</div>` : null}${tr.items.map((x, j) => html`<div key=${x.taskId ?? x.id ?? `${x.kind}${j}`}>${item(x)}</div>`)}</div>`)}</div>` : html`<${Empty}>К цели пока не привязана ни одна задача.<//>`}
+      ${W.assembly.length ? html`<div class="gw-assembly"><div class="gw-title">Сборка</div>${W.assembly.map((x, i) => (x.kind === 'blocker' ? html`<${BlockerBox} key=${i} b=${x} />` : html`<div class="gw-asm" key=${x.taskId}><${TaskLine} t=${x} />${x.waits.length ? html`<div class="small muted">ждёт ${x.waits.join(', ')}</div>` : null}</div>`))}</div>` : null}
+      <div class="gw-cap gw-goal"><div class="gw-title">Цель</div><b>${g.title}</b>${g.doneCriterion ? html`<div class="small pre">${g.doneCriterion}</div>` : null}${g.dueDate ? html`<div class="small muted">срок: ${dueText(g.dueDate)}</div>` : null}</div>
+    </div>
+    <p class="small muted" style="margin-top:10px">${Object.values(STATE).map(([i, n]) => `${i} ${n}`).join(' · ')}<br />${Object.values(BLOCKER).map(([i, n]) => `${i} ${n}`).join(' · ')}</p>`;
+}
+
+/** One short line per task. Its full title and description: on the first tap (a phone has no hover), then the link. */
+function TaskLine({ t }) {
+  const [open, setOpen] = useState(false);
+  const [icon, name] = STATE[t.state];
+  const info = [t.title, `${name}${t.assignee ? ` · ${t.assignee}` : ''}`, t.paused ? `Пауза: ${t.paused}` : '', t.description].filter(Boolean).join('\n');
+  const line = html`<a class=${`gw-line gw-${t.state}`} href=${t.href} title=${info} onClick=${(e) => { if (!open) { e.preventDefault(); setOpen(true); } }}><span class="gw-icon" title=${name}>${icon}</span><span class="gw-label">${t.label}</span></a>`;
+  if (!open) return line;
+  return html`<div>${line}<div class="gw-pop small"><div class="pre">${info}</div><div class="row" style="margin-top:4px"><a href=${t.href}>Открыть задачу</a><button class="link" onClick=${() => setOpen(false)}>Скрыть</button></div></div></div>`;
+}
+
+/** What holds the work, with what the owner can do about it right here. */
+function BlockerBox({ b }) {
+  const [emoji, kind] = BLOCKER[b.type];
+  const [editing, setEditing] = useState(false);
+  const text = useDraft(b.text ?? ''); const reply = useDraft('');
+  const body = [];
+  if (b.type === 'decision') body.push(html`<div>${b.label}</div>`, b.note ? html`<div class="small muted">${b.note}</div>` : null, html`<a href=${b.href}>Открыть решение →</a>`);
+  if (b.type === 'approval') body.push(html`<div>→ ${b.to}</div>`, html`<div class="quote">${b.text}</div>`,
+    html`<div class="row"><${Act} cls="primary" path=${`/messages/${b.messageId}/approve`} body=${{}} ok="Отправлено">Одобрить<//><button onClick=${() => setEditing(!editing)}>Править</button>
+      <${Act} cls="danger" path=${`/messages/${b.messageId}/reject`} body=${() => { const r = window.prompt('Почему отклоняешь? Агент получит причину'); return r && r.trim() ? { reason: r.trim() } : false; }} ok="Отклонено">Отклонить<//></div>`,
+    editing ? html`<div data-form="open"><${TextArea} draft=${text} /><${Act} cls="primary" path=${`/messages/${b.messageId}/approve`} body=${() => ({ text: text.value })} ok="Отправлено">Отправить с правкой<//></div>` : null);
+  if (b.type === 'reply') {
+    body.push(html`<div><b>${b.who}</b>, с ${date(b.since)}</div>`, b.text ? html`<div class="quote">${b.text}</div>` : null, b.href ? html`<a href=${b.href}>Переписка →</a>` : null);
+    // only the console's own stand-in channel can be answered from here; a real person answers in their channel
+    if (b.canReply) body.push(html`<${TextArea} draft=${reply} placeholder=${`Ответ от имени: ${b.who}`} />`, html`<${Act} cls="primary" path="/sim/reply" body=${() => (reply.value.trim() ? { messageId: b.messageId, text: reply.value } : false)} ok="Ответ доставлен" then=${() => reply.reset('')}>Ответить<//>`);
+  }
+  if (b.type === 'blocked') body.push(html`<div>${b.note || 'причина не указана'}</div>`);
+  if (b.type === 'gap') body.push(html`<div>${b.label}</div>`, html`<div class="small">Не хватает: ${b.needed}</div>`, html`<${Act} path=${`/gaps/${b.gapId}/close`} body=${() => { const n = window.prompt('Что добавлено? Агенты это прочитают (можно пусто)'); return n === null ? false : { note: n.trim() || undefined }; }} ok="Закрыто">Добавил, закрыть<//>`);
+  if (b.type === 'external') body.push(html`<div class="gw-ext"><b>${b.who}</b>: ${b.label}</div>`, b.note ? html`<div class="small muted">${b.note}</div>` : null);
+  return html`<${Card} k=${`blk:${b.type}:${b.messageId ?? b.decisionId ?? b.gapId ?? b.id ?? b.label}`} value=${b} cls=${`gw-blk gw-b-${b.type}${b.owner ? ' gw-owner' : ''}${b.done ? ' gw-done' : ''}`} render=${() => html`
+    <div class="gw-blk-head"><span aria-hidden="true">${emoji}</span> ${b.type === 'external' && b.done ? 'сделано' : b.type === 'decision' && !b.owner ? 'ждёт решения' : kind}${b.owner ? html`<${Chip} cls="bad">ждёт тебя<//>` : null}</div>${body}`} />`;
+}
+
+// ------------------------------------------------------------------ decisions
 function deciderName(d, who) {
   if (!who) return '—';
   if (who.kind === 'self') return `сам ${agent(d.agentId)?.alias ?? 'агент'}`;
@@ -84,762 +400,580 @@ function deciderName(d, who) {
   return 'владелец';
 }
 const optionLabel = (d, key) => { const o = d.options.find((x) => x.key === key); return o ? `${o.key}: ${o.label}` : key; };
-const section = (title, count, ...kids) => [h('h2', {}, title, count != null ? h('span', { class: 'count' }, count) : null), ...kids];
-const empty = (text) => h('div', { class: 'empty' }, text);
-const field = (label, control) => h('div', {}, h('label', {}, label), control);
-// a field the owner works with holds the page still: typing, clicking into it, dragging its corner, selecting or
-// scrolling its text. The size he gave a text box is kept across redraws (by its text), so a long draft stays open.
-const sizes = new Map();
-const watch = (el) => {
-  const hold = () => { dirty = true; };
-  for (const ev of ['input', 'focus', 'pointerdown', 'wheel', 'touchstart']) el.addEventListener(ev, hold, { passive: true });
-  if (el.tagName === 'TEXTAREA') {
-    const key = `${route}|${el.placeholder}|${el.value.slice(0, 300)}`;
-    const size = sizes.get(key); if (size) { el.style.height = size.h; if (size.w) el.style.width = size.w; }
-    const keep = () => { if (el.style.height || el.style.width) sizes.set(key, { h: el.style.height, w: el.style.width }); };
-    el.addEventListener('pointerup', keep); el.addEventListener('mouseup', keep);
-    new ResizeObserver(() => { if (el.isConnected && el.offsetHeight) keep(); }).observe(el);
-  }
-  return el;
-};
+const modeOf = (d) => (d.status === 'candidate' ? 'classify' : d.status === 'awaiting' ? 'await' : d.status === 'resolved' && d.needsReview && !d.reviewed ? 'review' : 'history');
+const reviewOpen = new Set();   // decisions taken without the owner that he unfolded: they stay open across refreshes
 
-function attention() {
-  if (!S.projectId) return { decisions: 0, messages: 0 };
-  const d = S.decisions.filter((x) => x.status === 'candidate' || (x.status === 'awaiting' && x.decider?.kind === 'owner') || (x.needsReview && !x.reviewed && x.status === 'resolved')).length;
-  const m = S.messages.filter((x) => x.status === 'pending_approval').length + S.contacts.filter((x) => x.status === 'pending').length;
-  return { decisions: d, messages: m };
+function Decisions() {
+  const open = useQuery(pq('/decisions', 'section=open'), { kinds: ['decision', 'task', 'meta'], match: inProject(P) });
+  const items = open.data?.items;
+  if (!items) return html`<h1>Решения</h1><${Loading} />`;
+  const cand = items.filter((d) => d.status === 'candidate'); const awaiting = items.filter((d) => d.status === 'awaiting'); const review = items.filter((d) => modeOf(d) === 'review');
+  return html`<h1>Решения</h1>
+    <${Section} title="Классифицировать" count=${cand.length}><${DecisionList} items=${cand} mode="classify" empty="Новых кандидатов нет." /><//>
+    <${Section} title="Ждут решающего" count=${awaiting.length}><${DecisionList} items=${awaiting} mode="await" empty="Нет." /><//>
+    <${Section} title="Приняты без тебя, посмотри" count=${review.length}><${DecisionList} items=${review} mode="review" empty="Нет." /><//>
+    <${Paged} title="История" url=${pq('/decisions', 'section=history')} kinds=${['decision']} entity=${DECISION} empty="Пока пусто." render=${(d) => html`<${DecisionBody} d=${d} mode="history" />`} />`;
+}
+const DECISION = { kind: 'decision', url: (id) => `/decisions/${id}` };
+/** Decisions of a section: each read again by itself when it changes; a card keeps the mode of its section until it leaves it. */
+function DecisionList({ items, mode, empty }) {
+  return html`<${Cards} items=${items} empty=${empty} entity=${DECISION} cls=${mode === 'history' ? 'card' : 'card attn'} render=${(d) => html`<${DecisionBody} d=${d} mode=${mode} />`} />`;
 }
 
-// ------------------------------------------------------------------ shell
-const PAGES = [['overview', 'Обзор'], ['inbox', 'Поручения'], ['decisions', 'Решения'], ['messages', 'Сообщения'], ['tasks', 'Задачи'], ['team', 'Команда'], ['style', 'Стиль общения'], ['autonomy', 'Автономия'], ['knowledge', 'Знания'], ['feed', 'Лента'], ['world', 'Внешний мир']];
-
-function render() {
-  if (!S) return;   // a hash change before the first state read: the read draws the page
-  const att = attention();
-  $('#nav').replaceChildren(h('div', { class: 'brand' }, 'aya'), ...PAGES.map(([id, title]) => h('a', { href: `#${id}`, class: route === id ? 'on' : '' }, title, att[id] ? h('span', { class: 'badge' }, att[id]) : null)));
-  const p = S.projects.find((x) => x.id === S.projectId);
-  $('#top').replaceChildren(
-    S.projects.length ? h('select', { onchange: (e) => { chooseProject(e.target.value); if (routeArg) location.hash = '#overview'; load(true); } }, S.projects.map((x) => h('option', { value: x.id, selected: x.id === S.projectId }, x.name))) : h('span', { class: 'muted' }, 'Проектов пока нет'),
-    p ? h('span', { class: `chip ${p.status === 'active' ? 'ok' : 'warn'}` }, p.status === 'active' ? 'идёт' : 'на паузе') : null,
-    p ? h('button', { onclick: () => act('PATCH', `/projects/${p.id}`, { status: p.status === 'active' ? 'paused' : 'active' }) }, p.status === 'active' ? 'Пауза' : 'Возобновить') : null,
-    h('span', { class: 'spacer' }),
-    p ? h('label', { class: 'inline' }, 'Сливает:', h('select', { onchange: (e) => act('PATCH', `/projects/${p.id}`, { mergeBy: e.target.value }, 'Изменено') }, h('option', { value: 'owner', selected: p.mergeBy === 'owner' }, 'я сам'), h('option', { value: 'techlead', selected: p.mergeBy === 'techlead' }, 'техлид'))) : null,
-    p ? h('label', { class: 'inline', title: 'Кто принимает готовую работу. Люди: ПМ передаёт пакет тестировщикам. Сама команда: работе исполнителя хватает его фазы тестов, а то, что разработчик сделал сам, проверяет агент-тестировщик' }, 'Приёмка:', h('select', { onchange: (e) => act('PATCH', `/projects/${p.id}`, { acceptance: e.target.value }, 'Изменено') }, [['people', 'люди'], ['executor', 'сама команда']].map(([v, t]) => h('option', { value: v, selected: p.acceptance === v }, t)))) : null,
-    p ? h('label', { class: 'inline', title: 'Как сливается PR, который разработчик открыл сам, без исполнителя' }, 'Способ слияния:', h('select', { onchange: (e) => act('PATCH', `/projects/${p.id}`, { mergeMethod: e.target.value }, 'Изменено') }, [['rebase', 'rebase'], ['squash', 'squash'], ['merge', 'merge']].map(([v, t]) => h('option', { value: v, selected: p.mergeMethod === v }, t)))) : null,
-    p ? h('label', { class: 'inline', title: 'Что шлюз ставит перед сообщением агента человеку и перед комментарием в трекере' }, 'Подпись:', h('select', { onchange: (e) => act('PATCH', `/projects/${p.id}`, { signature: e.target.value }, 'Изменено') }, [['full', 'имя и роль'], ['role', 'только роль'], ['none', 'без подписи']].map(([v, t]) => h('option', { value: v, selected: p.signature === v }, t)))) : null,
-    p ? h('button', { onclick: () => act('POST', '/sync', {}, 'Сверено с исполнителем') }, 'Сверить с исполнителем') : null,
-    h('button', { onclick: () => { route = 'new'; render(); } }, 'Новый проект'),
-  );
-  const page = $('#page');
-  const view = route === 'new' || !S.projectId ? newProject : (VIEWS[route] || VIEWS.overview);
-  page.replaceChildren(...[view()].flat(Infinity).filter(Boolean));
-}
-
-window.addEventListener('hashchange', () => { [route, routeArg] = parseRoute(); dirty = false; render(); if (route === 'feed') loadFeed(); if (route === 'inbox') loadRequests(); if (route === 'goal') loadWidget().then(() => { if (route === 'goal') render(); }); });
-
-/** The widget of the goal in the address; a goal of another project switches the console to that project. */
-async function loadWidget() {
-  // a goal that is not there (a stale link) must not stop the rest of the page from loading
-  try { W = await api('GET', `/goals/${routeArg}/widget`); } catch { W = { missing: routeArg }; return; }
-  if (S && W.goal.projectId !== S.projectId) { chooseProject(W.goal.projectId); S = await api('GET', `/state?project=${W.goal.projectId}`); }
-}
-
-// ------------------------------------------------------------------ pages
-function newProject() {
-  const f = { name: h('input', { type: 'text', class: 'wide', placeholder: 'Название' }), goal: h('textarea', { placeholder: 'Цель проекта: что должно получиться' }), repo: h('input', { type: 'text', class: 'wide', placeholder: '/путь/к/локальному/клону' }), exec: h('select', {}, h('option', { value: 'sdlc' }, 'sdlc')), pipe: h('input', { type: 'text', placeholder: 'по умолчанию' }), tracker: h('input', { type: 'text', placeholder: 'например DEMO' }), budget: h('input', { type: 'number', placeholder: 'без лимита', min: '1' }) };
-  Object.values(f).forEach(watch);
-  return [h('h1', {}, 'Новый проект'), h('div', { class: 'card' },
-    field('Название', f.name), field('Цель', f.goal), field('Репозиторий (локальный путь)', f.repo),
-    h('div', { class: 'row' }, field('Исполнитель', f.exec), field('Пайплайн исполнителя', f.pipe), field('Проект в трекере', f.tracker), field('Бюджет агентов, $', f.budget)),
-    h('p', { class: 'muted small', style: 'margin-top:10px' }, 'Команда создаётся сразу: ПМ, техлид, архитектор и два разработчика. ПМ начнёт с разбора цели на задачи.'),
-    h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'primary', onclick: async () => {
-      const p = await api('POST', '/projects', { name: f.name.value, goal: f.goal.value, repoPath: f.repo.value || null, executor: f.exec.value, pipeline: f.pipe.value || null, trackerProject: f.tracker.value || null, budgetUsd: f.budget.value ? Number(f.budget.value) : null });
-      chooseProject(p.id); dirty = false; location.hash = '#overview'; route = 'overview'; await load(true);
-    } }, 'Создать и запустить'), S.projectId ? h('button', { onclick: () => { route = 'overview'; render(); } }, 'Отмена') : null),
-  )];
-}
-
-const VIEWS = {
-  overview() {
-    const m = S.metrics; const att = attention(); const p = S.projects.find((x) => x.id === S.projectId);
-    const byStatus = {}; for (const t of S.tasks) byStatus[t.status] = (byStatus[t.status] || 0) + 1;
-    const stat = (n, l, href) => h(href ? 'a' : 'div', { class: 'card stat', href, style: href ? 'text-decoration:none;color:inherit' : null }, h('div', { class: 'n' }, n), h('div', { class: 'l' }, l));
-    const goals = (S.goals || []).filter((g) => g.status === 'active');
-    return [
-      h('h1', {}, p.name), h('p', { class: 'muted pre' }, p.goal),
-      ...section('Требует твоего внимания', null, h('div', { class: 'grid' },
-        stat(att.decisions, 'решений ждут тебя', '#decisions'), stat(att.messages, 'сообщений и контактов на одобрение', '#messages'),
-        stat(S.tasks.filter((t) => t.status === 'blocked').length, 'задач заблокировано', '#tasks'), stat(S.checkpoints.filter((c) => c.status === 'open' || c.status === 'proposed').length, 'чекпоинтов исполнителя в работе'))),
-      ...section('Цели', goals.length, goals.length ? h('div', { class: 'grid wide' }, goals.map(goalCard)) : h('div', { class: 'muted small' }, 'Активных целей нет. Завести цель можно на странице «Задачи».')),
-      ...section('Задачи', S.tasks.length, h('div', { class: 'row' }, Object.keys(STATUS_RU).filter((s) => byStatus[s]).map((s) => h('span', { class: `chip ${STATUS_CHIP[s] || ''}` }, `${STATUS_RU[s]}: ${byStatus[s]}`)), !S.tasks.length ? empty('ПМ ещё не завёл задачи.') : null)),
-      ...section('Репозитории', p.repos.length, projectRepos(p)),
-      ...section('Интеграционные ветки', null, integrationBranches(p)),
-      ...section('Каналы для ответов', null, writeChannels(p)),
-      ...section('Канал ревью', null, reviewChannel(p)),
-      ...section('Изоляция и бот проекта', null, projectPrivacy(p)),
-      ...section('Память проекта', null, projectMemory(p)),
-      ...section('Общая память', null, globalMemory()),
-      ...section('Команда', null, h('div', { class: 'row' }, S.agents.map((a) => h('span', { class: 'chip' }, h('span', { class: `dot ${a.running ? 'working' : a.status === 'paused' ? 'paused' : ''}` }), ` ${a.alias} · ${role(a.roleId).title}${a.queued.length ? ` (в очереди ${a.queued.length})` : ''}`)))),
-      ...section('Метрики', null, h('div', { class: 'grid' },
-        stat(pct(m.selfAssessmentMatch), 'самооценка агентов совпала с твоей'), stat(pct(m.recommendationMatch), 'рекомендаций агентов принято'),
-        stat(m.misses, 'пропусков: автономное решение, которое ты отменил'), stat(m.decisions.autonomous, 'решений принято автономно'),
-        stat(m.expertRequests, 'обращений к экспертам'), stat(m.ownerActions, 'твоих действий'), stat(`$${m.spentUsd.toFixed(2)}`, 'расход агентов'))),
-    ];
-  },
-
-  decisions() {
-    const cand = S.decisions.filter((d) => d.status === 'candidate');
-    const awaiting = S.decisions.filter((d) => d.status === 'awaiting');
-    const review = S.decisions.filter((d) => d.status === 'resolved' && d.needsReview && !d.reviewed);
-    const history = S.decisions.filter((d) => (d.status === 'resolved' && !(d.needsReview && !d.reviewed)) || d.status === 'cancelled');
-    return [h('h1', {}, 'Решения'),
-      ...section('Классифицировать', cand.length, cand.length ? cand.map((d) => decisionCard(d, 'classify')) : empty('Новых кандидатов нет.')),
-      ...section('Ждут решающего', awaiting.length, awaiting.length ? awaiting.map((d) => decisionCard(d, 'await')) : empty('Нет.')),
-      ...section('Приняты без тебя, посмотри', review.length, review.length ? review.map((d) => decisionCard(d, 'review')) : empty('Нет.')),
-      ...section('История', history.length, history.length ? history.map((d) => decisionCard(d, 'history')) : empty('Пока пусто.')),
-    ];
-  },
-
-  messages() {
-    const contacts = S.contacts.filter((c) => c.status === 'pending');
-    const pend = S.messages.filter((m) => m.status === 'pending_approval');
-    const blocked = S.messages.filter((m) => m.status === 'blocked' || m.status === 'rejected');
-    const rest = S.messages.filter((m) => ['sent', 'received', 'pending_contact'].includes(m.status));
-    const kinds = Object.keys(KIND_RU);
-    return [h('h1', {}, 'Сообщения'),
-      ...section('Запросы контактов', contacts.length, contacts.length ? contacts.map((c) => h('div', { class: 'card attn row' },
-        h('div', { class: 'grow' }, h('b', {}, agentName(c.agentId)), ' хочет писать: ', h('b', {}, persona(c.personaId)?.name), h('span', { class: 'muted' }, ` (${persona(c.personaId)?.title || 'без должности'})`)),
-        h('button', { class: 'primary', onclick: () => act('POST', '/contacts', { agentId: c.agentId, personaId: c.personaId, status: 'approved' }, 'Контакт утверждён') }, 'Утвердить'),
-        h('button', { class: 'danger', onclick: () => act('POST', '/contacts', { agentId: c.agentId, personaId: c.personaId, status: 'denied' }) }, 'Отклонить'))) : empty('Нет.')),
-      ...section('Ждут одобрения', pend.length, pend.length ? pend.map(approvalCard) : empty('Нет.')),
-      ...section('Остановлены или отклонены', blocked.length, blocked.length ? blocked.slice(0, 20).map((m) => h('div', { class: 'card' }, msgHead(m), h('div', { class: 'quote' }, m.draftText), m.violations.length ? h('div', { class: 'chip bad' }, m.violations.join('; ')) : null, m.rejectReason ? h('div', { class: 'chip bad' }, `Причина: ${m.rejectReason}`) : null)) : empty('Нет.')),
-      ...section('Переписка', rest.length, rest.length ? rest.slice(0, 60).map((m) => h('div', { class: 'card' }, msgHead(m), h('div', { class: `quote ${m.direction === 'in' ? 'in' : ''}` }, m.finalText || m.draftText))) : empty('Пока пусто.')),
-      ...section('Когда нужно твоё одобрение', null, h('div', { class: 'card scroll' }, h('table', {}, h('tr', {}, h('th', {}, 'Вид сообщения'), h('th', {}, 'Отправлено'), h('th', {}, 'Без твоих правок'), h('th', {}, 'Одобрение')),
-        kinds.map((k) => { const st = S.messageStats.find((x) => x.kind === k); const rule = S.approvalRules.find((r) => r.kind === k && r.personaId === '*'); const req = rule ? rule.requireApproval : k !== 'read';
-          return h('tr', {}, h('td', {}, KIND_RU[k]), h('td', {}, st?.sent ?? 0), h('td', {}, pct(st?.unedited)), h('td', {}, h('label', { class: 'inline' }, h('input', { type: 'checkbox', checked: req, onchange: (e) => act('POST', '/approval-rules', { kind: k, requireApproval: e.target.checked }) }), 'обязательно'))); })))),
-    ];
-  },
-
-  tasks() {
-    const roots = S.tasks.filter((t) => !t.parentId || !task(t.parentId));
-    const f = { title: watch(h('input', { type: 'text', class: 'wide', placeholder: 'Заголовок' })), desc: watch(h('textarea', { placeholder: 'Описание' })) };
-    return [h('h1', {}, 'Задачи'),
-      roots.length ? roots.map((t) => taskNode(t)) : empty('Задач пока нет.'),
-      h('details', {}, h('summary', {}, 'Добавить задачу самому'), h('div', { class: 'card' }, field('Заголовок', f.title), field('Описание', f.desc),
-        h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'primary', onclick: () => act('POST', '/tasks', { projectId: S.projectId, title: f.title.value, description: f.desc.value }, 'Задача создана') }, 'Создать')))),
-      ...section('Цели', (S.goals || []).length, (S.goals || []).map((g) => h('div', { class: 'card row' }, h('a', { class: 'grow', href: `#goal/${g.id}` }, '🎯 ', g.title), g.dueDate ? h('span', { class: 'muted small' }, `срок: ${dueText(g.dueDate)}`) : null,
-        h('span', { class: 'chip' }, `принято ${g.counts?.accepted ?? 0} из ${g.counts?.total ?? 0}`), goalStatus(g))), goalForm()),
-      ...section('Пакеты для тестировщиков', S.packages.length, S.packages.length ? S.packages.map((p) => h('div', { class: 'card' }, h('b', {}, p.title), ' ', h('span', { class: `chip ${p.status === 'passed' ? 'ok' : p.status === 'failed' ? 'bad' : 'warn'}` }, { open: 'собирается', sent: 'у тестировщиков', passed: 'принят', failed: 'найдены дефекты' }[p.status]), h('div', { class: 'small muted' }, p.taskIds.map((id) => task(id)?.title ?? id).join(' · ')), p.notes ? h('div', { class: 'pre small' }, p.notes) : null)) : empty('Нет.')),
-    ];
-  },
-
-  team() {
-    const tree = (boss, depth) => S.agents.filter((a) => (a.reportsTo || null) === boss).map((a) => [agentCard(a, depth), tree(a.id, depth + 1)]);
-    return [h('h1', {}, 'Команда'), ...section('Агенты', S.agents.length, h('p', { class: 'muted small' }, 'Вложенность показывает подчинение. Наверху владелец.'), tree(null, 0)),
-      h('details', {}, h('summary', {}, 'Добавить агента'), agentForm()),
-      ...section('Роли', S.roles.length, h('p', { class: 'muted small' }, 'Роль общая для всех проектов: её текст и память получает каждый агент этой роли.'), S.roles.map(roleCard), h('details', {}, h('summary', {}, 'Добавить роль'), roleForm())),
-      ...section('Ключи', null, secretsCard()),
-      ...section('Расписания', S.schedules.length, h('p', { class: 'muted small' }, 'Агент спит, пока его не разбудит событие. Расписание будит его по часам с твоим поручением. Время местное для машины, где работает сервис.'), S.schedules.map(scheduleCard), h('details', {}, h('summary', {}, 'Добавить расписание'), scheduleForm())),
-      ...section('Люди', S.personas.length, S.personas.map(personaCard), h('details', {}, h('summary', {}, 'Добавить человека'), personaForm(null)))];
-  },
-
-  style() {
-    const f = { text: watch(h('textarea', { placeholder: 'Например: без вступлений и благодарностей, сразу вопрос' })), scope: h('select', {}, Object.entries(SCOPE_RU).map(([k, v]) => h('option', { value: k }, v))), who: h('select', {}) };
-    const fill = () => { const s = f.scope.value; f.who.replaceChildren(...(s === 'role' ? S.roles.map((r) => h('option', { value: r.id }, r.title)) : s === 'persona' ? S.personas.filter((p) => !p.isOwner).map((p) => h('option', { value: p.id }, p.name)) : [])); f.who.hidden = s === 'all'; };
-    f.scope.addEventListener('change', fill); fill();
-    const groups = { all: [], role: [], persona: [] }; for (const l of S.lessons) groups[l.scope].push(l);
-    const who = (l) => (l.scope === 'role' ? role(l.scopeId)?.title : l.scope === 'persona' ? persona(l.scopeId)?.name : '');
-    return [h('h1', {}, 'Стиль общения'), h('p', { class: 'muted' }, 'Правила, по которым агенты пишут людям. Они подставляются при составлении каждого сообщения, поэтому действуют сразу. Уроки появляются и из твоих правок при одобрении.'),
-      h('div', { class: 'card' }, field('Новое правило', f.text), h('div', { class: 'row', style: 'margin-top:8px' }, 'Действует на:', f.scope, f.who, h('button', { class: 'primary', onclick: () => act('POST', '/lessons', { scope: f.scope.value, scopeId: f.scope.value === 'all' ? null : f.who.value, text: f.text.value }, 'Правило добавлено') }, 'Добавить'))),
-      ...Object.entries(groups).map(([sc, list]) => section(`Охват: ${SCOPE_RU[sc]}`, list.length, list.length ? list.map((l) => { const t = watch(h('textarea', { value: l.text }));
-        return h('div', { class: 'card', style: l.active ? null : 'opacity:.55' }, h('div', { class: 'row' }, who(l) ? h('span', { class: 'chip acc' }, who(l)) : null, h('span', { class: 'chip' }, { edit: 'из твоей правки', rule: 'правило', reject: 'из отклонения' }[l.source]), h('span', { class: 'muted small' }, date(l.createdAt))), t,
-          l.before ? h('details', {}, h('summary', {}, 'Пример: было и стало'), h('div', { class: 'quote before' }, l.before), l.after ? h('div', { class: 'quote after' }, l.after) : null) : null,
-          h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { onclick: () => act('PATCH', `/lessons/${l.id}`, { text: t.value }, 'Сохранено') }, 'Сохранить текст'), h('button', { onclick: () => act('PATCH', `/lessons/${l.id}`, { active: !l.active }) }, l.active ? 'Выключить' : 'Включить'))); }) : empty('Нет.'))),
-    ];
-  },
-
-  autonomy() {
-    const classes = Object.keys(S.classes);
-    const lvl = (roleId, k) => S.autonomyLevels.find((x) => x.roleId === roleId && x.klass === k)?.level ?? 1;
-    const st = (roleId, k) => S.autonomy.find((x) => x.roleId === roleId && x.klass === k);
-    const own = (roleId, k) => (S.projectAutonomy || []).find((x) => x.roleId === roleId && x.klass === k)?.level ?? null;
-    const here = S.projects?.find((p) => p.id === S.projectId)?.name ?? 'этом проекте';
-    return [h('h1', {}, 'Автономия'),
-      h('p', { class: 'muted' }, 'Ступень 1: всё классифицируешь ты. Ступень 2: агент решает сам, ты видишь решение и можешь отменить. Ступень 3: полная автономия с выборочной проверкой. Необратимые решения всегда идут к тебе, на любой ступени.'),
-      h('p', { class: 'muted' }, `Общая ступень действует во всех проектах. Для проекта «${here}» можно задать свою: она важнее общей.`),
-      S.roles.map((r) => h('div', { class: 'card scroll' }, h('h3', {}, r.title), h('table', {}, h('tr', {}, h('th', {}, 'Класс решений'), h('th', {}, 'Ты классифицировал'), h('th', {}, 'Самооценка совпала'), h('th', {}, 'Рекомендация принята'), h('th', {}, 'Отменено тобой'), h('th', {}, 'Общая ступень'), h('th', {}, `В проекте «${here}»`)),
-        classes.map((k) => { const s = st(r.id, k);
-          return h('tr', {}, h('td', {}, S.classes[k]), h('td', {}, s?.classified ?? 0), h('td', {}, s?.classified ? `${s.matched} из ${s.classified}` : '—'), h('td', {}, s?.resolved ? `${s.recommended} из ${s.resolved}` : '—'), h('td', {}, s?.overridden ?? 0),
-            h('td', {}, h('select', { onchange: (e) => act('POST', '/autonomy', { roleId: r.id, klass: k, level: Number(e.target.value) }, 'Ступень изменена') }, [1, 2, 3].map((n) => h('option', { value: n, selected: lvl(r.id, k) === n }, n)))),
-            h('td', {}, h('select', { onchange: (e) => act('POST', '/autonomy', { roleId: r.id, klass: k, level: e.target.value ? Number(e.target.value) : null, projectId: S.projectId }, 'Ступень проекта изменена') }, [['', 'как общая'], [1, '1'], [2, '2'], [3, '3']].map(([v, t]) => h('option', { value: v, selected: (own(r.id, k) ?? '') === v }, t))))); })))),
-    ];
-  },
-
-  inbox() {
-    if (!REQ) return [h('h1', {}, 'Поручения'), empty('Загружаю…')];
-    const L = { queued: ['в очереди', ''], running: ['в работе', 'acc'], done: ['есть ответ', 'ok'], failed: ['сбой', 'bad'], aborted: ['прервано', 'warn'] };
-    const KIND = { decision: 'решение', message: 'сообщение на одобрение', contact: 'контакт на утверждение', merge: 'слияние', person: 'карточка человека' };
-    const all = REQ.assignments; const shown = reqProject ? all.filter((x) => x.projectId === reqProject) : all;
-    const projects = [...new Map(all.map((x) => [x.projectId, x.project])).entries()];
-    const stat = (n, l, attn) => h('div', { class: `card stat ${attn ? 'attn' : ''}` }, h('div', { class: 'n' }, n), h('div', { class: 'l' }, l));
-    const go = (w) => { chooseProject(w.projectId); location.hash = `#${w.page}`; load(true); };
-    const row = (x) => { const [label, chip] = L[x.status] || [x.status, '']; const ask = x.text.replace(/^\s*(Задача от владельца|Ответ владельца|Решение владельца)[^.:]*[.:]\s*/, '');
-          const gist = (x.answer.split('\n').map((l) => l.replace(/^[#>*\-\s]+/, '').replace(/[*`]/g, '').trim()).find((l) => l.length > 20) || '').slice(0, 220);
-          const d = h('details', { class: 'card', open: reqOpen.has(x.id) }, h('summary', { style: 'cursor:pointer' }, h('button', { style: 'float:right;margin-left:8px', title: x.pinned ? 'Убрать из закреплённых' : 'Держать наверху, чтобы не уходило в историю', onclick: (e) => { e.preventDefault(); e.stopPropagation(); actHere('POST', `/assignments/${x.id}/pin`, { pinned: !x.pinned }, x.pinned ? 'Откреплено' : 'Закреплено'); } }, x.pinned ? 'Открепить' : 'Закрепить'), h('span', { class: `chip ${chip}` }, label), ' ', h('span', { class: 'chip acc' }, x.project), ' ', h('b', {}, x.agent), h('span', { class: 'muted small' }, ` ${x.role} · ${new Date(x.createdAt).toLocaleString('ru')}${x.answeredAt ? ` → ${time(x.answeredAt)}` : ''}${x.costUsd ? ` · $${x.costUsd.toFixed(2)}` : ''}`),
-              h('div', { style: 'margin-top:6px' }, ask.length > 200 ? `${ask.slice(0, 200)}…` : ask), gist ? h('div', { class: 'muted small', style: 'margin-top:4px' }, `→ ${gist}`) : null),
-            h('div', { class: 'quote small pre' }, x.text), x.error ? h('div', { class: 'chip bad' }, x.error.slice(0, 300)) : null, x.answer ? md(x.answer) : empty('Ответа ещё нет.'));
-          d.addEventListener('toggle', () => { if (d.open) reqOpen.add(x.id); else reqOpen.delete(x.id); });
-          return d; };
-    const pinned = shown.filter((x) => x.pinned);
-    return [h('h1', {}, 'Поручения'),
-      h('p', { class: 'muted' }, 'Всё, что ты поручил агентам во всех проектах, и что они ответили. Строка раскрывается в полный ответ. Сверху то, что стоит, пока ты не решишь.'),
-      h('div', { class: 'grid' }, stat(all.length, 'поручений всего'), stat(all.filter((x) => x.status === 'done').length, 'с ответом'), stat(all.filter((x) => x.status === 'running' || x.status === 'queued').length, 'в работе'),
-        stat(REQ.waiting.length, 'ждёт тебя', REQ.waiting.length > 0), stat(REQ.gaps.length, 'нечем сделать', REQ.gaps.length > 0), stat(`$${all.reduce((n, x) => n + (x.costUsd || 0), 0).toFixed(2)}`, 'стоили ответы')),
-      ...(REQ.waiting.length ? section('Ждёт тебя', REQ.waiting.length, REQ.waiting.map((w) => waitingCard(w, KIND, go))) : []),
-      ...(REQ.reports.length ? section('Команда сообщает', REQ.reports.length, h('details', { open: true }, h('summary', {}, `Последнее: ${new Date(REQ.reports[0].at).toLocaleString('ru')}`),
-        REQ.reports.map((r) => h('div', { class: 'card' }, h('div', { class: 'row' }, h('span', { class: 'chip acc' }, r.project), h('b', {}, r.agent), h('span', { class: 'muted small' }, new Date(r.at).toLocaleString('ru')), h('span', { class: 'grow' }), h('button', { title: 'Убрать из списка: разобрано или больше не нужно', onclick: () => actHere('POST', `/reports/${r.id}/settle`, {}, 'Снято') }, 'Разобрано')), h('div', { class: 'pre', style: 'margin-top:6px' }, r.text))))) : []),
-      ...(REQ.gaps.length ? section('Команде нечем это сделать', REQ.gaps.length, h('p', { class: 'muted small' }, 'Здесь не вопросы к тебе, а то, чего не хватает самой aya: инструмента, параметра или доступа. Когда это добавлено, закрой запись: агентов разбудят, и работа продолжится.'),
-        REQ.gaps.map((g) => { const note = watch(h('input', { type: 'text', class: 'wide', placeholder: 'Что изменилось (агенты это прочитают)' }));
-          return h('div', { class: 'card attn' }, h('div', { class: 'row' }, h('span', { class: 'chip acc' }, g.project), h('span', { class: 'muted small' }, `${g.agent} · ${new Date(g.createdAt).toLocaleString('ru')}`)),
-            h('div', { style: 'margin-top:6px' }, h('b', {}, g.what)), h('div', { class: 'small' }, `Не хватает: ${g.needed}`), g.task ? h('div', { class: 'small muted' }, `Задача: ${g.task}`) : null,
-            h('div', { class: 'row', style: 'margin-top:8px' }, h('div', { class: 'grow' }, note), h('button', { onclick: () => actHere('POST', `/gaps/${g.id}/close`, { note: note.value || undefined }, 'Закрыто, агенты разбужены') }, 'Закрыть'))); })) : []),
-      ...(REQ.atExecutor.length ? section('Сейчас у исполнителя', REQ.atExecutor.length, REQ.atExecutor.map((t) => h('div', { class: 'card row' }, h('span', { class: 'chip acc' }, t.project), h('span', { class: 'chip' }, t.executorStatus || ''), h('span', { class: 'grow' }, t.title), t.executorUrl ? h('a', { href: t.executorUrl, target: '_blank', rel: 'noopener' }, 'Открыть в sdlc') : null))) : []),
-      ...(pinned.length ? section('Закреплённые', pinned.length, pinned.map(row)) : []),
-      ...section('Поручения и ответы', shown.length - pinned.length,
-        h('div', { class: 'row' }, [['', `Все (${all.length})`], ...projects.map(([id, name]) => [id, `${name} (${all.filter((x) => x.projectId === id).length})`])].map(([id, label]) => h('button', { class: id === reqProject ? 'primary' : '', onclick: () => { reqProject = id; render(); } }, label))),
-        shown.filter((x) => !x.pinned).length ? shown.filter((x) => !x.pinned).map(row) : empty(shown.length ? 'Остальных нет: всё закреплено.' : 'Поручений пока не было. Написать агенту можно на странице «Команда».')),
-    ];
-  },
-
-  knowledge() {
-    const L = S.learning; const active = S.knowledge.filter((k) => k.status === 'active'); const reverted = S.knowledge.filter((k) => k.status === 'reverted');
-    const file = h('input', { type: 'file', accept: 'application/json,.json' });
-    const exportSetup = async () => { const data = await api('GET', '/setup/export'); const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })), download: `aya-setup-${new Date().toISOString().slice(0, 10)}.json` }); document.body.append(a); a.click(); a.remove(); };
-    const importSetup = async () => { const f = file.files[0]; if (!f) return toast('Выбери файл настроек'); let data; try { data = JSON.parse(await f.text()); } catch { return toast('Это не JSON'); } const n = await api('POST', '/setup/import', data); toast(`Перенесено: ${Object.entries(n).filter(([, v]) => v).map(([k, v]) => `${k} ${v}`).join(', ') || 'нового не было'}`); await load(true); };
-    return [h('h1', {}, 'Знания'),
-      h('p', { class: 'muted' }, 'Раз в час aya читает твою новую обратную связь во всех проектах: отклонённые и поправленные сообщения, заметки агентам, изменённые решения. То, что не зависит от проекта, она записывает сюда сама: для всех агентов или для одной роли. Одобрять не нужно. Если выучено не то, отмени и назови причину: причина учитывается при следующем разборе.'),
-      h('div', { class: 'card row' }, h('span', { class: 'grow small muted' }, L.lastRunAt ? `Последний разбор: ${new Date(L.lastRunAt).toLocaleString('ru')} — ${L.lastResult || ''}` : 'Разбора ещё не было.'),
-        h('button', { disabled: !L.canLearn, onclick: async () => { toast('Разбираю обратную связь…'); const r = await api('POST', '/knowledge/learn', {}); toast(`Прочитано замечаний: ${r.read}, записано правил: ${r.added}`); await load(true); } }, 'Разобрать сейчас')),
-      ...section('Выучено', active.length, active.length ? active.map(knowledgeCard) : empty('Пока ничего не выучено.')),
-      ...section('Отменено тобой', reverted.length, reverted.length ? reverted.map(knowledgeCard) : empty('Нет.')),
-      ...section('Перенос на другую машину', null, h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'В файл попадает то, чему ты научил команду и что не привязано к проекту: общая память, память и тексты ролей, выученные правила, уроки стиля, ступени автономии. Урок стиля для отдельного человека переносится с его именем и на другой машине привяжется к человеку с тем же именем; если такого там нет, урок пропускается. Проекты, агенты, карточки людей, задачи и токены в файл не попадают, как и то, на чём основано каждое правило: там цитаты из переписки проекта. При загрузке добавляется то, чего здесь ещё нет; твои тексты ролей и ступени автономии берутся из файла.'),
-        h('div', { class: 'row' }, h('button', { onclick: exportSetup }, 'Скачать настройки'), h('span', { class: 'grow' }), file, h('button', { onclick: importSetup }, 'Загрузить настройки')))),
-    ];
-  },
-
-  feed() {
-    return [h('h1', {}, 'Лента'), h('p', { class: 'muted' }, 'Всё, что происходит в проекте: кто, что и на каком основании сделал. Твои действия выделены.'),
-      h('div', { class: 'card feed', id: 'feed' }, feed.length ? feed.slice().reverse().map((e) => h('div', { class: `ev ${e.actorKind}` }, h('span', { class: 't' }, time(e.ts)), h('span', { class: 'ty', title: e.type }, e.type), h('span', { class: 'tx' }, e.summary))) : empty('Событий пока нет.'))];
-  },
-
-  world() {
-    const waiting = S.messages.filter((m) => m.direction === 'out' && m.status === 'sent' && m.personaId && !S.messages.some((x) => x.direction === 'in' && x.threadId === m.threadId && x.createdAt > m.sentAt));
-    const f = { key: watch(h('input', { type: 'text', placeholder: 'DEMO-1' })), title: watch(h('input', { type: 'text', class: 'wide', placeholder: 'Заголовок' })), desc: watch(h('textarea', { placeholder: 'Описание задачи, как его написал бы человек' })) };
-    return [h('h1', {}, 'Внешний мир'), h('p', { class: 'muted' }, 'Настоящие каналы пока не подключены. Здесь ты играешь за людей снаружи: отвечаешь на сообщения агентов и заводишь задачи в трекере компании.'),
-      ...section('Сообщения, на которые ещё нет ответа', waiting.length, waiting.length ? waiting.map((m) => { const d = m.decisionId ? S.decisions.find((x) => x.id === m.decisionId) : null; const t = watch(h('textarea', { placeholder: `Ответ от имени: ${persona(m.personaId)?.name}` }));
-        return h('div', { class: 'card' }, msgHead(m), h('div', { class: 'quote' }, m.finalText),
-          d && d.status === 'awaiting' ? h('div', { class: 'row' }, 'Быстрый ответ:', d.options.map((o) => h('button', { onclick: () => { t.value = `Вариант ${o.key}. `; t.focus(); dirty = true; } }, `${o.key}: ${o.label}`))) : null,
-          t, h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: () => act('POST', '/sim/reply', { messageId: m.id, text: t.value }, 'Ответ доставлен') }, 'Ответить'))); }) : empty('Нет.')),
-      ...section('Трекер компании', S.tracker.length, S.tracker.length ? h('div', { class: 'card scroll' }, h('table', {}, h('tr', {}, h('th', {}, 'Ключ'), h('th', {}, 'Задача'), h('th', {}, 'Статус'), h('th', {}, 'Комментарии')),
-        S.tracker.map((i) => h('tr', {}, h('td', {}, i.key), h('td', {}, h('b', {}, i.title), h('div', { class: 'small muted pre' }, i.description)), h('td', {}, h('span', { class: 'chip' }, i.status)), h('td', { class: 'small' }, i.comments.map((cm) => h('div', {}, cm.text))))))) : empty('Задач нет.'),
-        h('div', { class: 'card' }, h('h3', {}, 'Завести задачу в трекере'), h('div', { class: 'row' }, field('Ключ', f.key), h('div', { class: 'grow' }, field('Заголовок', f.title))), field('Описание', f.desc),
-          h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: () => act('POST', '/sim/tracker', { key: f.key.value.trim(), title: f.title.value, description: f.desc.value, projectId: S.projectId }, 'Задача заведена, ПМ уведомлён') }, 'Завести и сообщить ПМ')))),
-    ];
-  },
-
-  // the progress to a goal: «Начало» on top, «Цель» at the bottom, a column per track, what holds the work right before what it holds
-  goal() {
-    if (W?.missing === routeArg) return [h('h1', {}, 'Цель'), empty('Такой цели нет.')];
-    if (!W?.goal || W.goal.id !== routeArg) return [h('h1', {}, 'Цель'), empty('Загружаю…')];
-    const g = W.goal; const c = W.counts;
-    const layoutBy = g.layoutBy ? `${agent(g.layoutBy)?.alias ?? (g.layoutBy === 'owner' ? 'владелец' : g.layoutBy)}, ${date(g.layoutAt)}` : 'по зависимостям задач';
-    return [
-      h('div', { class: 'row', style: 'margin-bottom:6px' }, h('a', { href: '#overview' }, '← Обзор'), h('span', { class: 'grow' }), goalStatus(g)),
-      h('h1', {}, '🎯 ', g.title),
-      h('div', { class: 'row small', style: 'margin-bottom:12px' }, h('span', { class: 'chip ok' }, `принято ${c.accepted} из ${c.total}`), h('span', { class: `chip ${c.blockers ? 'warn' : ''}` }, `блокеров ${c.blockers}`), h('span', { class: `chip ${c.owner ? 'bad' : ''}` }, `из них ждут тебя ${c.owner}`), h('span', { class: 'muted' }, `раскладка: ${layoutBy}`)),
-      h('div', { class: 'gw' },
-        h('div', { class: 'gw-cap gw-start' }, 'Начало'),
-        W.tracks.length ? h('div', { class: 'gw-tracks' }, W.tracks.map((tr) => h('div', { class: 'gw-track' }, tr.title ? h('div', { class: 'gw-title' }, tr.title) : null, tr.items.map(widgetItem)))) : empty('К цели пока не привязана ни одна задача.'),
-        W.assembly.length ? h('div', { class: 'gw-assembly' }, h('div', { class: 'gw-title' }, 'Сборка'), W.assembly.map((x) => (x.kind === 'blocker' ? blockerBox(x) : h('div', { class: 'gw-asm' }, taskLine(x), x.waits.length ? h('div', { class: 'small muted' }, `ждёт ${x.waits.join(', ')}`) : null)))) : null,
-        h('div', { class: 'gw-cap gw-goal' }, h('div', { class: 'gw-title' }, 'Цель'), h('b', {}, g.title), g.doneCriterion ? h('div', { class: 'small pre' }, g.doneCriterion) : null, g.dueDate ? h('div', { class: 'small muted' }, `срок: ${dueText(g.dueDate)}`) : null)),
-      h('p', { class: 'small muted', style: 'margin-top:10px' }, Object.values(STATE).map(([i, n]) => `${i} ${n}`).join(' · '), h('br'), Object.values(BLOCKER).map(([i, n]) => `${i} ${n}`).join(' · ')),
-    ];
-  },
-
-  // deep links: what a line of the widget leads to
-  decision() {
-    const d = S.decisions.find((x) => x.id === routeArg);
-    if (!d) return [h('h1', {}, 'Решение'), empty('В этом проекте такого решения нет.')];
-    const el = decisionCard(d, d.status === 'candidate' ? 'classify' : d.status === 'awaiting' ? 'await' : d.status === 'resolved' && d.needsReview && !d.reviewed ? 'review' : 'history');
-    if (el.tagName === 'DETAILS') el.open = true;
-    return [h('h1', {}, 'Решение'), el];
-  },
-  task() {
-    const t = task(routeArg);
-    if (!t) return [h('h1', {}, 'Задача'), empty('В этом проекте такой задачи нет.')];
-    return [t.goal ? h('a', { href: `#goal/${t.goal}` }, '← К цели') : null, h('h1', {}, 'Задача'), taskNode(t)];
-  },
-  thread() {
-    const ms = S.messages.filter((m) => m.threadId === routeArg).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-    return [h('h1', {}, 'Переписка'), ms.length ? ms.map((m) => h('div', { class: 'card' }, msgHead(m), h('div', { class: `quote ${m.direction === 'in' ? 'in' : ''}` }, m.finalText || m.draftText))) : empty('В этом проекте такой переписки нет.')];
-  },
-};
-
-// ------------------------------------------------------------------ goals
-const STATE = { not_started: ['○', 'не начата'], in_progress: ['▶', 'в работе'], check: ['🔎', 'ждёт проверки'], accepted: ['✓', 'принята'], paused: ['⏸', 'на паузе'], blocked: ['⛔', 'заблокирована'] };
-const BLOCKER = { decision: ['🧭', 'решение ждёт тебя'], approval: ['✉️', 'сообщение ждёт одобрения'], reply: ['⏳', 'ждём ответа'], blocked: ['🚧', 'заблокировано'], gap: ['🧰', 'нечем сделать'], external: ['👥', 'чужая работа'] };
-const dueText = (d) => new Date(`${d}T00:00`).toLocaleDateString('ru', { day: 'numeric', month: 'long', year: 'numeric' });
-
-function goalCard(g) {
-  const c = g.counts || { accepted: 0, total: 0, blockers: 0, owner: 0 };
-  return h('a', { class: `card goal-card ${c.owner ? 'attn' : ''}`, href: `#goal/${g.id}` }, h('h3', {}, '🎯 ', g.title),
-    g.doneCriterion ? h('div', { class: 'small pre' }, g.doneCriterion) : null, g.dueDate ? h('div', { class: 'small muted' }, `срок: ${dueText(g.dueDate)}`) : null,
-    h('div', { class: 'bar' }, h('div', { style: `width:${c.total ? Math.round((c.accepted / c.total) * 100) : 0}%` })),
-    h('div', { class: 'small', style: 'margin-top:6px' }, `принято ${c.accepted} из ${c.total} · блокеров ${c.blockers} · из них ждут тебя `, h('b', { class: c.owner ? 'bad' : '' }, c.owner)));
-}
-
-function goalStatus(g) {
-  return h('label', { class: 'inline' }, 'Статус:', h('select', { onchange: (e) => act('PATCH', `/goals/${g.id}`, { status: e.target.value }, 'Изменено') }, [['active', 'в работе'], ['achieved', 'достигнута'], ['dropped', 'снята']].map(([v, t]) => h('option', { value: v, selected: g.status === v }, t))));
-}
-
-function goalForm() {
-  const f = { title: watch(h('input', { type: 'text', class: 'wide', placeholder: 'Что должно получиться' })), crit: watch(h('textarea', { placeholder: 'Критерий готовности: как понять, что цель достигнута' })), due: watch(h('input', { type: 'date' })) };
-  return h('details', {}, h('summary', {}, 'Новая цель'), h('div', { class: 'card' }, field('Цель', f.title), field('Критерий готовности', f.crit), field('Срок', f.due),
-    h('p', { class: 'muted small', style: 'margin-top:8px' }, 'ПМ привяжет к цели её задачи и разложит их по трекам. С первой активной целью у ПМ появляется расписание «Виджеты целей».'),
-    h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'primary', onclick: () => act('POST', '/goals', { projectId: S.projectId, title: f.title.value, doneCriterion: f.crit.value, dueDate: f.due.value || null }, 'Цель заведена') }, 'Завести цель'))));
-}
-
-function widgetItem(x) {
-  if (x.kind === 'task') return taskLine(x);
-  if (x.kind === 'blocker') return blockerBox(x);
-  const key = x.items[0].taskId; const open = openRuns.has(key);
-  return [h('button', { class: 'gw-line gw-accepted gw-run', title: open ? 'Свернуть' : x.items.map((t) => t.title).join('\n'), onclick: () => { if (open) openRuns.delete(key); else openRuns.add(key); render(); } }, h('span', { class: 'gw-icon' }, '✓'), h('span', { class: 'gw-label' }, open ? `${x.count} принято, свернуть` : `${x.count}`)), open ? x.items.map(taskLine) : null];
-}
-
-/** One short line per task. Its full title and description: on hover on a desktop, on the first tap on a phone. */
-function taskLine(t) {
-  const [icon, name] = STATE[t.state];
-  const info = [t.title, `${name}${t.assignee ? ` · ${t.assignee}` : ''}`, t.paused ? `Пауза: ${t.paused}` : '', t.description].filter(Boolean).join('\n');
-  const open = openLines.has(t.taskId);
-  const line = h('a', { class: `gw-line gw-${t.state}`, href: t.href, title: info, onclick: (e) => { if (!open && matchMedia('(hover: none)').matches) { e.preventDefault(); openLines.add(t.taskId); render(); } } },
-    h('span', { class: 'gw-icon', title: name }, icon), h('span', { class: 'gw-label' }, t.label));
-  if (!open) return line;
-  return h('div', {}, line, h('div', { class: 'gw-pop small' }, h('div', { class: 'pre' }, info), h('div', { class: 'row', style: 'margin-top:4px' }, h('a', { href: t.href }, 'Открыть задачу'), h('button', { class: 'link', onclick: () => { openLines.delete(t.taskId); render(); } }, 'Скрыть'))));
-}
-
-/** What holds the work, with what the owner can do about it right here. */
-function blockerBox(b) {
-  const [emoji, kind] = BLOCKER[b.type];
-  const body = [];
-  if (b.type === 'decision') body.push(h('div', {}, b.label), b.note ? h('div', { class: 'small muted' }, b.note) : null, h('a', { href: b.href }, 'Открыть решение →'));
-  if (b.type === 'approval') {
-    const text = watch(h('textarea', { value: b.text }));
-    const edit = h('div', { hidden: true }, text, h('button', { class: 'primary', onclick: () => act('POST', `/messages/${b.messageId}/approve`, { text: text.value }, 'Отправлено') }, 'Отправить с правкой'));
-    body.push(h('div', {}, `→ ${b.to}`), h('div', { class: 'quote' }, b.text),
-      h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => act('POST', `/messages/${b.messageId}/approve`, {}, 'Отправлено') }, 'Одобрить'), h('button', { onclick: () => { edit.hidden = !edit.hidden; } }, 'Править'),
-        h('button', { class: 'danger', onclick: () => { const r = prompt('Почему отклоняешь? Агент получит причину'); if (r && r.trim()) act('POST', `/messages/${b.messageId}/reject`, { reason: r.trim() }, 'Отклонено'); } }, 'Отклонить')), edit);
-  }
-  if (b.type === 'reply') {
-    body.push(h('div', {}, h('b', {}, b.who), `, с ${date(b.since)}`), b.text ? h('div', { class: 'quote' }, b.text) : null, b.href ? h('a', { href: b.href }, 'Переписка →') : null);
-    // only the console's own stand-in channel can be answered from here; a real person answers in their channel
-    if (b.canReply) { const t = watch(h('textarea', { placeholder: `Ответ от имени: ${b.who}` })); body.push(t, h('button', { class: 'primary', onclick: () => { if (t.value.trim()) act('POST', '/sim/reply', { messageId: b.messageId, text: t.value }, 'Ответ доставлен'); } }, 'Ответить')); }
-  }
-  if (b.type === 'blocked') body.push(h('div', {}, b.note || 'причина не указана'));
-  if (b.type === 'gap') body.push(h('div', {}, b.label), h('div', { class: 'small' }, `Не хватает: ${b.needed}`), h('button', { onclick: () => { const n = prompt('Что добавлено? Агенты это прочитают (можно пусто)'); if (n !== null) act('POST', `/gaps/${b.gapId}/close`, { note: n.trim() || undefined }, 'Закрыто'); } }, 'Добавил, закрыть'));
-  if (b.type === 'external') body.push(h('div', { class: 'gw-ext' }, h('b', {}, b.who), ': ', b.label), b.note ? h('div', { class: 'small muted' }, b.note) : null);
-  return h('div', { class: `gw-blk gw-b-${b.type}${b.owner ? ' gw-owner' : ''}${b.done ? ' gw-done' : ''}` },
-    h('div', { class: 'gw-blk-head' }, h('span', { 'aria-hidden': 'true' }, emoji), ` ${b.type === 'external' && b.done ? 'сделано' : b.type === 'decision' && !b.owner ? 'ждёт решения' : kind}`, b.owner ? h('span', { class: 'chip bad' }, 'ждёт тебя') : null), body);
-}
-
-// ------------------------------------------------------------------ cards
-function msgHead(m) {
-  const who = m.kind === 'read' ? (m.direction === 'in' ? `Slack → ${agent(m.agentId)?.alias ?? ''}` : `${agent(m.agentId)?.alias} → Slack`) : m.direction === 'in' ? `${persona(m.personaId)?.name} → ${agent(m.agentId)?.alias ?? ''}` : m.action?.type === 'thread_reply' ? `${agent(m.agentId)?.alias} → тред в канале ${m.action.conversation}` : m.action?.type === 'review_mark' || m.action?.type === 'review_request' ? `${agent(m.agentId)?.alias} → канал ревью` : m.action ? `${agent(m.agentId)?.alias} → трекер ${m.action.key}` : `${agent(m.agentId)?.alias} → ${persona(m.personaId)?.name}`;
-  return h('div', { class: 'row', style: 'margin-bottom:6px' }, h('b', {}, who), h('span', { class: 'chip' }, KIND_RU[m.kind]), h('span', { class: `chip ${m.status === 'sent' || m.status === 'received' ? 'ok' : m.status === 'blocked' || m.status === 'rejected' ? 'bad' : 'warn'}` }, MSG_RU[m.status]), m.edited ? h('span', { class: 'chip acc' }, 'с твоими правками') : null, m.decisionId ? h('span', { class: 'chip' }, 'по решению') : null, h('span', { class: 'muted small' }, date(m.sentAt || m.createdAt)));
-}
-
-function approvalCard(m) {
-  const text = watch(h('textarea', { value: m.draftText }));
-  const scope = h('select', {}, h('option', { value: '' }, 'не сохранять урок'), m.personaId ? h('option', { value: 'persona' }, `урок для адресата: ${persona(m.personaId)?.name}`) : null, h('option', { value: 'role' }, `урок для роли: ${role(agent(m.agentId)?.roleId)?.title}`), h('option', { value: 'all' }, 'урок для всех сообщений'));
-  const lesson = watch(h('input', { type: 'text', class: 'wide', placeholder: 'Правило словами (необязательно): что агент должен делать иначе' }));
-  const reason = watch(h('input', { type: 'text', class: 'wide', placeholder: 'Причина отклонения' }));
-  text.addEventListener('input', () => { if (!scope.value && m.personaId) scope.value = 'persona'; });
-  const prefix = `[${agent(m.agentId)?.alias} · ${role(agent(m.agentId)?.roleId)?.title}] `;
-  return h('div', { class: 'card attn' }, msgHead(m), h('div', { class: 'small muted' }, `Уйдёт от твоего имени с префиксом: ${prefix}`), text,
-    h('div', { class: 'row', style: 'margin-top:8px' }, scope, h('div', { class: 'grow' }, lesson)),
-    h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: () => act('POST', `/messages/${m.id}/approve`, { text: text.value, lesson: scope.value ? { scope: scope.value, text: lesson.value || undefined } : undefined }, 'Отправлено') }, 'Одобрить и отправить'),
-      h('div', { class: 'grow' }, reason), h('button', { class: 'danger', onclick: () => { if (!reason.value.trim()) return toast('Напиши причину: агент её получит', true); act('POST', `/messages/${m.id}/reject`, { reason: reason.value, lessonScope: scope.value || undefined }, 'Отклонено'); } }, 'Отклонить')));
-}
-
-function decisionCard(d, mode) {
-  const a = agent(d.agentId); const t = d.taskId ? task(d.taskId) : null;
-  const head = h('div', { class: 'row top' }, h('div', { class: 'grow' }, h('h3', {}, d.title), h('div', { class: 'small muted' }, `${agentName(d.agentId)}${t ? ` · задача «${t.title}»` : ''} · ${date(d.createdAt)}`)),
-    h('span', { class: 'chip' }, S.classes[d.klass]), h('span', { class: `chip ${d.reversible ? '' : 'bad'}` }, d.reversible ? 'обратимое' : 'необратимое'), d.bySubstitute ? h('span', { class: 'chip warn' }, 'решила ИИ-подмена') : null, d.classifiedBy === 'autonomy' ? h('span', { class: 'chip acc' }, 'автономно') : null);
-  const options = h('div', { class: 'options' }, d.options.map((o) => h('div', { class: `option ${d.chosen === o.key ? 'chosen' : d.recommendation === o.key && !d.chosen ? 'rec' : ''}` }, h('b', {}, o.key), o.label, d.recommendation === o.key ? h('span', { class: 'chip acc', style: 'margin-left:8px' }, 'рекомендация агента') : null, d.chosen === o.key ? h('span', { class: 'chip ok', style: 'margin-left:8px' }, 'выбрано') : null, o.consequences ? h('div', { class: 'small muted' }, o.consequences) : null)));
-  const self = h('div', { class: 'small' }, h('b', {}, 'Самооценка агента: '), `важность ${IMPORTANCE_RU[d.importance]}, уверенность ${pct(d.confidence)}. Считает решение ${d.proposedPivotal ? 'разворотным' : 'рядовым'}, решать должен: ${deciderName(d, d.proposedDecider)}.`);
-  const body = [head, d.context ? h('p', { class: 'pre', style: 'margin-top:8px' }, d.context) : null, options, d.rationale ? h('p', { class: 'small' }, h('b', {}, 'Обоснование: '), d.rationale) : null, self];
-
+function DecisionBody({ d, mode, expanded }) {
+  const a = agent(d.agentId);
+  const head = html`<div class="row top"><div class="grow"><h3>${d.title}</h3><div class="small muted">${agentName(d.agentId)}${d.taskTitle ? ` · задача «${d.taskTitle}»` : ''} · ${date(d.createdAt)}</div></div>
+    <${Chip}>${M.classes[d.klass]}<//><${Chip} cls=${d.reversible ? '' : 'bad'}>${d.reversible ? 'обратимое' : 'необратимое'}<//>${d.bySubstitute ? html`<${Chip} cls="warn">решила ИИ-подмена<//>` : null}${d.classifiedBy === 'autonomy' ? html`<${Chip} cls="acc">автономно<//>` : null}</div>`;
+  const options = html`<div class="options">${d.options.map((o) => html`<div key=${o.key} class=${`option ${d.chosen === o.key ? 'chosen' : d.recommendation === o.key && !d.chosen ? 'rec' : ''}`}><b>${o.key}</b>${o.label}${d.recommendation === o.key ? html`<${Chip} cls="acc" style="margin-left:8px">рекомендация агента<//>` : null}${d.chosen === o.key ? html`<${Chip} cls="ok" style="margin-left:8px">выбрано<//>` : null}${o.consequences ? html`<div class="small muted">${o.consequences}</div>` : null}</div>`)}</div>`;
+  const self = html`<div class="small"><b>Самооценка агента: </b>важность ${IMPORTANCE_RU[d.importance]}, уверенность ${pct(d.confidence)}. Считает решение ${d.proposedPivotal ? 'разворотным' : 'рядовым'}, решать должен: ${deciderName(d, d.proposedDecider)}.</div>`;
+  const body = html`${head}${d.context ? html`<p class="pre" style="margin-top:8px">${d.context}</p>` : null}${options}${d.rationale ? html`<p class="small"><b>Обоснование: </b>${d.rationale}</p>` : null}${self}`;
   if (mode === 'history') {
-    return h('details', { class: 'card' }, h('summary', {}, `${d.title} → ${d.status === 'cancelled' ? 'отменено' : optionLabel(d, d.chosen)}`, h('span', { class: 'muted small' }, ` · решил ${d.resolvedBy === 'owner' ? 'владелец' : d.resolvedBy?.startsWith('persona:') ? persona(d.resolvedBy.slice(8))?.name : d.resolvedBy?.startsWith('agent:') ? agent(d.resolvedBy.slice(6))?.alias : '—'}`)),
-      ...body, d.chosenComment ? h('p', { class: 'small' }, h('b', {}, 'Комментарий: '), d.chosenComment) : null, reinforcementLine(d), d.status === 'resolved' ? overrideForm(d, 'Изменить решение') : null);
+    const by = d.resolvedBy === 'owner' ? 'владелец' : d.resolvedBy?.startsWith('persona:') ? persona(d.resolvedBy.slice(8))?.name : d.resolvedBy?.startsWith('agent:') ? agent(d.resolvedBy.slice(6))?.alias : '—';
+    return html`<details open=${expanded}><summary>${d.title} → ${d.status === 'cancelled' ? 'отменено' : optionLabel(d, d.chosen)}<span class="muted small"> · решил ${by}</span></summary>
+      ${body}${d.chosenComment ? html`<p class="small"><b>Комментарий: </b>${d.chosenComment}</p>` : null}<${Reinforcement} d=${d} />${d.status === 'resolved' ? html`<${OverrideForm} d=${d} title="Изменить решение" />` : null}</details>`;
   }
   if (mode === 'review') {
     // agreeing and handing the whole class over: what the agent's role decides of this class here, it decides without review from now on
-    const who = agent(d.agentId); const r = who ? role(who.roleId) : null;
-    // the role may already decide this class alone here: then this one came as a random sample, and there is nothing to hand over
-    const level = r ? ((S.projectAutonomy || []).find((x) => x.roleId === r.id && x.klass === d.klass)?.level ?? (S.autonomyLevels || []).find((x) => x.roleId === r.id && x.klass === d.klass)?.level ?? 1) : 1;
-    const sample = d.classifiedBy === 'autonomy' && level >= 3 && who ? h('span', { class: 'muted small' }, `Выборочная проверка: ${who.alias} уже решает «${S.classes[d.klass]}» без тебя, на проверку приходит примерно каждое пятое такое решение.`) : null;
-    const handOver = d.classifiedBy === 'autonomy' && d.reversible && r && level < 3 ? h('button', {
-      title: `Ступень 3 для роли «${r.title}» и класса «${S.classes[d.klass]}» в этом проекте: решает сам, тебе приходит только случайная выборка. Вернуть можно на странице «Автономия». Необратимые решения по-прежнему идут к тебе.`,
-      onclick: async () => { if (!confirm(`Дальше решения класса «${S.classes[d.klass]}» роль «${r.title}» (${who.alias}) принимает без твоей проверки. Согласен?`)) return; await api('POST', `/decisions/${d.id}/review`, { ok: true }); await act('POST', '/autonomy', { roleId: r.id, klass: d.klass, level: 3, projectId: S.projectId }, `«${S.classes[d.klass]}»: ${who.alias} решает без проверки`); },
-    }, `Согласен, дальше «${S.classes[d.klass]}» ${who.alias} решает без проверки`) : null;
-    // folded to its title: most of these the owner does not read; opened, it stays open across reloads of the state
-    const el = h('details', { class: 'card attn', open: reviewOpen.has(d.id) }, h('summary', { style: 'cursor:pointer' }, h('b', {}, d.title), ` → ${optionLabel(d, d.chosen)}`, h('span', { class: 'muted small' }, ` · ${agentName(d.agentId)} · ${date(d.createdAt)}`)), ...body, h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'primary', onclick: () => act('POST', `/decisions/${d.id}/review`, { ok: true }, 'Отмечено') }, 'Согласен'), handOver, h('span', { class: 'muted small' }, 'или измени:')), sample, overrideForm(d, 'Изменить решение'));
-    el.addEventListener('toggle', () => { if (el.open) reviewOpen.add(d.id); else reviewOpen.delete(d.id); });
-    return el;
+    const r = a ? role(a.roleId) : null; const level = d.roleLevel ?? 1; const cls = M.classes[d.klass];
+    const sample = d.classifiedBy === 'autonomy' && level >= 3 && a ? html`<span class="muted small">Выборочная проверка: ${a.alias} уже решает «${cls}» без тебя, на проверку приходит примерно каждое пятое такое решение.</span>` : null;
+    const handOver = d.classifiedBy === 'autonomy' && d.reversible && r && level < 3 ? html`<${Act} title=${`Ступень 3 для роли «${r.title}» и класса «${cls}» в этом проекте: решает сам, тебе приходит только случайная выборка. Вернуть можно на странице «Автономия». Необратимые решения по-прежнему идут к тебе.`}
+      path=${`/decisions/${d.id}/review`} body=${{ ok: true }} confirm=${`Дальше решения класса «${cls}» роль «${r.title}» (${a.alias}) принимает без твоей проверки. Согласен?`}
+      then=${() => act('POST', '/autonomy', { roleId: r.id, klass: d.klass, level: 3, projectId: P }).then(() => toast(`«${cls}»: ${a.alias} решает без проверки`))}>Согласен, дальше «${cls}» ${a.alias} решает без проверки<//>` : null;
+    // folded to its title: most of these the owner does not read; opened, it stays open across refreshes
+    return html`<details class="attn-in" open=${expanded || reviewOpen.has(d.id)} onToggle=${(e) => { if (e.currentTarget.open) reviewOpen.add(d.id); else reviewOpen.delete(d.id); }}>
+      <summary><b>${d.title}</b> → ${optionLabel(d, d.chosen)}<span class="muted small"> · ${agentName(d.agentId)} · ${date(d.createdAt)}</span></summary>
+      ${body}<div class="row" style="margin-top:10px"><${Act} cls="primary" path=${`/decisions/${d.id}/review`} body=${{ ok: true }} ok="Отмечено">Согласен<//>${handOver}<span class="muted small">или измени:</span></div>${sample}<${OverrideForm} d=${d} title="Изменить решение" /></details>`;
   }
   if (mode === 'await') {
     const mine = d.decider?.kind === 'owner';
-    return h('div', { class: `card ${mine ? 'attn' : ''}` }, ...body, h('p', { style: 'margin-top:8px' }, h('b', {}, 'Решает: '), deciderName(d, d.decider), d.pivotal ? h('span', { class: 'chip warn', style: 'margin-left:8px' }, 'разворотное') : null), overrideForm(d, mine ? 'Принять решение' : 'Решить самому, не дожидаясь'));
+    return html`${body}<p style="margin-top:8px"><b>Решает: </b>${deciderName(d, d.decider)}${d.pivotal ? html`<${Chip} cls="warn" style="margin-left:8px">разворотное<//>` : null}</p><${OverrideForm} d=${d} title=${mine ? 'Принять решение' : 'Решить самому, не дожидаясь'} />`;
   }
-  // classify
-  const pivotal = h('input', { type: 'checkbox', checked: d.proposedPivotal });
-  const who = h('select', {}, h('option', { value: 'self' }, `сам ${a?.alias}`), S.agents.filter((x) => x.id !== d.agentId && role(x.roleId).canDecide.includes(d.klass)).map((x) => h('option', { value: `agent:${x.id}` }, agentName(x.id))), S.personas.filter((p) => !p.isOwner).map((p) => h('option', { value: `persona:${p.id}` }, `${p.name}${p.title ? ` (${p.title})` : ''}`)), h('option', { value: 'owner' }, 'я сам'));
-  who.value = d.proposedDecider.kind === 'self' || d.proposedDecider.kind === 'owner' ? d.proposedDecider.kind : `${d.proposedDecider.kind}:${d.proposedDecider.id}`;
-  if (!who.value) who.value = 'owner';
-  const klass = h('select', {}, Object.entries(S.classes).map(([k, v]) => h('option', { value: k, selected: k === d.klass }, v)));
-  const chosen = h('select', {}, d.options.map((o) => h('option', { value: o.key, selected: o.key === d.recommendation }, `${o.key}: ${o.label}`)));
-  const comment = watch(h('input', { type: 'text', class: 'wide', placeholder: 'Комментарий к решению (агент его получит)' }));
-  const note = watch(h('input', { type: 'text', class: 'wide', placeholder: 'Заметка о самооценке агента (необязательно)' }));
-  const mineBox = h('div', {}, field('Твой выбор', chosen), comment);
-  const sync = () => { mineBox.hidden = who.value !== 'owner'; };
-  who.addEventListener('change', () => { dirty = true; sync(); }); sync();
-  const parse = () => { const v = who.value; return v.includes(':') ? { kind: v.split(':')[0], id: v.split(':')[1] } : { kind: v }; };
-  const send = (asProposed) => act('POST', `/decisions/${d.id}/classify`, asProposed ? { pivotal: d.proposedPivotal, decider: d.proposedDecider } : { pivotal: pivotal.checked, decider: parse(), klass: klass.value, note: note.value || undefined, chosen: who.value === 'owner' ? chosen.value : undefined, comment: who.value === 'owner' ? comment.value || undefined : undefined }, 'Классифицировано');
-  return h('div', { class: 'card attn' }, ...body,
-    d.precedents?.length ? h('p', { class: 'small' }, h('b', {}, 'Похожие решения раньше: '), d.precedents.map((p) => `«${p.title}» → ${p.label}`).join('; ')) : null,
-    h('div', { class: 'row', style: 'margin-top:10px' }, d.proposedDecider.kind !== 'owner' ? h('button', { class: 'primary', onclick: () => send(true) }, 'Согласен с оценкой агента') : null, h('span', { class: 'muted small' }, d.proposedDecider.kind !== 'owner' ? 'или поправь:' : 'Агент считает, что решать тебе:')),
-    h('div', { class: 'row', style: 'margin-top:8px' }, h('label', { class: 'inline' }, pivotal, 'разворотное'), 'Решает:', who, 'Класс:', klass),
-    mineBox, note, h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { onclick: () => send(false) }, 'Классифицировать так'), h('button', { class: 'danger', onclick: () => act('POST', `/decisions/${d.id}/cancel`, { reason: 'владелец снял вопрос' }, 'Снято') }, 'Снять вопрос')));
+  return html`${body}<${Classify} d=${d} />`;
 }
 
-function overrideForm(d, title) {
-  const chosen = h('select', {}, d.options.map((o) => h('option', { value: o.key, selected: o.key === (d.chosen || d.recommendation) }, `${o.key}: ${o.label}`)));
-  const comment = watch(h('input', { type: 'text', class: 'wide', placeholder: 'Комментарий (агент его получит)' }));
-  return h('div', { class: 'row', style: 'margin-top:8px' }, chosen, h('div', { class: 'grow' }, comment), h('button', { onclick: () => act('POST', `/decisions/${d.id}/override`, { chosen: chosen.value, comment: comment.value || undefined }, 'Решение записано') }, title));
+function Classify({ d }) {
+  const a = agent(d.agentId);
+  const init = d.proposedDecider.kind === 'self' || d.proposedDecider.kind === 'owner' ? d.proposedDecider.kind : `${d.proposedDecider.kind}:${d.proposedDecider.id}`;
+  const [pivotal, setPivotal] = useState(d.proposedPivotal); const [who, setWho] = useState(init || 'owner'); const [klass, setKlass] = useState(d.klass); const [chosen, setChosen2] = useState(d.recommendation);
+  const comment = useDraft(''); const note = useDraft('');
+  const touched = pivotal !== d.proposedPivotal || who !== (init || 'owner') || klass !== d.klass || chosen !== d.recommendation;
+  const parse = () => (who.includes(':') ? { kind: who.split(':')[0], id: who.split(':')[1] } : { kind: who });
+  return html`<div data-dirty=${touched ? '1' : null}>
+    ${d.precedents?.length ? html`<p class="small"><b>Похожие решения раньше: </b>${d.precedents.map((p) => `«${p.title}» → ${p.label}`).join('; ')}</p>` : null}
+    <div class="row" style="margin-top:10px">${d.proposedDecider.kind !== 'owner' ? html`<${Act} cls="primary" path=${`/decisions/${d.id}/classify`} body=${{ pivotal: d.proposedPivotal, decider: d.proposedDecider }} ok="Классифицировано">Согласен с оценкой агента<//>` : null}
+      <span class="muted small">${d.proposedDecider.kind !== 'owner' ? 'или поправь:' : 'Агент считает, что решать тебе:'}</span></div>
+    <div class="row" style="margin-top:8px"><label class="inline"><input type="checkbox" checked=${pivotal} onChange=${(e) => setPivotal(e.currentTarget.checked)} />разворотное</label>
+      Решает:<select value=${who} onChange=${(e) => setWho(e.currentTarget.value)}><option value="self">сам ${a?.alias}</option>${M.agents.filter((x) => x.id !== d.agentId && role(x.roleId)?.canDecide.includes(d.klass)).map((x) => html`<option key=${x.id} value=${`agent:${x.id}`}>${agentName(x.id)}</option>`)}${M.personas.filter((p) => !p.isOwner).map((p) => html`<option key=${p.id} value=${`persona:${p.id}`}>${p.name}${p.title ? ` (${p.title})` : ''}</option>`)}<option value="owner">я сам</option></select>
+      Класс:<select value=${klass} onChange=${(e) => setKlass(e.currentTarget.value)}>${Object.entries(M.classes).map(([k, v]) => html`<option key=${k} value=${k}>${v}</option>`)}</select></div>
+    ${who === 'owner' ? html`<div><${Field} label="Твой выбор"><select value=${chosen} onChange=${(e) => setChosen2(e.currentTarget.value)}>${d.options.map((o) => html`<option key=${o.key} value=${o.key}>${o.key}: ${o.label}</option>`)}</select><//><${TextInput} wide draft=${comment} placeholder="Комментарий к решению (агент его получит)" /></div>` : null}
+    <${TextInput} wide draft=${note} placeholder="Заметка о самооценке агента (необязательно)" />
+    <div class="row" style="margin-top:8px"><${Act} path=${`/decisions/${d.id}/classify`} body=${() => ({ pivotal, decider: parse(), klass, note: note.value || undefined, chosen: who === 'owner' ? chosen : undefined, comment: who === 'owner' ? comment.value || undefined : undefined })} ok="Классифицировано">Классифицировать так<//>
+      <${Act} cls="danger" path=${`/decisions/${d.id}/cancel`} body=${{ reason: 'владелец снял вопрос' }} ok="Снято">Снять вопрос<//></div></div>`;
 }
 
-function reinforcementLine(d) {
+function OverrideForm({ d, title }) {
+  const [chosen, setChosenKey] = useState(d.chosen || d.recommendation); const comment = useDraft('');
+  return html`<div class="row" style="margin-top:8px" data-dirty=${chosen !== (d.chosen || d.recommendation) ? '1' : null}><select value=${chosen} onChange=${(e) => setChosenKey(e.currentTarget.value)}>${d.options.map((o) => html`<option key=${o.key} value=${o.key}>${o.key}: ${o.label}</option>`)}</select>
+    <div class="grow"><${TextInput} wide draft=${comment} placeholder="Комментарий (агент его получит)" /></div>
+    <${Act} path=${`/decisions/${d.id}/override`} body=${() => ({ chosen, comment: comment.value || undefined })} ok="Решение записано" then=${() => comment.reset('')}>${title}<//></div>`;
+}
+
+function Reinforcement({ d }) {
   const r = d.reinforcement || {}; const bits = [];
   if (r.pivotalMatch != null) bits.push(r.pivotalMatch && r.deciderMatch && r.classMatch ? 'самооценка совпала с твоей' : 'самооценка не совпала с твоей');
   if (r.recommendationMatch != null) bits.push(r.recommendationMatch ? 'рекомендация принята' : 'выбрано не то, что рекомендовал агент');
   if (r.overridden) bits.push('ты изменил решение');
   if (r.ownerNote) bits.push(`заметка: ${r.ownerNote}`);
-  return bits.length ? h('p', { class: 'small muted' }, `Подкрепление: ${bits.join('; ')}.`) : null;
+  return bits.length ? html`<p class="small muted">Подкрепление: ${bits.join('; ')}.</p>` : null;
 }
 
-function taskNode(t) {
-  const kids = S.tasks.filter((x) => x.parentId === t.id);
-  const status = h('select', { onchange: (e) => { const v = e.target.value; const note = v === 'obsolete' ? prompt('Почему задача неактуальна?') : undefined; if (v === 'obsolete' && !note) return render(); act('PATCH', `/tasks/${t.id}`, { status: v, note: note || undefined }); } }, Object.entries(STATUS_RU).map(([k, v]) => h('option', { value: k, selected: k === t.status }, v)));
-  const assignee = h('select', { onchange: (e) => e.target.value && act('PATCH', `/tasks/${t.id}`, { assigneeId: e.target.value }) }, h('option', { value: '' }, t.takenOver ? 'у владельца' : 'не назначена'), S.agents.map((a) => h('option', { value: a.id, selected: a.id === t.assigneeId }, a.alias)));
-  const cps = S.checkpoints.filter((c) => c.taskId === t.id && (c.status === 'open' || c.status === 'proposed'));
-  // the goal: the task's own, or the parent's it inherits; the owner's pause, with its reason
-  const goals = (S.goals || []).filter((g) => g.status !== 'dropped' || g.id === t.goalId); const goalOf = (id) => (S.goals || []).find((g) => g.id === id);
+function DecisionPage({ arg }) {
+  const q = useQuery(`/decisions/${encodeURIComponent(arg)}`, { kinds: ['decision'], match: (it) => it.id === arg || !it.id });
+  if (q.error?.status === 404) return html`<h1>Решение</h1><${Empty}>Такого решения нет.<//>`;
+  if (!q.data) return html`<h1>Решение</h1><${Loading} />`;
+  const d = q.data;
+  return html`<h1>Решение</h1><${Card} k=${d.id} value=${d} cls=${`card ${modeOf(d) === 'history' ? '' : 'attn'}`} render=${(x) => html`<${DecisionBody} d=${x} mode=${modeOf(x)} expanded=${true} />`} />`;
+}
+
+/**
+ * A list read in pages, newest first: the first page follows the changes, the older ones the owner asked for stay
+ * as they were. `render` draws an item's card.
+ */
+function Paged({ title, url, kinds, empty, render: draw, cls = 'card', entity }) {
+  const first = useQuery(url, { kinds, match: (it, d) => inProject(P)(it) && (!it.id || !d?.items?.some((x) => x.id === it.id) || !entity) });
+  const [older, setOlder] = useState({ items: [], next: undefined });
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { setOlder({ items: [], next: undefined }); }, [url]);
+  const data = first.data;
+  if (!data) return html`<${Section} title=${title}><${Loading} /><//>`;
+  const seen = new Set(data.items.map((x) => x.id));
+  const items = [...data.items, ...older.items.filter((x) => !seen.has(x.id))];
+  const next = older.next === undefined ? data.next : older.next;
+  const more = async () => { setBusy(true); try { const r = await get(`${url}&cursor=${encodeURIComponent(next)}`); setOlder((o) => ({ items: [...o.items, ...r.items], next: r.next })); } finally { setBusy(false); } };
+  return html`<${Section} title=${title} count=${data.total}>
+    <${Cards} items=${items} cls=${cls} empty=${empty} entity=${entity} render=${draw} />
+    ${next ? html`<button class="more" disabled=${busy} onClick=${more}>${busy ? 'Загружаю…' : `Показать ещё (показано ${items.length} из ${data.total})`}</button>` : null}<//>`;
+}
+
+// ------------------------------------------------------------------ messages
+function MsgHead({ m }) {
+  const a = agent(m.agentId)?.alias ?? '';
+  const who = m.kind === 'read' ? (m.direction === 'in' ? `Slack → ${a}` : `${a} → Slack`) : m.direction === 'in' ? `${m.author || persona(m.personaId)?.name || ''} → ${a}` : m.action?.type === 'thread_reply' ? `${a} → тред в канале ${m.action.conversation}` : m.action?.type === 'review_mark' || m.action?.type === 'review_request' ? `${a} → канал ревью` : m.action ? `${a} → трекер ${m.action.key}` : `${a} → ${persona(m.personaId)?.name ?? ''}`;
+  return html`<div class="row" style="margin-bottom:6px"><b>${who}</b><${Chip}>${KIND_RU[m.kind]}<//><${Chip} cls=${m.status === 'sent' || m.status === 'received' ? 'ok' : m.status === 'blocked' || m.status === 'rejected' ? 'bad' : 'warn'}>${MSG_RU[m.status]}<//>${m.edited ? html`<${Chip} cls="acc">с твоими правками<//>` : null}${m.decisionId ? html`<${Chip}>по решению<//>` : null}${m.threadId && m.kind !== 'read' ? html`<a class="small" href=${`#thread/${m.threadId}`}>переписка</a>` : null}<span class="muted small">${date(m.sentAt || m.createdAt)}</span></div>`;
+}
+/** A message's text as the list has it: its beginning, with the rest a tap away. */
+function MsgText({ m, cls = '' }) {
+  const [full, setFull] = useState(null);
+  // counted in characters, as the server counts `length`; a cut text ends in «…»
+  const more = m.length > [...m.text.replace(/…$/, '')].length;
+  const load = async () => { if (m.full) { const r = await fetch(m.full); setFull(await r.text()); } else { const d = await get(`/messages/${m.id}`); setFull(d.finalText || d.draftText); } };
+  return html`<div class=${`quote ${cls}`}>${full ?? m.text}</div>${more && full == null ? html`<button class="link small" onClick=${load}>Показать целиком (${m.length} знаков)</button>` : null}`;
+}
+
+function Messages() {
+  const contacts = useQuery(pq('/messages', 'section=contacts'), { kinds: ['message', 'agent'], match: inProject(P) });
+  // a message that stops waiting (approved in Telegram, say) leaves the list: any change of a message reads it again
+  const pending = useQuery(pq('/messages', 'section=pending&limit=100'), { kinds: ['message'], match: inProject(P), throttle: 500 });
+  const stats = useQuery(pq('/messages/stats'), { kinds: ['message'], match: (it) => !it.id, throttle: 2000 });
+  const pend = (pending.data?.items ?? []);
+  return html`<h1>Сообщения</h1>
+    <${Section} title="Запросы контактов" count=${contacts.data?.items.length}>${!contacts.data ? html`<${Loading} />` : html`<${Cards} items=${contacts.data.items} cls="card attn" empty="Нет." render=${(c) => html`<div class="row">
+      <div class="grow"><b>${agentName(c.agentId)}</b> хочет писать: <b>${persona(c.personaId)?.name}</b><span class="muted"> (${persona(c.personaId)?.title || 'без должности'})</span></div>
+      <${Act} cls="primary" path="/contacts" body=${{ agentId: c.agentId, personaId: c.personaId, status: 'approved' }} ok="Контакт утверждён">Утвердить<//>
+      <${Act} cls="danger" path="/contacts" body=${{ agentId: c.agentId, personaId: c.personaId, status: 'denied' }} ok="Контакт отклонён">Отклонить<//></div>`} />`}<//>
+    <${Section} title="Ждут одобрения" count=${pending.data?.total}>${!pending.data ? html`<${Loading} />` : html`<${Cards} items=${pend} cls="card attn" empty="Нет." entity=${MESSAGE} render=${(m) => (m.status === 'pending_approval' ? html`<${ApprovalCard} m=${m} />` : html`<${MsgHead} m=${m} /><div class="muted small">Уже не ждёт одобрения.</div>`)} />`}<//>
+    <${Paged} title="Остановлены или отклонены" url=${pq('/messages', 'section=blocked')} kinds=${['message']} empty="Нет." render=${(m) => html`<${MsgHead} m=${m} /><${MsgText} m=${m} />${m.violations?.length ? html`<div class="chip bad">${m.violations.join('; ')}</div>` : null}${m.rejectReason ? html`<div class="chip bad">Причина: ${m.rejectReason}</div>` : null}`} />
+    <${Paged} title="Переписка" url=${pq('/messages', 'section=correspondence')} kinds=${['message']} empty="Пока пусто." render=${(m) => html`<${MsgHead} m=${m} /><${MsgText} m=${m} cls=${m.direction === 'in' ? 'in' : ''} />`} />
+    <${Section} title="Когда нужно твоё одобрение">${stats.data ? html`<${ApprovalRules} stats=${stats.data} />` : html`<${Loading} />`}<//>`;
+}
+function ApprovalRules({ stats }) {
+  return html`<div class="card scroll"><table><tbody><tr><th>Вид сообщения</th><th>Отправлено</th><th>Без твоих правок</th><th>Одобрение</th></tr>
+    ${Object.keys(KIND_RU).map((k) => { const st = stats.stats.find((x) => x.kind === k); const rule = stats.rules.find((r) => r.kind === k && r.personaId === '*'); const req = rule ? rule.requireApproval : k !== 'read';
+      return html`<tr key=${k}><td>${KIND_RU[k]}</td><td>${st?.sent ?? 0}</td><td>${pct(st?.unedited)}</td><td><label class="inline"><input type="checkbox" checked=${req} onChange=${(e) => act('POST', '/approval-rules', { kind: k, requireApproval: e.currentTarget.checked }).catch(() => {})} />обязательно</label></td></tr>`; })}</tbody></table></div>`;
+}
+/** A message waiting for the owner is read again by itself; once it is not waiting any more (approved in Telegram) it leaves the list. */
+const MESSAGE = { kind: 'message', url: (id) => `/messages/${id}` };
+function ApprovalCard({ m }) {
+  const text = useDraft(m.draftText ?? m.text); const lesson = useDraft(''); const reason = useDraft('');
+  const [scope, setScope] = useState('');
+  const a = agent(m.agentId); const prefix = `[${a?.alias} · ${role(a?.roleId)?.title}] `;
+  useEffect(() => { if (text.dirty && !scope && m.personaId) setScope('persona'); }, [text.dirty]);
+  return html`<${MsgHead} m=${m} /><div class="small muted">Уйдёт от твоего имени с префиксом: ${prefix}</div>
+    <${TextArea} draft=${text} sizeKey=${`approve:${m.id}`} />
+    <div class="row" style="margin-top:8px"><select value=${scope} onChange=${(e) => setScope(e.currentTarget.value)}><option value="">не сохранять урок</option>${m.personaId ? html`<option value="persona">урок для адресата: ${persona(m.personaId)?.name}</option>` : null}<option value="role">урок для роли: ${role(a?.roleId)?.title}</option><option value="all">урок для всех сообщений</option></select>
+      <div class="grow"><${TextInput} wide draft=${lesson} placeholder="Правило словами (необязательно): что агент должен делать иначе" /></div></div>
+    <div class="row" style="margin-top:8px"><${Act} cls="primary" path=${`/messages/${m.id}/approve`} body=${() => ({ text: text.value, lesson: scope ? { scope, text: lesson.value || undefined } : undefined })} ok="Отправлено" then=${() => { text.reset(text.value); lesson.reset(''); }}>Одобрить и отправить<//>
+      <div class="grow"><${TextInput} wide draft=${reason} placeholder="Причина отклонения" /></div>
+      <${Act} cls="danger" path=${`/messages/${m.id}/reject`} body=${() => { if (!reason.value.trim()) { toast('Напиши причину: агент её получит'); return false; } return { reason: reason.value, lessonScope: scope || undefined }; }} ok="Отклонено" then=${() => reason.reset('')}>Отклонить<//></div>`;
+}
+
+function ThreadPage({ arg }) {
+  const q = useQuery(pq(`/threads/${encodeURIComponent(arg)}`), { kinds: ['message'], match: inProject(P) });
+  if (!q.data) return html`<h1>Переписка</h1><${Loading} />`;
+  return html`<h1>Переписка</h1><${Cards} items=${q.data.messages} empty="В этом проекте такой переписки нет." render=${(m) => html`<${MsgHead} m=${m} /><${MsgText} m=${m} cls=${m.direction === 'in' ? 'in' : ''} />`} />`;
+}
+
+// ------------------------------------------------------------------ tasks
+function useTasks() { return useQuery(pq('/tasks'), { kinds: ['task', 'goal', 'checkpoint', 'agent'], match: inProject(P), throttle: 500 }); }
+
+function Tasks({ summary }) {
+  const q = useTasks();
+  const packages = useQuery(pq('/packages'), { kinds: ['meta', 'task'], match: (it) => inProject(P)(it) && (it.kind === 'meta' || !it.id), throttle: 1000 });
+  const f = { title: useDraft(''), desc: useDraft('') }; const [open, setOpen] = useState(false);
+  const goals = summary?.goals ?? [];
+  if (!q.data) return html`<h1>Задачи</h1><${Loading} />`;
+  const T = q.data.tasks; const byId = new Map(T.map((t) => [t.id, t]));
+  const roots = T.filter((t) => !t.parentId || !byId.has(t.parentId));
+  return html`<h1>Задачи</h1>
+    ${roots.length ? roots.map((t) => html`<${TaskNode} key=${t.id} t=${t} all=${T} cps=${q.data.checkpoints} goals=${goals} />`) : html`<${Empty}>Задач пока нет.<//>`}
+    <details onToggle=${(e) => setOpen(e.currentTarget.open)} data-form=${open ? 'open' : null}><summary>Добавить задачу самому</summary><div class="card">
+      <${Field} label="Заголовок"><${TextInput} wide draft=${f.title} placeholder="Заголовок" /><//><${Field} label="Описание"><${TextArea} draft=${f.desc} placeholder="Описание" /><//>
+      <div class="row" style="margin-top:10px"><${Act} cls="primary" path="/tasks" body=${() => ({ projectId: P, title: f.title.value, description: f.desc.value })} ok="Задача создана" then=${() => { f.title.reset(''); f.desc.reset(''); }}>Создать<//></div></div></details>
+    <${Section} title="Цели" count=${goals.length}>${goals.map((g) => html`<div class="card row" key=${g.id}><a class="grow" href=${`#goal/${g.id}`}>🎯 ${g.title}</a>${g.dueDate ? html`<span class="muted small">срок: ${dueText(g.dueDate)}</span>` : null}<${Chip}>принято ${g.counts?.accepted ?? 0} из ${g.counts?.total ?? 0}<//><${GoalStatus} g=${g} /></div>`)}<${GoalForm} /><//>
+    <${Section} title="Пакеты для тестировщиков" count=${packages.data?.packages.length}>${(packages.data?.packages ?? []).length ? packages.data.packages.map((p) => html`<div class="card" key=${p.id}><b>${p.title}</b> <${Chip} cls=${p.status === 'passed' ? 'ok' : p.status === 'failed' ? 'bad' : 'warn'}>${{ open: 'собирается', sent: 'у тестировщиков', passed: 'принят', failed: 'найдены дефекты' }[p.status]}<//><div class="small muted">${p.taskIds.map((id) => byId.get(id)?.title ?? id).join(' · ')}</div>${p.notes ? html`<div class="pre small">${p.notes}</div>` : null}</div>`) : html`<${Empty}>Нет.<//>`}<//>`;
+}
+
+function TaskNode({ t, all, cps, goals }) {
+  const kids = all.filter((x) => x.parentId === t.id);
+  return html`<${Card} k=${t.id} value=${{ t, cps: cps.filter((c) => c.taskId === t.id), goals }} render=${(v) => html`<${TaskCard} t=${v.t} all=${all} cps=${v.cps} goals=${v.goals} />`} />
+    ${kids.length ? html`<div class="tree">${kids.map((k) => html`<${TaskNode} key=${k.id} t=${k} all=${all} cps=${cps} goals=${goals} />`)}</div>` : null}`;
+}
+function TaskCard({ t, all, cps, goals }) {
+  const task = (id) => all.find((x) => x.id === id);
+  const usable = goals.filter((g) => g.status !== 'dropped' || g.id === t.goalId); const goalOf = (id) => goals.find((g) => g.id === id);
   const inherited = !t.goalId && t.goal ? goalOf(t.goal) : null;
-  const goalSel = goals.length ? h('select', { title: 'Цель, к которой ведёт задача', onchange: (e) => act('PATCH', `/tasks/${t.id}`, { goalId: e.target.value || null }, 'Изменено') }, h('option', { value: '' }, inherited ? `цель родителя: ${inherited.title}` : 'без цели'), goals.map((g) => h('option', { value: g.id, selected: g.id === t.goalId }, `🎯 ${g.title}`))) : null;
-  const pause = t.pausedReason ? h('button', { onclick: () => act('PATCH', `/tasks/${t.id}`, { pausedReason: null }, 'Пауза снята') }, 'Снять паузу')
-    : h('button', { title: 'Твоя пауза: задачу не запускают и о ней не напоминают, пока ты её не снимешь', onclick: () => { const r = prompt('Причина паузы (агенты её увидят)'); if (r && r.trim()) act('PATCH', `/tasks/${t.id}`, { pausedReason: r.trim() }, 'Задача на паузе'); } }, 'Пауза');
-  return [h('div', { class: 'card' }, h('div', { class: 'row top' }, h('div', { class: 'grow' }, h('b', {}, t.title), ' ', h('span', { class: `chip ${STATUS_CHIP[t.status] || ''}` }, STATUS_RU[t.status]), t.status === 'open' && !t.ready ? h('span', { class: 'chip', style: 'margin-left:4px' }, 'ждёт зависимости') : null,
-      t.externalKey ? h('span', { class: 'chip acc', style: 'margin-left:4px' }, t.externalKey) : null, t.takenOver ? h('span', { class: 'chip warn', style: 'margin-left:4px' }, 'забрал владелец') : null, t.staleBase ? h('span', { class: 'chip bad', style: 'margin-left:4px' }, 'базовая ветка изменилась') : null, t.merged ? h('span', { class: 'chip ok', style: 'margin-left:4px' }, 'слита') : null,
-      t.pausedReason ? h('span', { class: 'chip warn', style: 'margin-left:4px' }, `⏸ пауза: ${t.pausedReason}`) : null, t.goal && goalOf(t.goal) ? h('a', { class: 'chip acc', style: 'margin-left:4px;text-decoration:none', href: `#goal/${t.goal}` }, `🎯 ${goalOf(t.goal).title}`) : null),
-      status, assignee, goalSel, pause, (t.executorRef || t.prUrl) && !t.merged && (t.status === 'verify' || t.status === 'done') ? h('button', { onclick: () => act('POST', `/tasks/${t.id}/land`, {}, 'Слито') }, 'Слить') : null,
-      !t.takenOver ? h('button', { onclick: () => act('PATCH', `/tasks/${t.id}`, { takeOver: true }, 'Задача у тебя') }, 'Забрать себе') : null),
-    t.description ? h('details', {}, h('summary', {}, 'Описание'), h('div', { class: 'pre' }, t.description)) : null,
-    h('div', { class: 'small muted', style: 'margin-top:6px' }, [
+  const setStatus = (v) => { const note = v === 'obsolete' ? window.prompt('Почему задача неактуальна?') : undefined; if (v === 'obsolete' && !note) return; act('PATCH', `/tasks/${t.id}`, { status: v, note: note || undefined }).catch(() => {}); };
+  return html`<div class="row top"><div class="grow"><b>${t.title}</b> <${Chip} cls=${STATUS_CHIP[t.status] || ''}>${STATUS_RU[t.status]}<//>
+      ${t.status === 'open' && !t.ready ? html` <${Chip}>ждёт зависимости<//>` : null}${t.externalKey ? html` <${Chip} cls="acc">${t.externalKey}<//>` : null}${t.takenOver ? html` <${Chip} cls="warn">забрал владелец<//>` : null}${t.staleBase ? html` <${Chip} cls="bad">базовая ветка изменилась<//>` : null}${t.merged ? html` <${Chip} cls="ok">слита<//>` : null}
+      ${t.pausedReason ? html` <${Chip} cls="warn">⏸ пауза: ${t.pausedReason}<//>` : null}${t.goal && goalOf(t.goal) ? html` <a class="chip acc" style="text-decoration:none" href=${`#goal/${t.goal}`}>🎯 ${goalOf(t.goal).title}</a>` : null}</div>
+    <select value=${t.status} onChange=${(e) => setStatus(e.currentTarget.value)}>${Object.entries(STATUS_RU).map(([k, v]) => html`<option key=${k} value=${k}>${v}</option>`)}</select>
+    <select value=${t.assigneeId ?? ''} onChange=${(e) => e.currentTarget.value && act('PATCH', `/tasks/${t.id}`, { assigneeId: e.currentTarget.value }).catch(() => {})}><option value="">${t.takenOver ? 'у владельца' : 'не назначена'}</option>${M.agents.map((a) => html`<option key=${a.id} value=${a.id}>${a.alias}</option>`)}</select>
+    ${usable.length ? html`<select title="Цель, к которой ведёт задача" value=${t.goalId ?? ''} onChange=${(e) => act('PATCH', `/tasks/${t.id}`, { goalId: e.currentTarget.value || null }).then(() => toast('Изменено'), () => {})}><option value="">${inherited ? `цель родителя: ${inherited.title}` : 'без цели'}</option>${usable.map((g) => html`<option key=${g.id} value=${g.id}>🎯 ${g.title}</option>`)}</select>` : null}
+    ${t.pausedReason ? html`<${Act} method="PATCH" path=${`/tasks/${t.id}`} body=${{ pausedReason: null }} ok="Пауза снята">Снять паузу<//>`
+      : html`<${Act} method="PATCH" path=${`/tasks/${t.id}`} title="Твоя пауза: задачу не запускают и о ней не напоминают, пока ты её не снимешь" body=${() => { const r = window.prompt('Причина паузы (агенты её увидят)'); return r && r.trim() ? { pausedReason: r.trim() } : false; }} ok="Задача на паузе">Пауза<//>`}
+    ${(t.executorRef || t.prUrl) && !t.merged && (t.status === 'verify' || t.status === 'done') ? html`<${Act} path=${`/tasks/${t.id}/land`} body=${{}} ok="Слито">Слить<//>` : null}
+    ${!t.takenOver ? html`<${Act} method="PATCH" path=${`/tasks/${t.id}`} body=${{ takeOver: true }} ok="Задача у тебя">Забрать себе<//>` : null}</div>
+    ${t.description ? html`<details><summary>Описание</summary><div class="pre">${t.description}</div></details>` : null}
+    <div class="small muted" style="margin-top:6px">${[
       t.dependsOn.length ? `Зависит от: ${t.dependsOn.map((id) => task(id)?.title ?? id).join(', ')}` : null,
       t.intake ? `Входной контроль: ${t.intake.ready ? 'пройден' : `пробелов ${t.intake.gaps.length}`}${t.intake.gaps.length ? ` (${t.intake.gaps.map((g) => `${g.what}: ${g.resolution === 'self' ? 'сам' : 'нужен человек'}`).join('; ')})` : ''}` : null,
       t.executorRef ? `Исполнитель: ${t.executorRef}, ${t.executorStatus}${t.branch ? `, ветка ${t.branch}` : ''}` : null,
       t.baseTaskId ? `Начата от ветки задачи: ${task(t.baseTaskId)?.title ?? t.baseTaskId}` : null, cps.length ? `Чекпоинт у техлида: ${cps.map((c) => c.title).join(', ')}` : null, t.obsoleteReason ? `Неактуальна: ${t.obsoleteReason}` : null,
-    ].filter(Boolean).map((line) => h('div', {}, line)), t.prUrl ? h('div', {}, h('a', { href: t.prUrl, target: '_blank' }, t.prUrl)) : null)),
-  kids.length ? h('div', { class: 'tree' }, kids.map(taskNode)) : null];
+    ].filter(Boolean).map((line, i) => html`<div key=${i}>${line}</div>`)}${t.prUrl ? html`<div><a href=${t.prUrl} target="_blank" rel="noopener">${t.prUrl}</a></div>` : null}</div>`;
 }
 
-function projectRepos(p) {
-  const save = (repos, ok) => act('PATCH', `/projects/${p.id}`, { repos: repos.map((r) => ({ name: r.name, path: r.path, baseBranch: r.baseBranch || null })) }, ok);
-  const f = { name: watch(h('input', { type: 'text', placeholder: 'например, aya' })), path: watch(h('input', { type: 'text', class: 'wide', placeholder: '/путь/к/локальному/клону' })), branch: watch(h('input', { type: 'text', placeholder: 'пусто: основная ветка' })) };
-  return h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Команда делает себе клон каждого репозитория, и каждый агент получает свою рабочую копию. Когда репозиториев несколько, задача в коде относится к одному из них, по имени.'),
-    p.repos.length ? h('table', {}, h('tr', {}, h('th', {}, 'Имя'), h('th', {}, 'Локальный клон'), h('th', {}, 'Ветка проекта'), h('th', {}, '')),
-      p.repos.map((r) => h('tr', {}, h('td', {}, h('b', {}, r.name)), h('td', { class: 'small' }, r.path), h('td', {}, r.baseBranch || 'основная'),
-        h('td', {}, h('button', { onclick: () => confirm(`Отвязать репозиторий «${r.name}» от проекта? Сам репозиторий и рабочие копии агентов останутся на диске.`) && save(p.repos.filter((x) => x.name !== r.name), 'Отвязан') }, 'Отвязать'))))) : empty('Репозиториев нет: агенты работают без кода.'),
-    h('details', {}, h('summary', {}, 'Добавить репозиторий'), h('div', { class: 'row' }, field('Имя', f.name), h('div', { class: 'grow' }, field('Локальный клон', f.path)), field('Ветка проекта', f.branch)),
-      h('button', { class: 'primary', style: 'margin-top:8px', onclick: () => save([...p.repos, { name: f.name.value.trim(), path: f.path.value.trim(), baseBranch: f.branch.value.trim() }], 'Репозиторий добавлен') }, 'Добавить')));
+function TaskPage({ arg, summary }) {
+  const q = useTasks();
+  if (!q.data) return html`<h1>Задача</h1><${Loading} />`;
+  const t = q.data.tasks.find((x) => x.id === arg);
+  if (!t) return html`<h1>Задача</h1><${Empty}>В этом проекте такой задачи нет.<//>`;
+  return html`${t.goal ? html`<a href=${`#goal/${t.goal}`}>← К цели</a>` : null}<h1>Задача</h1><${TaskNode} t=${t} all=${q.data.tasks} cps=${q.data.checkpoints} goals=${summary?.goals ?? []} />`;
 }
 
-function integrationBranches(p) {
-  const names = watch(h('input', { type: 'text', class: 'wide', value: p.integrationBranches || '', placeholder: 'имена веток через запятую, например feature/big-thing' }));
-  return h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Ветки, где работа собирается и проверяется потом целиком. Если слияние делегировано техлиду, в них он сливает сам, без одобрения ревьюера и приёмки. В остальные ветки — только принятые задачи.'),
-    h('div', { class: 'row' }, h('div', { class: 'grow' }, names), h('button', { onclick: () => act('PATCH', `/projects/${p.id}`, { integrationBranches: names.value.trim() || null }, 'Сохранено') }, 'Сохранить')));
+// ------------------------------------------------------------------ team
+function Team() {
+  const agents = useQuery(pq('/agents'), { kinds: ['agent'], match: inProject(P), throttle: 1000 });
+  const schedules = useQuery(pq('/schedules'), { kinds: ['meta', 'agent'], match: (it) => inProject(P)(it) && (it.kind === 'meta' || !it.id), throttle: 1000 });
+  const A = agents.data?.agents;
+  const tree = (boss, depth) => (A ?? []).filter((a) => (a.reportsTo || null) === boss).map((a) => html`<${Card} key=${a.id} k=${a.id} value=${a} cls="card" render=${(x) => html`<${AgentCard} a=${x} depth=${depth} />`} />${tree(a.id, depth + 1)}`);
+  const [o1, s1] = useState(false); const [o2, s2] = useState(false); const [o3, s3] = useState(false); const [o4, s4] = useState(false);
+  return html`<h1>Команда</h1>
+    <${Section} title="Агенты" count=${A?.length}><p class="muted small">Вложенность показывает подчинение. Наверху владелец.</p>${A ? tree(null, 0) : html`<${Loading} />`}<//>
+    <details onToggle=${(e) => s1(e.currentTarget.open)} data-form=${o1 ? 'open' : null}><summary>Добавить агента</summary><${AgentForm} /></details>
+    <${Section} title="Роли" count=${M.roles.length}><p class="muted small">Роль общая для всех проектов: её текст и память получает каждый агент этой роли.</p>${M.roles.map((r) => html`<${Card} key=${r.id} k=${r.id} value=${r} render=${(x) => html`<${RoleCard} r=${x} />`} />`)}
+      <details onToggle=${(e) => s2(e.currentTarget.open)} data-form=${o2 ? 'open' : null}><summary>Добавить роль</summary><${RoleForm} /></details><//>
+    <${Section} title="Ключи"><${SecretsCard} /><//>
+    <${Section} title="Расписания" count=${schedules.data?.schedules.length}><p class="muted small">Агент спит, пока его не разбудит событие. Расписание будит его по часам с твоим поручением. Время местное для машины, где работает сервис.</p>
+      ${schedules.data ? html`<${Cards} items=${schedules.data.schedules} render=${(s) => html`<${ScheduleCard} s=${s} />`} />` : html`<${Loading} />`}
+      <details onToggle=${(e) => s3(e.currentTarget.open)} data-form=${o3 ? 'open' : null}><summary>Добавить расписание</summary><${ScheduleForm} /></details><//>
+    <${Section} title="Люди" count=${M.personas.length}>${M.personas.map((p) => html`<${Card} key=${p.id} k=${p.id} value=${p} render=${(x) => html`<${PersonaCard} p=${x} />`} />`)}
+      <details onToggle=${(e) => s4(e.currentTarget.open)} data-form=${o4 ? 'open' : null}><summary>Добавить человека</summary><${PersonaForm} p=${null} /></details><//>`;
 }
 
-function writeChannels(p) {
-  const ids = watch(h('input', { type: 'text', class: 'wide', value: p.writeChannels || '', placeholder: 'идентификаторы каналов через запятую, например C0BE6GMPWDN' }));
-  return h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Каналы Slack, где команда может отвечать в тредах от твоего имени. Каждый ответ ждёт твоего одобрения на странице «Сообщения». Новых тем в канале команда не заводит. Пусто: в каналы она не пишет вообще.'),
-    h('div', { class: 'row' }, h('div', { class: 'grow' }, ids), h('button', { onclick: () => act('PATCH', `/projects/${p.id}`, { writeChannels: ids.value.trim() || null }, 'Сохранено') }, 'Сохранить')));
+/** A text read only when its fold is opened: the memory of an agent or a role, the text of a role. */
+function OnDemand({ summary, url, kinds, children }) {
+  const [open, setOpen] = useState(false);
+  return html`<details onToggle=${(e) => setOpen(e.currentTarget.open)} data-form=${open ? 'open' : null}><summary>${summary}</summary>${open ? html`<${Loaded} url=${url} kinds=${kinds}>${children}<//>` : null}</details>`;
+}
+function Loaded({ url, kinds, children }) {
+  const q = useQuery(url, { kinds });
+  return q.data ? children(q.data) : html`<${Loading} />`;
+}
+function SaveText({ initial, placeholder, method, path, field, ok, minHeight, extra, sizeKey }) {
+  const d = useDraft(initial);
+  return html`<${TextArea} draft=${d} placeholder=${placeholder} style=${minHeight ? `min-height:${minHeight}px` : null} sizeKey=${sizeKey} />
+    <div class="row" style="margin-top:6px"><${Act} method=${method} path=${path} body=${() => (field === 'prompt' && !d.value.trim() ? false : { [field]: d.value })} ok=${ok} then=${() => d.reset(d.value)}>Сохранить<//>${extra}</div>`;
 }
 
-function reviewChannel(p) {
-  const id = watch(h('input', { type: 'text', value: p.reviewChannel || '', placeholder: 'например, C0AR331R3ED' }));
-  const who = watch(h('input', { type: 'text', class: 'wide', value: p.reviewers || '', placeholder: 'идентификаторы Slack через запятую, например U06M8H9RECQ' }));
-  const on = !!p.announceSince;
-  return h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Канал Slack, где команда объявляет PR на ревью. Нужен идентификатор канала, а не название. Что это твой PR и что ты сделал ревью, aya читает на GitHub сама; тексты шаблонные.'),
-    h('div', { class: 'row' }, field('Канал', id), h('div', { class: 'grow' }, field('Кого звать на ревью твоих PR', who)),
-      h('button', { onclick: () => act('PATCH', `/projects/${p.id}`, { reviewChannel: id.value.trim() || null, reviewers: who.value.trim() || null }, 'Сохранено') }, 'Сохранить')),
-    h('ul', { class: 'small', style: 'margin:10px 0 0;padding-left:18px' },
-      h('li', {}, 'Твои ревью: когда ты проверил открытый PR, техлид ставит на его сообщение ✅ или 💬 и строку в тред.'),
-      h('li', {}, on ? `Твои PR: объявляются в канале, если созданы после ${new Date(p.announceSince).toLocaleString('ru')}. ` : 'Твои PR в канале не объявляются. ',
-        h('button', { onclick: () => act('PATCH', `/projects/${p.id}`, { announceSince: on ? null : new Date().toISOString() }, on ? 'Выключено' : 'Включено с этого момента') }, on ? 'Выключить' : 'Включить с этого момента'))));
+function AgentCard({ a, depth }) {
+  const r = role(a.roleId); const note = useDraft('');
+  return html`<div style=${`margin-left:${Math.min(depth, 4) * 20}px`}>
+    <div class="row"><span class=${`dot ${a.running ? 'working' : a.status === 'paused' ? 'paused' : ''}`}></span><b>${a.alias}</b><${Chip}>${r?.title}<//><span class="muted small">${a.running ? 'работает' : a.status === 'paused' ? 'на паузе' : 'ждёт'}</span><span class="grow"></span>
+      <span class="muted small">$${a.costUsd.toFixed(2)}</span>${a.running ? html`<${Act} path=${`/agents/${a.id}/interrupt`} body=${{}} ok="Ход прерван">Прервать ход<//>` : null}
+      <${Act} method="PATCH" path=${`/agents/${a.id}`} body=${{ status: a.status === 'paused' ? 'idle' : 'paused' }}>${a.status === 'paused' ? 'Возобновить' : 'Пауза'}<//></div>
+    <div class="small muted" style="margin-top:4px">${r?.responsibilities}</div>
+    ${a.queued.length ? html`<div class="small" style="margin-top:6px">В очереди: ${a.queued.map((w) => html`<${Chip} key=${w.id} style="margin-right:4px">${w.title}<//>`)}</div>` : null}
+    ${a.lastRun?.summary ? html`<div class="quote small">${a.lastRun.summary}</div>` : null}${a.lastRun?.error ? html`<div class="chip bad">${a.lastRun.error.slice(0, 200)}</div>` : null}
+    <div class="row" style="margin-top:8px"><div class="grow"><${TextInput} wide draft=${note} placeholder=${`Написать ${a.alias}: указание или вопрос`} /></div><${Act} path=${`/agents/${a.id}/note`} body=${() => (note.value.trim() ? { text: note.value } : false)} ok="Передано" then=${() => note.reset('')}>Отправить<//></div>
+    <${OnDemand} summary="Память агента" url=${`/agents/${a.id}/memory`} kinds=${['agent']}>${(d) => html`<${SaveText} initial=${d.memory} placeholder="Память агента пуста" method="PATCH" path=${`/agents/${a.id}/memory`} field="memory" ok="Память сохранена" sizeKey=${`mem:${a.id}`} />`}<//></div>`;
 }
 
-function projectMemory(p) {
-  const memory = watch(h('textarea', { value: p.memory, placeholder: 'Память проекта пуста' }));
-  return h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Общие заметки команды: их видит каждый агент в начале каждого хода. Агенты дополняют их сами, ты можешь править.'), memory,
-    h('button', { style: 'margin-top:6px', onclick: () => act('PATCH', `/projects/${p.id}`, { memory: memory.value }, 'Память сохранена') }, 'Сохранить'));
+function AgentForm() {
+  const alias = useDraft(''); const [r, setR] = useState(M.roles[0]?.name ?? ''); const [boss, setBoss] = useState('');
+  return html`<div class="card row"><${Field} label="Имя"><${TextInput} draft=${alias} placeholder="Имя" /><//>
+    <${Field} label="Роль"><select value=${r} onChange=${(e) => setR(e.currentTarget.value)}>${M.roles.map((x) => html`<option key=${x.id} value=${x.name}>${x.title}</option>`)}</select><//>
+    <${Field} label="Подчиняется"><select value=${boss} onChange=${(e) => setBoss(e.currentTarget.value)}><option value="">владельцу</option>${M.agents.map((a) => html`<option key=${a.id} value=${a.id}>${a.alias}</option>`)}</select><//>
+    <${Act} cls="primary" path="/agents" body=${() => (alias.value.trim() ? { projectId: P, alias: alias.value.trim(), role: r, reportsTo: boss || null } : false)} ok="Агент добавлен" then=${() => alias.reset('')}>Добавить<//></div>`;
 }
 
-function globalMemory() {
-  const memory = watch(h('textarea', { value: S.globalMemory, placeholder: 'Общая память пуста' }));
-  return h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Твои правила для всех проектов и всех ролей. Их видит каждый агент в начале каждого хода. Пишешь их только ты.'), memory,
-    h('button', { style: 'margin-top:6px', onclick: () => act('PUT', '/memory', { memory: memory.value }, 'Память сохранена') }, 'Сохранить'));
+function RoleCard({ r }) {
+  return html`<div class="row"><b>${r.title}</b>${r.customPrompt ? html`<${Chip} cls="warn">текст изменён тобой<//>` : null}</div>
+    <div class="small muted" style="margin-top:4px">${r.responsibilities}</div>
+    ${r.mcp && r.mcp.length ? html`<div class="small muted" style="margin-top:4px">Внешние инструменты: ${r.mcp.map((m) => `${m.name} (${m.tools.join(', ')})`).join('; ')}</div>` : null}
+    <${OnDemand} summary="Память роли" url=${`/roles/${r.id}/text`} kinds=${['meta']}>${(d) => html`<p class="muted small">Что верно для этой роли в любом проекте: приёмы работы, твои правила для роли. Агенты дополняют её сами, ты можешь править.</p><${SaveText} initial=${d.memory} placeholder="Память роли пуста" method="PATCH" path=${`/roles/${r.id}`} field="memory" ok="Память сохранена" sizeKey=${`rmem:${r.id}`} />`}<//>
+    <${OnDemand} summary="Текст роли" url=${`/roles/${r.id}/text`} kinds=${['meta']}>${(d) => html`<p class="muted small">${d.customPrompt ? 'Это твой текст. Встроенный текст роли обновляется вместе с aya, твой остаётся как есть.' : 'Это встроенный текст, он обновляется вместе с aya. Если сохранишь правку, роль останется на твоём тексте и обновления встроенного до неё не дойдут. Для отдельного правила удобнее память роли.'}</p>
+      <${SaveText} initial=${d.promptText} method="PATCH" path=${`/roles/${r.id}`} field="prompt" ok="Текст роли сохранён" minHeight=${260} sizeKey=${`rtext:${r.id}`}
+        extra=${d.customPrompt && d.builtin ? html`<${Act} method="PATCH" path=${`/roles/${r.id}`} body=${{ resetPrompt: true }} confirm=${`Вернуть роли «${r.title}» встроенный текст? Твой текст будет потерян.`} ok="Возвращён встроенный текст">Вернуть встроенный<//>` : null} />`}<//>`;
 }
 
-function secretsCard() {
-  const box = h('div', {}, h('p', { class: 'muted small' }, 'Загружаю…'));
-  const name = watch(h('input', { type: 'text', placeholder: 'ИМЯ_КЛЮЧА' })); const value = watch(h('input', { type: 'password', class: 'wide', placeholder: 'значение', autocomplete: 'off' }));
-  const load = () => api('GET', '/secrets').then((r) => box.replaceChildren(r.names.length ? h('div', { class: 'row' }, r.names.map((n) => h('span', { class: 'chip' }, n, ' ', h('a', { href: '#', onclick: (e) => { e.preventDefault(); if (confirm(`Удалить ключ ${n}?`)) act('DELETE', `/secrets/${encodeURIComponent(n)}`, undefined, 'Удалён').then(load); } }, '×')))) : h('p', { class: 'muted small' }, 'Ключей пока нет.'))).catch((e) => box.replaceChildren(h('p', { class: 'muted small' }, String(e.message || e))));
-  load();
-  return h('div', { class: 'card' }, h('p', { class: 'muted small' }, 'Токены ботов и секреты внешних инструментов. Значение после сохранения не показывается никому, агенты видят только имена. В проекте и роли ключ указывается по имени, в настройках сервера — как ${ИМЯ}.'), box,
-    h('div', { class: 'row', style: 'margin-top:8px' }, name, h('div', { class: 'grow' }, value),
-      h('button', { class: 'primary', onclick: () => name.value.trim() && value.value && act('PUT', `/secrets/${encodeURIComponent(name.value.trim())}`, { value: value.value }, 'Ключ сохранён').then(() => { value.value = ''; load(); }) }, 'Сохранить')));
-}
-
-function projectPrivacy(p) {
-  const isolated = h('input', { type: 'checkbox', checked: !!p.isolated });
-  const tokenEnv = watch(h('input', { type: 'text', value: p.telegram?.tokenEnv || '', placeholder: 'имя ключа с токеном, например OWN_BOT_TOKEN' }));
-  const chatId = watch(h('input', { type: 'text', value: p.telegram?.chatId || '', placeholder: 'id чата, например 123456789' }));
-  return h('div', { class: 'card' },
-    h('label', { class: 'row' }, isolated, h('span', {}, 'Изолированный проект'), h('button', { onclick: () => act('PATCH', `/projects/${p.id}`, { isolated: isolated.checked }, 'Сохранено') }, 'Сохранить')),
-    h('p', { class: 'muted small' }, 'Что выучено из твоих замечаний здесь, остаётся правилом этого проекта и не уходит другим командам. Агенты проекта не читают правила, выученные в других проектах; твою общую память читают.'),
-    h('p', { class: 'muted small', style: 'margin-top:10px' }, 'Свой Telegram-бот: что ты пишешь ему, получает старший агент проекта; новости проекта идут туда, а не в общий чат. Токен в базу проекта не пишется: сохрани его в «Ключах» (страница «Команда») и укажи здесь имя ключа.'),
-    h('div', { class: 'row' }, h('div', { class: 'grow' }, tokenEnv), chatId,
-      h('button', { onclick: () => act('PATCH', `/projects/${p.id}`, { telegram: tokenEnv.value.trim() && chatId.value.trim() ? { tokenEnv: tokenEnv.value.trim(), chatId: chatId.value.trim() } : null }, 'Сохранено') }, 'Сохранить')));
-}
-
-function roleForm() {
-  const f = { name: watch(h('input', { type: 'text', placeholder: 'assistant' })), title: watch(h('input', { type: 'text', placeholder: 'Помощник' })),
-    resp: watch(h('textarea', { placeholder: 'За что отвечает' })), prompt: watch(h('textarea', { placeholder: 'Текст роли: кто она и как работает', style: 'min-height:160px' })),
-    tools: watch(h('input', { type: 'text', class: 'wide', placeholder: 'инструменты команды через запятую; пусто — общий набор' })),
-    mcp: watch(h('textarea', { placeholder: '[{"name": "mail", "command": "…", "args": [], "env": {"TOKEN": "${MAIL_TOKEN}"}, "tools": ["search"]}]' })) };
-  const send = () => {
+const MCP_EXAMPLE = '[{"name": "mail", "command": "…", "args": [], "env": {"TOKEN": "${MAIL_TOKEN}"}, "tools": ["search"]}]';
+function RoleForm() {
+  const f = { name: useDraft(''), title: useDraft(''), resp: useDraft(''), prompt: useDraft(''), tools: useDraft(''), mcp: useDraft('') };
+  const body = () => {
     let mcp = [];
-    try { mcp = f.mcp.value.trim() ? JSON.parse(f.mcp.value) : []; } catch { toast('Внешние инструменты: это не JSON'); return; }
-    act('POST', '/roles', { name: f.name.value.trim(), title: f.title.value.trim(), responsibilities: f.resp.value, prompt: f.prompt.value, tools: f.tools.value.split(',').map((x) => x.trim()).filter(Boolean), mcp }, 'Роль добавлена');
+    try { mcp = f.mcp.value.trim() ? JSON.parse(f.mcp.value) : []; } catch { toast('Внешние инструменты: это не JSON'); return false; }
+    return { name: f.name.value.trim(), title: f.title.value.trim(), responsibilities: f.resp.value, prompt: f.prompt.value, tools: f.tools.value.split(',').map((x) => x.trim()).filter(Boolean), mcp };
   };
-  return h('div', { class: 'card' }, h('div', { class: 'row' }, field('Имя (латиницей)', f.name), field('Название', f.title)), field('Обязанности', f.resp), field('Текст роли', f.prompt), field('Инструменты команды', f.tools),
-    field('Внешние инструменты (MCP)', f.mcp), h('p', { class: 'muted small' }, 'Сервер получает только PATH, HOME и свои переменные; ${ИМЯ} берётся из окружения сервиса. Роли доступны только перечисленные инструменты сервера.'),
-    h('button', { class: 'primary', style: 'margin-top:8px', onclick: send }, 'Добавить роль'));
+  return html`<div class="card"><div class="row"><${Field} label="Имя (латиницей)"><${TextInput} draft=${f.name} placeholder="assistant" /><//><${Field} label="Название"><${TextInput} draft=${f.title} placeholder="Помощник" /><//></div>
+    <${Field} label="Обязанности"><${TextArea} draft=${f.resp} placeholder="За что отвечает" /><//><${Field} label="Текст роли"><${TextArea} draft=${f.prompt} placeholder="Текст роли: кто она и как работает" style="min-height:160px" /><//>
+    <${Field} label="Инструменты команды"><${TextInput} wide draft=${f.tools} placeholder="инструменты команды через запятую; пусто — общий набор" /><//>
+    <${Field} label="Внешние инструменты (MCP)"><${TextArea} draft=${f.mcp} placeholder=${MCP_EXAMPLE} /><//>
+    <p class="muted small">Сервер получает только PATH, HOME и свои переменные; $${'{'}ИМЯ} берётся из окружения сервиса. Роли доступны только перечисленные инструменты сервера.</p>
+    <${Act} cls="primary" path="/roles" body=${body} ok="Роль добавлена" then=${() => Object.values(f).forEach((d) => d.reset(''))}>Добавить роль<//></div>`;
 }
 
-function roleCard(r) {
-  const memory = watch(h('textarea', { value: r.memory, placeholder: 'Память роли пуста' }));
-  const prompt = watch(h('textarea', { value: r.promptText, style: 'min-height:260px' }));
-  return h('div', { class: 'card' }, h('div', { class: 'row' }, h('b', {}, r.title), r.customPrompt ? h('span', { class: 'chip warn' }, 'текст изменён тобой') : null),
-    h('div', { class: 'small muted', style: 'margin-top:4px' }, r.responsibilities),
-    r.mcp && r.mcp.length ? h('div', { class: 'small muted', style: 'margin-top:4px' }, `Внешние инструменты: ${r.mcp.map((m) => `${m.name} (${m.tools.join(', ')})`).join('; ')}`) : null,
-    h('details', {}, h('summary', {}, 'Память роли'), h('p', { class: 'muted small' }, 'Что верно для этой роли в любом проекте: приёмы работы, твои правила для роли. Агенты дополняют её сами, ты можешь править.'), memory,
-      h('button', { style: 'margin-top:6px', onclick: () => act('PATCH', `/roles/${r.id}`, { memory: memory.value }, 'Память сохранена') }, 'Сохранить')),
-    h('details', {}, h('summary', {}, 'Текст роли'), h('p', { class: 'muted small' }, r.customPrompt ? 'Это твой текст. Встроенный текст роли обновляется вместе с aya, твой остаётся как есть.' : 'Это встроенный текст, он обновляется вместе с aya. Если сохранишь правку, роль останется на твоём тексте и обновления встроенного до неё не дойдут. Для отдельного правила удобнее память роли.'), prompt,
-      h('div', { class: 'row', style: 'margin-top:6px' }, h('button', { onclick: () => prompt.value.trim() && act('PATCH', `/roles/${r.id}`, { prompt: prompt.value }, 'Текст роли сохранён') }, 'Сохранить'),
-        r.customPrompt && r.builtin ? h('button', { onclick: () => confirm(`Вернуть роли «${r.title}» встроенный текст? Твой текст будет потерян.`) && act('PATCH', `/roles/${r.id}`, { resetPrompt: true }, 'Возвращён встроенный текст') }, 'Вернуть встроенный') : null)));
-}
-
-function knowledgeCard(k) {
-  const r = k.roleId ? role(k.roleId) : null; const p = k.projectId ? S.projects.find((x) => x.id === k.projectId) : null;
-  const reason = h('select', {}, h('option', { value: '' }, 'Причина отмены…'), Object.entries(S.revertReasons).map(([v, t]) => h('option', { value: v }, t)));
-  return h('div', { class: 'card' }, h('div', { class: 'row top' }, h('div', { class: 'grow' }, k.text), h('span', { class: `chip ${k.scope === 'all' ? 'acc' : ''}` }, k.scope === 'all' ? 'для всех' : k.scope === 'project' ? `только проект «${p ? p.name : '—'}»` : `роль: ${r ? r.title : '—'}`)),
-    h('div', { class: 'small muted', style: 'margin-top:4px' }, `${new Date(k.createdAt).toLocaleString('ru')}${p ? ` · из проекта «${p.name}»` : ''}${k.source === 'import' ? ' · перенесено из файла' : ''}${k.status === 'reverted' ? ` · отменено: ${S.revertReasons[k.revertReason] || k.revertReason || ''}` : ''}`),
-    k.basis ? h('details', {}, h('summary', {}, 'На чём основано'), h('div', { class: 'pre small' }, k.basis)) : null,
-    h('div', { class: 'row', style: 'margin-top:8px' }, k.status === 'active'
-      ? [reason, h('button', { onclick: () => (reason.value ? act('POST', `/knowledge/${k.id}/revert`, { reason: reason.value }, 'Отменено') : toast('Выбери причину')) }, 'Отменить')]
-      : h('button', { onclick: () => act('POST', `/knowledge/${k.id}/restore`, {}, 'Возвращено') }, 'Вернуть')));
+function SecretsCard() {
+  const q = useQuery('/secrets', { kinds: [] });
+  const name = useDraft(''); const value = useDraft('');
+  return html`<div class="card"><p class="muted small">Токены ботов и секреты внешних инструментов. Значение после сохранения не показывается никому, агенты видят только имена. В проекте и роли ключ указывается по имени, в настройках сервера — как $${'{'}ИМЯ}.</p>
+    ${!q.data ? (q.error ? html`<p class="muted small">${q.error.message}</p>` : html`<p class="muted small">Загружаю…</p>`) : q.data.names.length ? html`<div class="row">${q.data.names.map((n) => html`<${Chip} key=${n}>${n} <${Act} cls="link" method="DELETE" path=${`/secrets/${encodeURIComponent(n)}`} confirm=${`Удалить ключ ${n}?`} ok="Удалён" then=${q.reload}>×<//><//>`)}</div>` : html`<p class="muted small">Ключей пока нет.</p>`}
+    <div class="row" style="margin-top:8px"><${TextInput} draft=${name} placeholder="ИМЯ_КЛЮЧА" /><div class="grow"><input type="password" class="wide" placeholder="значение" autocomplete="off" value=${value.value} onInput=${(e) => value.set(e.currentTarget.value)} data-dirty=${value.dirty ? '1' : null} /></div>
+      <${Act} cls="primary" method="PUT" path=${`/secrets/${encodeURIComponent(name.value.trim())}`} body=${() => (name.value.trim() && value.value ? { value: value.value } : false)} ok="Ключ сохранён" then=${() => { value.reset(''); name.reset(''); q.reload(); }}>Сохранить<//></div></div>`;
 }
 
 /** How often or when a schedule runs, changed in place: minutes for an interval, the time of day for a daily one. */
-function timing(s) {
+function Timing({ s }) {
+  const every = !!s.everyMinutes; const d = useDraft(String(every ? s.everyMinutes : s.at ?? ''));
   if (s.once) return null;
-  const every = !!s.everyMinutes;
-  const input = watch(h('input', every ? { type: 'number', min: s.minMinutes ? 1 : 5, step: 5, value: s.everyMinutes, style: 'width:5em', title: 'Как часто, в минутах' } : { type: 'time', value: s.at, title: 'Во сколько' }));
-  const save = () => { const v = every ? Number(input.value) : input.value; if (!v || (every && v === s.everyMinutes) || (!every && v === s.at)) return; act('PATCH', `/schedules/${s.id}`, every ? { everyMinutes: v } : { at: v }, 'Расписание изменено'); };
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
-  return h('label', { class: 'inline' }, every ? 'каждые' : 'в', input, every ? 'мин' : null, h('button', { onclick: save }, 'Сохранить'));
+  const body = () => { const v = every ? Number(d.value) : d.value; if (!v || (every && v === s.everyMinutes) || (!every && v === s.at)) return false; return every ? { everyMinutes: v } : { at: v }; };
+  return html`<label class="inline">${every ? 'каждые' : 'в'}<input type=${every ? 'number' : 'time'} min=${every ? (s.minMinutes ? 1 : 5) : null} step=${every ? 5 : null} style=${every ? 'width:5em' : null} value=${d.value} onInput=${(e) => d.set(e.currentTarget.value)} data-dirty=${d.dirty ? '1' : null} />${every ? 'мин' : null}
+    <${Act} method="PATCH" path=${`/schedules/${s.id}`} body=${body} ok="Расписание изменено" then=${() => d.reset(d.value)}>Сохранить<//></label>`;
+}
+function ScheduleCard({ s }) {
+  const a = agent(s.agentId);
+  return html`<div class="row"><b>${s.title}</b><${Chip}>${a ? a.alias : s.agentId}<//><${Chip} cls="acc">${s.when}<//>${!s.enabled ? html`<${Chip} cls="warn">остановлено<//>` : null}<span class="grow"></span>
+      <span class="muted small">${s.enabled ? `следующий запуск: ${time(s.nextRunAt)}` : ''}</span><${Timing} s=${s} />
+      <${Act} method="PATCH" path=${`/schedules/${s.id}`} body=${{ enabled: !s.enabled }}>${s.enabled ? 'Остановить' : 'Включить'}<//>
+      <${Act} method="DELETE" path=${`/schedules/${s.id}`} confirm=${`Удалить расписание «${s.title}»?`} ok="Удалено">Удалить<//></div>
+    <div class="pre small" style="margin-top:6px">${s.text}</div>`;
+}
+function ScheduleForm() {
+  const [who, setWho] = useState(M.agents[0]?.id ?? '');
+  const f = { title: useDraft(''), text: useDraft(''), every: useDraft(''), fast: useDraft(''), at: useDraft(''), days: useDraft(''), hours: useDraft('') };
+  return html`<div class="card"><div class="row"><${Field} label="Кому"><select value=${who} onChange=${(e) => setWho(e.currentTarget.value)}>${M.agents.map((a) => html`<option key=${a.id} value=${a.id}>${a.alias} · ${role(a.roleId)?.title}</option>`)}</select><//><div class="grow"><${Field} label="Название"><${TextInput} wide draft=${f.title} placeholder="Название" /><//></div></div>
+    <${Field} label="Поручение"><${TextArea} draft=${f.text} placeholder="Поручение агенту: что проверить и что делать с найденным" /><//>
+    <div class="row"><${Field} label="Каждые N минут"><${TextInput} draft=${f.every} placeholder="например, 30" inputmode="numeric" /><//><${Field} label="при движении от N минут"><${TextInput} draft=${f.fast} placeholder="например, 1" inputmode="numeric" /><//><${Field} label="или в это время"><${TextInput} draft=${f.at} placeholder="ЧЧ:ММ" /><//><${Field} label="по дням недели (1 — понедельник)"><${TextInput} draft=${f.days} placeholder="1,2,3,4,5 (пусто: каждый день)" /><//><${Field} label="интервал — только в часы"><${TextInput} draft=${f.hours} placeholder="09:00-21:00 (пусто: круглые сутки)" /><//></div>
+    <div class="row" style="margin-top:8px"><${Act} cls="primary" path="/schedules" body=${() => ({ agentId: who, title: f.title.value, text: f.text.value, everyMinutes: f.every.value ? Number(f.every.value) : null, minMinutes: f.fast.value ? Number(f.fast.value) : null, at: f.at.value.trim() || null, hours: f.hours.value.trim() || null, days: f.days.value.trim() ? f.days.value.split(',').map((x) => Number(x.trim())) : null })} ok="Расписание создано" then=${() => Object.values(f).forEach((d) => d.reset(''))}>Создать<//></div></div>`;
 }
 
-function scheduleCard(s) {
-  const a = S.agents.find((x) => x.id === s.agentId);
-  return h('div', { class: 'card' }, h('div', { class: 'row' }, h('b', {}, s.title), h('span', { class: 'chip' }, a ? a.alias : s.agentId), h('span', { class: 'chip acc' }, s.when), !s.enabled ? h('span', { class: 'chip warn' }, 'остановлено') : null, h('span', { class: 'grow' }),
-      h('span', { class: 'muted small' }, s.enabled ? `следующий запуск: ${time(s.nextRunAt)}` : ''),
-      timing(s),
-      h('button', { onclick: () => act('PATCH', `/schedules/${s.id}`, { enabled: !s.enabled }) }, s.enabled ? 'Остановить' : 'Включить'),
-      h('button', { onclick: () => confirm(`Удалить расписание «${s.title}»?`) && act('DELETE', `/schedules/${s.id}`, undefined, 'Удалено') }, 'Удалить')),
-    h('div', { class: 'pre small', style: 'margin-top:6px' }, s.text));
+function ClassPicker({ value, onChange }) {
+  return html`<div class="row">${Object.entries(M.classes).map(([k, v]) => html`<label class="inline" key=${k} style="margin-right:10px"><input type="checkbox" checked=${value.includes(k)} onChange=${(e) => onChange(e.currentTarget.checked ? [...value, k] : value.filter((x) => x !== k))} />${v}</label>`)}</div>`;
+}
+function PersonaForm({ p }) {
+  const f = { name: useDraft(p?.name ?? ''), title: useDraft(p?.title ?? ''), expertise: useDraft(p?.expertise ?? ''), address: useDraft(p?.address ?? ''), hours: useDraft(String(p?.responseHours ?? 24)), limit: useDraft(p?.contactLimitPerWeek != null ? String(p.contactLimitPerWeek) : ''), notes: useDraft(p?.notes ?? '') };
+  const [req, setReq] = useState(p?.classesRequired ?? []); const [adv, setAdv] = useState(p?.classesAdvisory ?? []); const [subOn, setSubOn] = useState(!!p?.substituteOn); const [sub, setSub] = useState(p?.substituteClasses ?? []);
+  const body = () => ({ name: f.name.value, title: f.title.value, expertise: f.expertise.value, address: f.address.value, responseHours: Number(f.hours.value) || 24, contactLimitPerWeek: f.limit.value ? Number(f.limit.value) : null, notes: f.notes.value, classesRequired: req, classesAdvisory: adv, substituteOn: subOn, substituteClasses: sub });
+  return html`<div class="card"><div class="row"><div class="grow"><${Field} label="Имя"><${TextInput} wide draft=${f.name} /><//></div><div class="grow"><${Field} label="Должность"><${TextInput} wide draft=${f.title} /><//></div></div>
+    <${Field} label="Экспертиза"><${TextArea} draft=${f.expertise} /><//>
+    <div class="row"><${Field} label="Адрес в канале"><${TextInput} draft=${f.address} placeholder="@имя или #канал" /><//><${Field} label="Ждём ответа, часов"><${TextInput} draft=${f.hours} inputmode="numeric" /><//><${Field} label="Обращений в неделю"><${TextInput} draft=${f.limit} placeholder="без лимита" inputmode="numeric" /><//></div>
+    <${Field} label="Ответ обязателен для классов"><${ClassPicker} value=${req} onChange=${setReq} /><//><${Field} label="Только совет для классов"><${ClassPicker} value=${adv} onChange=${setAdv} /><//>
+    <${Field} label="Заметки"><${TextArea} draft=${f.notes} placeholder="Как человек предпочитает общаться, что ему важно" /><//>
+    <div style="margin-top:10px"><label class="inline"><input type="checkbox" checked=${subOn} onChange=${(e) => setSubOn(e.currentTarget.checked)} />ИИ-подмена включена (отвечает вместо человека, решения помечаются на пересмотр)</label></div>
+    <${Field} label="Подмена вправе решать классы (только обратимые решения)"><${ClassPicker} value=${sub} onChange=${setSub} /><//>
+    <div class="row" style="margin-top:10px"><${Act} cls="primary" method=${p ? 'PATCH' : 'POST'} path=${p ? `/personas/${p.id}` : '/personas'} body=${body} ok=${p ? 'Сохранено' : 'Добавлено'}>${p ? 'Сохранить' : 'Добавить'}<//></div></div>`;
+}
+function PersonaCard({ p }) {
+  const [open, setOpen] = useState(false);
+  if (p.isOwner) return html`<b>${p.name}</b> <${Chip} cls="acc">владелец<//><div class="small muted">Вершина иерархии: классифицирует решения, утверждает контакты и сообщения, может вмешаться на любом шаге.</div>`;
+  return html`<details onToggle=${(e) => setOpen(e.currentTarget.open)} data-form=${open ? 'open' : null}><summary><b>${p.name}</b>${p.title ? ` · ${p.title}` : ''}${p.substituteOn ? html`<${Chip} cls="warn" style="margin-left:8px">ИИ-подмена<//>` : null}<span class="muted small">${p.expertise ? ` — ${p.expertise.slice(0, 90)}` : ''}</span></summary>${open ? html`<${PersonaForm} p=${p} />` : null}</details>`;
 }
 
-function scheduleForm() {
-  const who = h('select', {}, S.agents.map((a) => h('option', { value: a.id }, `${a.alias} · ${role(a.roleId).title}`)));
-  const title = watch(h('input', { type: 'text', class: 'wide', placeholder: 'Название' })); const text = watch(h('textarea', { placeholder: 'Поручение агенту: что проверить и что делать с найденным' }));
-  const every = watch(h('input', { type: 'number', min: 5, placeholder: 'например, 30' })); const fast = watch(h('input', { type: 'number', min: 1, placeholder: 'например, 1' })); const at = watch(h('input', { type: 'text', placeholder: 'ЧЧ:ММ' })); const days = watch(h('input', { type: 'text', placeholder: '1,2,3,4,5 (пусто: каждый день)' })); const hours = watch(h('input', { type: 'text', placeholder: '09:00-21:00 (пусто: круглые сутки)' }));
-  return h('div', { class: 'card' }, h('div', { class: 'row' }, field('Кому', who), h('div', { class: 'grow' }, field('Название', title))), field('Поручение', text),
-    h('div', { class: 'row' }, field('Каждые N минут', every), field('при движении от N минут', fast), field('или в это время', at), field('по дням недели (1 — понедельник)', days), field('интервал — только в часы', hours)),
-    h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: () => act('POST', '/schedules', { agentId: who.value, title: title.value, text: text.value, everyMinutes: every.value ? Number(every.value) : null, minMinutes: fast.value ? Number(fast.value) : null, at: at.value.trim() || null, hours: hours.value.trim() || null, days: days.value.trim() ? days.value.split(',').map((x) => Number(x.trim())) : null }, 'Расписание создано') }, 'Создать')));
+// ------------------------------------------------------------------ style
+function Style() {
+  const q = useQuery('/lessons', { kinds: ['meta'] });
+  const text = useDraft(''); const [scope, setScope] = useState('all'); const [who, setWho] = useState('');
+  const options = scope === 'role' ? M.roles.map((r) => [r.id, r.title]) : scope === 'persona' ? M.personas.filter((p) => !p.isOwner).map((p) => [p.id, p.name]) : [];
+  useEffect(() => { setWho(options[0]?.[0] ?? ''); }, [scope]);
+  const groups = { all: [], role: [], persona: [] }; for (const l of q.data?.lessons ?? []) groups[l.scope].push(l);
+  const whoOf = (l) => (l.scope === 'role' ? role(l.scopeId)?.title : l.scope === 'persona' ? persona(l.scopeId)?.name : '');
+  return html`<h1>Стиль общения</h1><p class="muted">Правила, по которым агенты пишут людям. Они подставляются при составлении каждого сообщения, поэтому действуют сразу. Уроки появляются и из твоих правок при одобрении.</p>
+    <div class="card"><${Field} label="Новое правило"><${TextArea} draft=${text} placeholder="Например: без вступлений и благодарностей, сразу вопрос" /><//>
+      <div class="row" style="margin-top:8px">Действует на:<select value=${scope} onChange=${(e) => setScope(e.currentTarget.value)}>${Object.entries(SCOPE_RU).map(([k, v]) => html`<option key=${k} value=${k}>${v}</option>`)}</select>
+        ${scope !== 'all' ? html`<select value=${who} onChange=${(e) => setWho(e.currentTarget.value)}>${options.map(([v, t]) => html`<option key=${v} value=${v}>${t}</option>`)}</select>` : null}
+        <${Act} cls="primary" path="/lessons" body=${() => ({ scope, scopeId: scope === 'all' ? null : who, text: text.value })} ok="Правило добавлено" then=${() => text.reset('')}>Добавить<//></div></div>
+    ${!q.data ? html`<${Loading} />` : Object.entries(groups).map(([sc, list]) => html`<${Section} key=${sc} title=${`Охват: ${SCOPE_RU[sc]}`} count=${list.length}>
+      <${Cards} items=${list} empty="Нет." cls=${(l) => `card${l.active ? '' : ' off'}`} render=${(l) => html`<${LessonCard} l=${l} who=${whoOf(l)} />`} /><//>`)}`;
+}
+function LessonCard({ l, who }) {
+  const t = useDraft(l.text);
+  return html`<div class="row">${who ? html`<${Chip} cls="acc">${who}<//>` : null}<${Chip}>${{ edit: 'из твоей правки', rule: 'правило', reject: 'из отклонения' }[l.source]}<//><span class="muted small">${date(l.createdAt)}</span></div>
+    <${TextArea} draft=${t} sizeKey=${`lesson:${l.id}`} />
+    ${l.before ? html`<details><summary>Пример: было и стало</summary><div class="quote before">${l.before}</div>${l.after ? html`<div class="quote after">${l.after}</div>` : null}</details>` : null}
+    <div class="row" style="margin-top:8px"><${Act} method="PATCH" path=${`/lessons/${l.id}`} body=${() => ({ text: t.value })} ok="Сохранено" then=${() => t.reset(t.value)}>Сохранить текст<//><${Act} method="PATCH" path=${`/lessons/${l.id}`} body=${{ active: !l.active }}>${l.active ? 'Выключить' : 'Включить'}<//></div>`;
 }
 
-function agentForm() {
-  const alias = watch(h('input', { type: 'text', placeholder: 'Имя' })); const r = h('select', {}, S.roles.map((x) => h('option', { value: x.name }, x.title)));
-  const boss = h('select', {}, h('option', { value: '' }, 'владельцу'), S.agents.map((a) => h('option', { value: a.id }, a.alias)));
-  return h('div', { class: 'card row' }, field('Имя', alias), field('Роль', r), field('Подчиняется', boss),
-    h('button', { class: 'primary', onclick: () => alias.value.trim() && act('POST', '/agents', { projectId: S.projectId, alias: alias.value.trim(), role: r.value, reportsTo: boss.value || null }, 'Агент добавлен') }, 'Добавить'));
+// ------------------------------------------------------------------ autonomy
+function Autonomy() {
+  const q = useQuery(pq('/autonomy'), { kinds: ['decision', 'meta'], match: inProject(P), throttle: 1000 });
+  if (!q.data) return html`<h1>Автономия</h1><${Loading} />`;
+  const S = q.data; const classes = Object.keys(M.classes);
+  const lvl = (roleId, k) => S.levels.find((x) => x.roleId === roleId && x.klass === k)?.level ?? 1;
+  const st = (roleId, k) => S.stats.find((x) => x.roleId === roleId && x.klass === k);
+  const own = (roleId, k) => S.projectLevels.find((x) => x.roleId === roleId && x.klass === k)?.level ?? null;
+  const here = project()?.name ?? 'этом проекте';
+  const setLevel = (body, ok) => act('POST', '/autonomy', body).then(() => toast(ok), () => {});
+  return html`<h1>Автономия</h1>
+    <p class="muted">Ступень 1: всё классифицируешь ты. Ступень 2: агент решает сам, ты видишь решение и можешь отменить. Ступень 3: полная автономия с выборочной проверкой. Необратимые решения всегда идут к тебе, на любой ступени.</p>
+    <p class="muted">Общая ступень действует во всех проектах. Для проекта «${here}» можно задать свою: она важнее общей.</p>
+    ${M.roles.map((r) => html`<div class="card scroll" key=${r.id}><h3>${r.title}</h3><table><tbody><tr><th>Класс решений</th><th>Ты классифицировал</th><th>Самооценка совпала</th><th>Рекомендация принята</th><th>Отменено тобой</th><th>Общая ступень</th><th>В проекте «${here}»</th></tr>
+      ${classes.map((k) => { const s = st(r.id, k); return html`<tr key=${k}><td>${M.classes[k]}</td><td>${s?.classified ?? 0}</td><td>${s?.classified ? `${s.matched} из ${s.classified}` : '—'}</td><td>${s?.resolved ? `${s.recommended} из ${s.resolved}` : '—'}</td><td>${s?.overridden ?? 0}</td>
+        <td><select value=${String(lvl(r.id, k))} onChange=${(e) => setLevel({ roleId: r.id, klass: k, level: Number(e.currentTarget.value) }, 'Ступень изменена')}>${[1, 2, 3].map((n) => html`<option key=${n} value=${String(n)}>${n}</option>`)}</select></td>
+        <td><select value=${String(own(r.id, k) ?? '')} onChange=${(e) => setLevel({ roleId: r.id, klass: k, level: e.currentTarget.value ? Number(e.currentTarget.value) : null, projectId: P }, 'Ступень проекта изменена')}>${[['', 'как общая'], ['1', '1'], ['2', '2'], ['3', '3']].map(([v, t]) => html`<option key=${v} value=${v}>${t}</option>`)}</select></td></tr>`; })}</tbody></table></div>`)}`;
 }
 
-function agentCard(a, depth) {
-  const r = role(a.roleId); const note = watch(h('input', { type: 'text', class: 'wide', placeholder: `Написать ${a.alias}: указание или вопрос` }));
-  const memory = watch(h('textarea', { value: a.memory, placeholder: 'Память агента пуста' }));
-  return h('div', { class: 'card', style: `margin-left:${depth * 26}px` }, h('div', { class: 'row' }, h('span', { class: `dot ${a.running ? 'working' : a.status === 'paused' ? 'paused' : ''}` }), h('b', {}, a.alias), h('span', { class: 'chip' }, r.title), h('span', { class: 'muted small' }, a.running ? 'работает' : a.status === 'paused' ? 'на паузе' : 'ждёт'), h('span', { class: 'grow' }),
-      h('span', { class: 'muted small' }, `$${a.costUsd.toFixed(2)}`), a.running ? h('button', { onclick: () => act('POST', `/agents/${a.id}/interrupt`, {}, 'Ход прерван') }, 'Прервать ход') : null,
-      h('button', { onclick: () => act('PATCH', `/agents/${a.id}`, { status: a.status === 'paused' ? 'idle' : 'paused' }) }, a.status === 'paused' ? 'Возобновить' : 'Пауза')),
-    h('div', { class: 'small muted', style: 'margin-top:4px' }, r.responsibilities),
-    a.queued.length ? h('div', { class: 'small', style: 'margin-top:6px' }, 'В очереди: ', a.queued.map((w) => h('span', { class: 'chip', style: 'margin-right:4px' }, w.title))) : null,
-    a.lastRun?.summary ? h('div', { class: 'quote small' }, a.lastRun.summary) : null, a.lastRun?.error ? h('div', { class: 'chip bad' }, a.lastRun.error.slice(0, 200)) : null,
-    h('div', { class: 'row', style: 'margin-top:8px' }, h('div', { class: 'grow' }, note), h('button', { onclick: () => note.value.trim() && act('POST', `/agents/${a.id}/note`, { text: note.value }, 'Передано') }, 'Отправить')),
-    h('details', {}, h('summary', {}, 'Память агента'), memory, h('button', { style: 'margin-top:6px', onclick: () => act('PATCH', `/agents/${a.id}/memory`, { memory: memory.value }, 'Память сохранена') }, 'Сохранить')));
+// ------------------------------------------------------------------ the dashboard of assignments
+const reqOpen = new Set();
+function Inbox() {
+  const [filter, setFilter] = useState('');
+  const inbox = useQuery('/inbox', { kinds: ['decision', 'message', 'task', 'meta', 'project', 'assignment'], throttle: 1000 });
+  const list = useQuery(`/assignments/list${filter ? `?project=${encodeURIComponent(filter)}` : ''}`, { kinds: ['assignment'], match: (it, d) => !it.id || ![...(d?.items ?? []), ...(d?.pinned ?? [])].some((x) => x.id === it.id) });
+  const [older, setOlder] = useState({ items: [], next: undefined });
+  useEffect(() => setOlder({ items: [], next: undefined }), [filter]);
+  const I = inbox.data; const L = list.data;
+  if (!I) return html`<h1>Поручения</h1><${Loading} />`;
+  const KIND = { decision: 'решение', message: 'сообщение на одобрение', contact: 'контакт на утверждение', merge: 'слияние', person: 'карточка человека' };
+  const go = (w) => { chooseProject(w.projectId); location.hash = `#${w.page}`; };
+  const total = Object.values(L?.counts ?? {}).reduce((a, b) => a + b, 0);
+  const seen = new Set((L?.items ?? []).map((x) => x.id));
+  const rows = [...(L?.items ?? []), ...older.items.filter((x) => !seen.has(x.id))];
+  const next = older.next === undefined ? L?.next : older.next;
+  return html`<h1>Поручения</h1>
+    <p class="muted">Всё, что ты поручил агентам во всех проектах, и что они ответили. Строка раскрывается в полный ответ. Сверху то, что стоит, пока ты не решишь.</p>
+    <div class="grid"><${Stat} n=${I.assignments.total} l="поручений всего" /><${Stat} n=${I.assignments.done} l="с ответом" /><${Stat} n=${I.assignments.active} l="в работе" />
+      <${Stat} n=${I.waiting.length} l="ждёт тебя" attn=${I.waiting.length > 0} /><${Stat} n=${I.gaps.length} l="нечем сделать" attn=${I.gaps.length > 0} /><${Stat} n=${`$${I.assignments.costUsd.toFixed(2)}`} l="стоили ответы" /></div>
+    ${I.waiting.length ? html`<${Section} title="Ждёт тебя" count=${I.waiting.length}><${Cards} items=${I.waiting} keyOf=${(w) => `${w.kind}:${w.id ?? `${w.agentId}:${w.personaId}`}`} cls="card attn" render=${(w) => html`<${WaitingCard} w=${w} KIND=${KIND} go=${go} />`} /><//>` : null}
+    ${I.reports.length ? html`<${Section} title="Команда сообщает" count=${I.reports.length}><details open><summary>Последнее: ${new Date(I.reports[0].at).toLocaleString('ru')}</summary>
+      <${Cards} items=${I.reports} render=${(r) => html`<div class="row"><${Chip} cls="acc">${r.project}<//><b>${r.agent}</b><span class="muted small">${new Date(r.at).toLocaleString('ru')}</span><span class="grow"></span><${Act} title="Убрать из списка: разобрано или больше не нужно" path=${`/reports/${r.id}/settle`} body=${{}} ok="Снято">Разобрано<//></div><div class="pre" style="margin-top:6px">${r.text}</div>`} /></details><//>` : null}
+    ${I.gaps.length ? html`<${Section} title="Команде нечем это сделать" count=${I.gaps.length}><p class="muted small">Здесь не вопросы к тебе, а то, чего не хватает самой aya: инструмента, параметра или доступа. Когда это добавлено, закрой запись: агентов разбудят, и работа продолжится.</p>
+      <${Cards} items=${I.gaps} cls="card attn" render=${(g) => html`<${GapCard} g=${g} />`} /><//>` : null}
+    ${I.atExecutor.length ? html`<${Section} title="Сейчас у исполнителя" count=${I.atExecutor.length}>${I.atExecutor.map((t) => html`<div class="card row" key=${t.taskId}><${Chip} cls="acc">${t.project}<//><${Chip}>${t.executorStatus || ''}<//><span class="grow">${t.title}</span>${t.executorUrl ? html`<a href=${t.executorUrl} target="_blank" rel="noopener">Открыть в sdlc</a>` : null}</div>`)}<//>` : null}
+    ${L?.pinned.length ? html`<${Section} title="Закреплённые" count=${L.pinned.length}><${Cards} items=${L.pinned} cls="card-wrap" render=${(x) => html`<${AssignmentRow} x=${x} />`} /><//>` : null}
+    <${Section} title="Поручения и ответы">
+      <div class="row">${[['', `Все (${total})`], ...(L?.projects ?? []).filter((p) => L.counts[p.id]).map((p) => [p.id, `${p.name} (${L.counts[p.id]})`])].map(([id, label]) => html`<button key=${id} class=${id === filter ? 'primary' : ''} onClick=${() => setFilter(id)}>${label}</button>`)}</div>
+      ${!L ? html`<${Loading} />` : html`<${Cards} items=${rows} cls="card-wrap" empty=${L.pinned.length ? 'Остальных нет: всё закреплено.' : 'Поручений пока не было. Написать агенту можно на странице «Команда».'} render=${(x) => html`<${AssignmentRow} x=${x} />`} />`}
+      ${next ? html`<button class="more" onClick=${async () => { const r = await get(`/assignments/list?${filter ? `project=${encodeURIComponent(filter)}&` : ''}cursor=${encodeURIComponent(next)}`); setOlder((o) => ({ items: [...o.items, ...r.items], next: r.next })); }}>Показать ещё</button>` : null}<//>`;
 }
-
-function classPicker(selected) {
-  const boxes = Object.entries(S.classes).map(([k, v]) => { const cb = h('input', { type: 'checkbox', checked: selected.includes(k), value: k }); return h('label', { class: 'inline', style: 'margin-right:10px' }, cb, v); });
-  const el = h('div', { class: 'row' }, boxes); el.values = () => [...el.querySelectorAll('input:checked')].map((x) => x.value);
-  el.addEventListener('change', () => { dirty = true; });
-  return el;
+function GapCard({ g }) {
+  const note = useDraft('');
+  return html`<div class="row"><${Chip} cls="acc">${g.project}<//><span class="muted small">${g.agent} · ${new Date(g.createdAt).toLocaleString('ru')}</span></div>
+    <div style="margin-top:6px"><b>${g.what}</b></div><div class="small">Не хватает: ${g.needed}</div>${g.task ? html`<div class="small muted">Задача: ${g.task}</div>` : null}
+    <div class="row" style="margin-top:8px"><div class="grow"><${TextInput} wide draft=${note} placeholder="Что изменилось (агенты это прочитают)" /></div><${Act} path=${`/gaps/${g.id}/close`} body=${() => ({ note: note.value || undefined })} ok="Закрыто, агенты разбужены">Закрыть<//></div>`;
 }
-
-function personaForm(p) {
-  const f = { name: watch(h('input', { type: 'text', class: 'wide', value: p?.name ?? '' })), title: watch(h('input', { type: 'text', class: 'wide', value: p?.title ?? '' })), expertise: watch(h('textarea', { value: p?.expertise ?? '' })), address: watch(h('input', { type: 'text', value: p?.address ?? '', placeholder: '@имя или #канал' })), hours: watch(h('input', { type: 'number', value: p?.responseHours ?? 24, min: '1' })), limit: watch(h('input', { type: 'number', value: p?.contactLimitPerWeek ?? '', placeholder: 'без лимита', min: '1' })), notes: watch(h('textarea', { value: p?.notes ?? '', placeholder: 'Как человек предпочитает общаться, что ему важно' })), req: classPicker(p?.classesRequired ?? []), adv: classPicker(p?.classesAdvisory ?? []), subOn: h('input', { type: 'checkbox', checked: p?.substituteOn }), sub: classPicker(p?.substituteClasses ?? []) };
-  const body = () => ({ name: f.name.value, title: f.title.value, expertise: f.expertise.value, address: f.address.value, responseHours: Number(f.hours.value) || 24, contactLimitPerWeek: f.limit.value ? Number(f.limit.value) : null, notes: f.notes.value, classesRequired: f.req.values(), classesAdvisory: f.adv.values(), substituteOn: f.subOn.checked, substituteClasses: f.sub.values() });
-  return h('div', { class: 'card' }, h('div', { class: 'row' }, h('div', { class: 'grow' }, field('Имя', f.name)), h('div', { class: 'grow' }, field('Должность', f.title))), field('Экспертиза', f.expertise),
-    h('div', { class: 'row' }, field('Адрес в канале', f.address), field('Ждём ответа, часов', f.hours), field('Обращений в неделю', f.limit)), field('Ответ обязателен для классов', f.req), field('Только совет для классов', f.adv), field('Заметки', f.notes),
-    h('div', { style: 'margin-top:10px' }, h('label', { class: 'inline' }, f.subOn, 'ИИ-подмена включена (отвечает вместо человека, решения помечаются на пересмотр)')), field('Подмена вправе решать классы (только обратимые решения)', f.sub),
-    h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'primary', onclick: () => (p ? act('PATCH', `/personas/${p.id}`, body(), 'Сохранено') : act('POST', '/personas', body(), 'Добавлено')) }, p ? 'Сохранить' : 'Добавить')));
+/** An assignment of the owner: one line with the gist of the answer; unfolded, the whole answer, read then. */
+function AssignmentRow({ x: initial }) {
+  const x = useEntity('assignment', initial.id, initial, `/assignments/${initial.id}`) ?? initial;
+  const [open, setOpen] = useState(reqOpen.has(initial.id));
+  const L = { queued: ['в очереди', ''], running: ['в работе', 'acc'], done: ['есть ответ', 'ok'], failed: ['сбой', 'bad'], aborted: ['прервано', 'warn'] };
+  const [label, chip] = L[x.status] || [x.status, ''];
+  const ask = x.text.replace(/^\s*(Задача от владельца|Ответ владельца|Решение владельца)[^.:]*[.:]\s*/, '');
+  const gist = x.gist ?? (x.answer.split('\n').map((l) => l.replace(/^[#>*\-\s]+/, '').replace(/[*`]/g, '').trim()).find((l) => l.length > 20) || '').slice(0, 220);
+  return html`<details class="card" open=${open} onToggle=${(e) => { const o = e.currentTarget.open; if (o) reqOpen.add(x.id); else reqOpen.delete(x.id); setOpen(o); }}>
+    <summary><span class="row"><${Chip} cls=${chip}>${label}<//><${Chip} cls="acc">${x.project}<//><b>${x.agent}</b><span class="muted small">${x.role} · ${new Date(x.createdAt).toLocaleString('ru')}${x.answeredAt ? ` → ${time(x.answeredAt)}` : ''}${x.costUsd ? ` · $${x.costUsd.toFixed(2)}` : ''}</span><span class="grow"></span>
+      <${Act} title=${x.pinned ? 'Убрать из закреплённых' : 'Держать наверху, чтобы не уходило в историю'} path=${`/assignments/${x.id}/pin`} body=${{ pinned: !x.pinned }} ok=${x.pinned ? 'Откреплено' : 'Закреплено'}>${x.pinned ? 'Открепить' : 'Закрепить'}<//></span>
+      <div style="margin-top:6px">${ask.length > 200 ? `${ask.slice(0, 200)}…` : ask}</div>${gist ? html`<div class="muted small" style="margin-top:4px">→ ${gist}</div>` : null}</summary>
+    ${open ? html`<${Loaded} url=${`/assignments/${x.id}`} kinds=${['assignment']}>${(full) => html`<div class="quote small pre">${full.text}</div>${full.error ? html`<div class="chip bad">${full.error.slice(0, 300)}</div>` : null}${full.answer ? md(full.answer) : html`<${Empty}>Ответа ещё нет.<//>`}`}<//>` : null}</details>`;
 }
-
-function personaCard(p) {
-  if (p.isOwner) return h('div', { class: 'card' }, h('b', {}, p.name), ' ', h('span', { class: 'chip acc' }, 'владелец'), h('div', { class: 'small muted' }, 'Вершина иерархии: классифицирует решения, утверждает контакты и сообщения, может вмешаться на любом шаге.'));
-  return h('details', { class: 'card' }, h('summary', {}, h('b', {}, p.name), p.title ? ` · ${p.title}` : '', p.substituteOn ? h('span', { class: 'chip warn', style: 'margin-left:8px' }, 'ИИ-подмена') : null, h('span', { class: 'muted small' }, p.expertise ? ` — ${p.expertise.slice(0, 90)}` : '')), personaForm(p));
-}
-
-// ------------------------------------------------------------------ live updates
-let REQ = null; let reqProject = ''; const reqOpen = new Set(); const reviewOpen = new Set();
-/** Does something from the dashboard and shows the result there: the page stays where the owner is. */
-async function actHere(method, path, body, okText) { await api(method, path, body); if (okText) toast(okText); REQ = await api('GET', '/assignments'); await load(true); }
 
 /** One thing that waits for the owner, with what can be done about it right here. */
-function waitingCard(w, KIND, go) {
-  const head = h('div', { class: 'row' }, h('span', { class: 'chip acc' }, w.project), h('span', { class: 'chip warn' }, KIND[w.kind]), w.by ? h('span', { class: 'muted small' }, w.kind === 'message' ? `${w.by} → ${w.to}` : w.kind === 'merge' ? `делал(а) ${w.by}` : `предлагает ${w.by}`) : null, h('span', { class: 'grow' }),
-    w.executorUrl ? h('a', { href: w.executorUrl, target: '_blank', rel: 'noopener', class: 'small' }, 'Открыть в sdlc') : null, w.prUrl ? h('a', { href: w.prUrl, target: '_blank', rel: 'noopener', class: 'small' }, 'PR') : null,
-    h('button', { onclick: () => go(w) }, 'Подробно'));
+function WaitingCard({ w, KIND, go }) {
+  const comment = useDraft(''); const reason = useDraft('');
+  const head = html`<div class="row"><${Chip} cls="acc">${w.project}<//><${Chip} cls="warn">${KIND[w.kind]}<//>${w.by ? html`<span class="muted small">${w.kind === 'message' ? `${w.by} → ${w.to}` : w.kind === 'merge' ? `делал(а) ${w.by}` : `предлагает ${w.by}`}</span>` : null}<span class="grow"></span>
+    ${w.executorUrl ? html`<a href=${w.executorUrl} target="_blank" rel="noopener" class="small">Открыть в sdlc</a>` : null}${w.prUrl ? html`<a href=${w.prUrl} target="_blank" rel="noopener" class="small">PR</a>` : null}<button onClick=${() => go(w)}>Подробно</button></div>`;
   if (w.kind === 'decision') {
-    const comment = watch(h('input', { type: 'text', class: 'wide', placeholder: 'Комментарий к решению (необязательно)' }));
-    const choose = (key) => actHere('POST', `/decisions/${w.id}/${w.status === 'candidate' ? 'classify' : 'override'}`, w.status === 'candidate' ? { pivotal: w.proposedPivotal, decider: { kind: 'owner' }, chosen: key, comment: comment.value || undefined } : { chosen: key, comment: comment.value || undefined }, `Решено: ${key}`);
-    return h('div', { class: 'card attn' }, head, h('div', { style: 'margin-top:6px' }, h('b', {}, w.title)),
-      w.context ? h('details', {}, h('summary', {}, 'Суть вопроса'), md(w.context), w.rationale ? h('p', { class: 'small muted' }, `Обоснование рекомендации: ${w.rationale}`) : null) : null,
-      h('div', { style: 'margin-top:8px;display:flex;flex-direction:column;gap:6px' }, w.options.map((o) => h('div', { class: 'row' }, h('button', { class: o.key === w.recommendation ? 'primary' : '', onclick: () => choose(o.key) }, `Выбрать ${o.key}`), h('div', { class: 'grow' }, o.label, o.key === w.recommendation ? h('span', { class: 'chip ok', style: 'margin-left:6px' }, 'рекомендация') : null, o.consequences ? h('div', { class: 'small muted' }, o.consequences) : null)))),
-      h('div', { class: 'row', style: 'margin-top:8px' }, h('div', { class: 'grow' }, comment),
-        w.status === 'candidate' && w.proposedDecider.kind !== 'owner' ? h('button', { title: 'Принять оценку агента: решение примет тот, кого он назвал', onclick: () => actHere('POST', `/decisions/${w.id}/classify`, { pivotal: w.proposedPivotal, decider: w.proposedDecider }, 'Передано') }, `Пусть решает ${w.proposedDeciderName} (выберет ${w.recommendation})`) : null));
+    const choose = (key) => ({ path: `/decisions/${w.id}/${w.status === 'candidate' ? 'classify' : 'override'}`, body: () => (w.status === 'candidate' ? { pivotal: w.proposedPivotal, decider: { kind: 'owner' }, chosen: key, comment: comment.value || undefined } : { chosen: key, comment: comment.value || undefined }) });
+    return html`${head}<div style="margin-top:6px"><b>${w.title}</b></div>
+      ${w.context ? html`<details><summary>Суть вопроса</summary>${md(w.context)}${w.rationale ? html`<p class="small muted">Обоснование рекомендации: ${w.rationale}</p>` : null}</details>` : null}
+      <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px">${w.options.map((o) => { const c = choose(o.key); return html`<div class="row" key=${o.key}><${Act} cls=${o.key === w.recommendation ? 'primary' : ''} path=${c.path} body=${c.body} ok=${`Решено: ${o.key}`}>Выбрать ${o.key}<//><div class="grow">${o.label}${o.key === w.recommendation ? html`<${Chip} cls="ok" style="margin-left:6px">рекомендация<//>` : null}${o.consequences ? html`<div class="small muted">${o.consequences}</div>` : null}</div></div>`; })}</div>
+      <div class="row" style="margin-top:8px"><div class="grow"><${TextInput} wide draft=${comment} placeholder="Комментарий к решению (необязательно)" /></div>
+        ${w.status === 'candidate' && w.proposedDecider.kind !== 'owner' ? html`<${Act} title="Принять оценку агента: решение примет тот, кого он назвал" path=${`/decisions/${w.id}/classify`} body=${{ pivotal: w.proposedPivotal, decider: w.proposedDecider }} ok="Передано">Пусть решает ${w.proposedDeciderName} (выберет ${w.recommendation})<//>` : null}</div>`;
   }
   if (w.kind === 'merge') {
-    return h('div', { class: 'card attn' }, head, h('div', { style: 'margin-top:6px' }, h('b', {}, w.title)),
-      h('div', { class: 'small muted' }, `Работа готова и ждёт слияния в ${w.into}. ${w.accepted ? 'Приёмка пройдена.' : 'Приёмка ещё не пройдена: задача на проверке.'}`),
-      h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: () => confirm(`Слить «${w.title}» в ${w.into}? Отменить слияние из aya нельзя.`) && actHere('POST', `/tasks/${w.id}/land`, {}, 'Слито') }, 'Слить'),
-        w.prUrl ? h('a', { href: w.prUrl, target: '_blank', rel: 'noopener' }, 'Посмотреть PR') : null));
+    return html`${head}<div style="margin-top:6px"><b>${w.title}</b></div><div class="small muted">Работа готова и ждёт слияния в ${w.into}. ${w.accepted ? 'Приёмка пройдена.' : 'Приёмка ещё не пройдена: задача на проверке.'}</div>
+      <div class="row" style="margin-top:8px"><${Act} cls="primary" path=${`/tasks/${w.id}/land`} body=${{}} confirm=${`Слить «${w.title}» в ${w.into}? Отменить слияние из aya нельзя.`} ok="Слито">Слить<//>${w.prUrl ? html`<a href=${w.prUrl} target="_blank" rel="noopener">Посмотреть PR</a>` : null}</div>`;
   }
   if (w.kind === 'message') {
-    const reason = watch(h('input', { type: 'text', class: 'wide', placeholder: 'Причина, если отклоняешь' }));
-    return h('div', { class: 'card attn' }, head, h('div', { class: 'quote pre' }, w.draft),
-      h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: () => actHere('POST', `/messages/${w.id}/approve`, {}, 'Отправлено') }, 'Одобрить как есть'), h('div', { class: 'grow' }, reason),
-        h('button', { onclick: () => (reason.value.trim() ? actHere('POST', `/messages/${w.id}/reject`, { reason: reason.value.trim() }, 'Отклонено') : toast('Напиши причину')) }, 'Отклонить')),
-      h('p', { class: 'small muted' }, 'Поправить текст перед отправкой и сохранить урок стиля можно в «Подробно».'));
+    return html`${head}<div class="quote pre">${w.draft}</div>
+      <div class="row" style="margin-top:8px"><${Act} cls="primary" path=${`/messages/${w.id}/approve`} body=${{}} ok="Отправлено">Одобрить как есть<//><div class="grow"><${TextInput} wide draft=${reason} placeholder="Причина, если отклоняешь" /></div>
+        <${Act} path=${`/messages/${w.id}/reject`} body=${() => (reason.value.trim() ? { reason: reason.value.trim() } : (toast('Напиши причину'), false))} ok="Отклонено">Отклонить<//></div>
+      <p class="small muted">Поправить текст перед отправкой и сохранить урок стиля можно в «Подробно».</p>`;
   }
   if (w.kind === 'person') {
-    return h('div', { class: 'card attn' }, head, h('div', { style: 'margin-top:6px' }, h('b', {}, w.title)),
-      w.expertise ? h('div', { class: 'small', style: 'margin-top:4px' }, w.expertise) : null,
-      h('div', { class: 'small', style: 'margin-top:4px' }, `Зачем: ${w.why}`),
-      h('div', { class: 'small muted', style: 'margin-top:4px' }, `Откуда: ${w.source}${w.address ? ` · Slack ${w.address}` : ''}`),
-      w.similarTo ? h('div', { class: 'small', style: 'margin-top:4px' }, h('b', {}, 'Похож на уже известных: '), w.similarTo, '. Проверь, не тот ли это человек.') : null,
-      h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: () => actHere('POST', `/people/${w.id}/decide`, { approve: true }, 'Карточка заведена') }, 'Завести карточку'),
-        h('button', { onclick: () => actHere('POST', `/people/${w.id}/decide`, { approve: false }, 'Не заводим') }, 'Не заводить')),
-      h('p', { class: 'small muted' }, 'Карточка — это знание о человеке. Писать ему агент сможет только после отдельного одобрения контакта.'));
+    return html`${head}<div style="margin-top:6px"><b>${w.title}</b></div>${w.expertise ? html`<div class="small" style="margin-top:4px">${w.expertise}</div>` : null}
+      <div class="small" style="margin-top:4px">Зачем: ${w.why}</div><div class="small muted" style="margin-top:4px">Откуда: ${w.source}${w.address ? ` · Slack ${w.address}` : ''}</div>
+      ${w.similarTo ? html`<div class="small" style="margin-top:4px"><b>Похож на уже известных: </b>${w.similarTo}. Проверь, не тот ли это человек.</div>` : null}
+      <div class="row" style="margin-top:8px"><${Act} cls="primary" path=${`/people/${w.id}/decide`} body=${{ approve: true }} ok="Карточка заведена">Завести карточку<//><${Act} path=${`/people/${w.id}/decide`} body=${{ approve: false }} ok="Не заводим">Не заводить<//></div>
+      <p class="small muted">Карточка — это знание о человеке. Писать ему агент сможет только после отдельного одобрения контакта.</p>`;
   }
-  return h('div', { class: 'card attn' }, head, h('div', { style: 'margin-top:6px' }, `Контакт: ${w.title}`),
-    h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'primary', onclick: () => actHere('POST', '/contacts', { agentId: w.agentId, personaId: w.personaId, status: 'approved' }, 'Контакт утверждён') }, 'Утвердить'),
-      h('button', { onclick: () => actHere('POST', '/contacts', { agentId: w.agentId, personaId: w.personaId, status: 'denied' }, 'Контакт отклонён') }, 'Отклонить')));
+  return html`${head}<div style="margin-top:6px">Контакт: ${w.title}</div>
+    <div class="row" style="margin-top:8px"><${Act} cls="primary" path="/contacts" body=${{ agentId: w.agentId, personaId: w.personaId, status: 'approved' }} ok="Контакт утверждён">Утвердить<//><${Act} path="/contacts" body=${{ agentId: w.agentId, personaId: w.personaId, status: 'denied' }} ok="Контакт отклонён">Отклонить<//></div>`;
 }
 
-async function loadRequests() { REQ = await api('GET', '/assignments'); if (route === 'inbox') render(); }
-
-/** An agent's answer as the agent laid it out: headings, lists, tables, bold and code. Built node by node: nothing in the text is treated as markup of the page. */
-function md(text) {
-  const inline = (t) => t.split(/(\*\*[^*]+\*\*|`[^`]+`|https?:\/\/[^\s)]+)/).filter(Boolean).map((p) => p.startsWith('**') && p.endsWith('**') && p.length > 4 ? h('b', {}, p.slice(2, -2)) : p.startsWith('`') && p.endsWith('`') && p.length > 2 ? h('code', {}, p.slice(1, -1)) : /^https?:\/\//.test(p) ? h('a', { href: p, target: '_blank', rel: 'noopener' }, p) : p);
-  const out = []; const lines = text.split('\n'); let i = 0;
-  const cells = (l) => l.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
-  while (i < lines.length) {
-    const l = lines[i];
-    if (!l.trim()) { i++; continue; }
-    const head = /^(#{1,4})\s+(.*)$/.exec(l);
-    if (head) { out.push(h(head[1].length <= 2 ? 'h3' : 'h4', { style: 'margin:14px 0 4px' }, inline(head[2]))); i++; continue; }
-    if (l.trim().startsWith('|') && /^\s*\|?[\s:|-]+\|?\s*$/.test(lines[i + 1] || '')) {
-      const rows = []; const header = cells(l); i += 2;
-      while (i < lines.length && lines[i].trim().startsWith('|')) rows.push(cells(lines[i++]));
-      out.push(h('div', { class: 'scroll' }, h('table', {}, h('tr', {}, header.map((c) => h('th', {}, inline(c)))), rows.map((r) => h('tr', {}, r.map((c) => h('td', {}, inline(c))))))));
-      continue;
-    }
-    if (/^\s*([-*]|\d+[.)])\s+/.test(l)) {
-      const ordered = /^\s*\d/.test(l); const items = [];
-      while (i < lines.length) { const m = /^(\s*)([-*]|\d+[.)])\s+(.*)$/.exec(lines[i]); if (m) { items.push(h('li', { style: `margin-left:${Math.min(m[1].length, 8) * 8}px` }, inline(m[3]))); i++; } else if (lines[i].trim() && /^\s{2,}/.test(lines[i]) && items.length) { items[items.length - 1].append(' ', ...inline(lines[i].trim())); i++; } else break; }
-      out.push(h(ordered ? 'ol' : 'ul', { style: 'margin:4px 0 8px;padding-left:22px' }, items));
-      continue;
-    }
-    const para = [];
-    while (i < lines.length && lines[i].trim() && !/^(#{1,4})\s/.test(lines[i]) && !/^\s*([-*]|\d+[.)])\s+/.test(lines[i]) && !lines[i].trim().startsWith('|')) para.push(lines[i++].trim());
-    out.push(h('p', { style: 'margin:0 0 8px' }, inline(para.join(' '))));
-  }
-  return h('div', { style: 'margin-top:10px' }, out);
+// ------------------------------------------------------------------ knowledge
+function Knowledge() {
+  const q = useQuery('/knowledge', { kinds: ['meta'] });
+  const [file, setFile] = useState(null);
+  if (!q.data) return html`<h1>Знания</h1><${Loading} />`;
+  const L = q.data.learning; const active = q.data.knowledge.filter((k) => k.status === 'active'); const reverted = q.data.knowledge.filter((k) => k.status === 'reverted');
+  const exportSetup = async () => { const data = await get('/setup/export'); const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })); a.download = `aya-setup-${new Date().toISOString().slice(0, 10)}.json`; document.body.append(a); a.click(); a.remove(); };
+  const importBody = async () => { if (!file) { toast('Выбери файл настроек'); return false; } try { return JSON.parse(await file.text()); } catch { toast('Это не JSON'); return false; } };
+  return html`<h1>Знания</h1>
+    <p class="muted">Раз в час aya читает твою новую обратную связь во всех проектах: отклонённые и поправленные сообщения, заметки агентам, изменённые решения. То, что не зависит от проекта, она записывает сюда сама: для всех агентов или для одной роли. Одобрять не нужно. Если выучено не то, отмени и назови причину: причина учитывается при следующем разборе.</p>
+    <div class="card row"><span class="grow small muted">${L.lastRunAt ? `Последний разбор: ${new Date(L.lastRunAt).toLocaleString('ru')} — ${L.lastResult || ''}` : 'Разбора ещё не было.'}</span>
+      <${Act} disabled=${!L.canLearn} path="/knowledge/learn" body=${{}} then=${(r) => toast(`Прочитано замечаний: ${r.read}, записано правил: ${r.added}`)}>Разобрать сейчас<//></div>
+    <${Section} title="Выучено" count=${active.length}><${Cards} items=${active} empty="Пока ничего не выучено." render=${(k) => html`<${KnowledgeCard} k=${k} reasons=${q.data.revertReasons} />`} /><//>
+    <${Section} title="Отменено тобой" count=${reverted.length}><${Cards} items=${reverted} empty="Нет." render=${(k) => html`<${KnowledgeCard} k=${k} reasons=${q.data.revertReasons} />`} /><//>
+    <${Section} title="Перенос на другую машину"><div class="card"><p class="muted small">В файл попадает то, чему ты научил команду и что не привязано к проекту: общая память, память и тексты ролей, выученные правила, уроки стиля, ступени автономии. Урок стиля для отдельного человека переносится с его именем и на другой машине привяжется к человеку с тем же именем; если такого там нет, урок пропускается. Проекты, агенты, карточки людей, задачи и токены в файл не попадают, как и то, на чём основано каждое правило: там цитаты из переписки проекта. При загрузке добавляется то, чего здесь ещё нет; твои тексты ролей и ступени автономии берутся из файла.</p>
+      <div class="row"><button onClick=${() => exportSetup().catch((e) => errorBar.push({ key: 'export', text: e.message, what: 'GET /setup/export' }))}>Скачать настройки</button><span class="grow"></span><input type="file" accept="application/json,.json" onChange=${(e) => setFile(e.currentTarget.files[0] ?? null)} />
+        <${ImportButton} body=${importBody} /></div></div><//>`;
+}
+function ImportButton({ body }) {
+  const [busy, setBusy] = useState(false);
+  const run = async () => { setBusy(true); try { const b = await body(); if (b === false) return; const n = await act('POST', '/setup/import', b); toast(`Перенесено: ${Object.entries(n).filter(([, v]) => v).map(([k, v]) => `${k} ${v}`).join(', ') || 'нового не было'}`); } catch { /* on the error bar */ } finally { setBusy(false); release(); } };
+  return html`<button disabled=${busy} data-busy=${busy ? '1' : null} onClick=${run}>Загрузить настройки</button>`;
+}
+function KnowledgeCard({ k, reasons }) {
+  const r = k.roleId ? role(k.roleId) : null; const p = k.projectId ? M.projects.find((x) => x.id === k.projectId) : null;
+  const [reason, setReason] = useState('');
+  return html`<div class="row top"><div class="grow">${k.text}</div><${Chip} cls=${k.scope === 'all' ? 'acc' : ''}>${k.scope === 'all' ? 'для всех' : k.scope === 'project' ? `только проект «${p ? p.name : '—'}»` : `роль: ${r ? r.title : '—'}`}<//></div>
+    <div class="small muted" style="margin-top:4px">${new Date(k.createdAt).toLocaleString('ru')}${p ? ` · из проекта «${p.name}»` : ''}${k.source === 'import' ? ' · перенесено из файла' : ''}${k.status === 'reverted' ? ` · отменено: ${reasons[k.revertReason] || k.revertReason || ''}` : ''}</div>
+    ${k.basis ? html`<details><summary>На чём основано</summary><div class="pre small">${k.basis}</div></details>` : null}
+    <div class="row" style="margin-top:8px">${k.status === 'active' ? html`<select value=${reason} onChange=${(e) => setReason(e.currentTarget.value)} data-dirty=${reason ? '1' : null}><option value="">Причина отмены…</option>${Object.entries(reasons).map(([v, t]) => html`<option key=${v} value=${v}>${t}</option>`)}</select>
+      <${Act} path=${`/knowledge/${k.id}/revert`} body=${() => (reason ? { reason } : (toast('Выбери причину'), false))} ok="Отменено">Отменить<//>` : html`<${Act} path=${`/knowledge/${k.id}/restore`} body=${{}} ok="Возвращено">Вернуть<//>`}</div>`;
 }
 
-async function loadFeed() { feed = (await api('GET', `/events/history${projectQuery()}${projectQuery() ? '&' : '?'}limit=400`)).events; if (route === 'feed') render(); }
-
-let timer = null;
-function connect() {
-  const es = new EventSource('/api/events');
-  es.addEventListener('event', (m) => {
-    const e = JSON.parse(m.data);
-    if (!e.projectId || e.projectId === S?.projectId) { feed.push(e); if (feed.length > 600) feed.shift(); }
-    clearTimeout(timer); timer = setTimeout(() => load(false), 350);
-  });
-  // the stream does not replay what was missed: after a break the state is read again
-  es.onopen = () => { if (lost) { lost = false; refresh(); } };
-  es.onerror = () => { lost = true; es.close(); setTimeout(connect, 2500); };
+// ------------------------------------------------------------------ the log
+function Feed() {
+  const [events, setEvents] = useState(null); const [older, setOlder] = useState({ busy: false, done: false });
+  useEffect(() => {
+    let alive = true; const pid = P;
+    get(pq('/events/history', 'limit=400')).then((r) => { if (alive) setEvents(r.events); }).catch(() => { if (alive) setEvents([]); });
+    const off = onEvent((e) => { if (!e.projectId || e.projectId === pid) setEvents((xs) => (xs ? [...xs.filter((x) => x.id !== e.id), e].slice(-1000) : xs)); });
+    return () => { alive = false; off(); };
+  }, []);
+  // what is older than the working log is read from the archive, a page at a time
+  const more = async () => {
+    setOlder({ busy: true, done: false });
+    try { const before = events?.[0]?.id; const r = await get(pq('/events/history', `archive=1&limit=200${before ? `&before=${before}` : ''}`)); setEvents((xs) => [...r.events.filter((e) => !xs.some((x) => x.id === e.id)), ...xs]); setOlder({ busy: false, done: r.events.length < 200 }); }
+    catch { setOlder({ busy: false, done: false }); }
+  };
+  return html`<h1>Лента</h1><p class="muted">Всё, что происходит в проекте: кто, что и на каком основании сделал. Твои действия выделены.</p>
+    <div class="card feed">${!events ? html`<${Loading} />` : events.length ? events.slice().reverse().map((e) => html`<div key=${e.id} class=${`ev ${e.actorKind}`}><span class="t">${time(e.ts)}</span><span class="ty" title=${e.type}>${e.type}</span><span class="tx">${e.summary}</span></div>`) : html`<${Empty}>Событий пока нет.<//>`}</div>
+    ${older.done ? html`<p class="muted small">Раньше событий нет.</p>` : html`<button class="more" disabled=${older.busy} onClick=${more}>${older.busy ? 'Загружаю…' : 'Показать раньше (из архива тоже)'}</button>`}`;
 }
-let lost = false;
-function refresh() { load(false).catch(() => {}); loadFeed().catch(() => {}); }
-// a phone puts a background tab to sleep and drops its stream without a word: coming back to the page reads the state again,
-// and a visible page checks once a minute in case the stream died silently
-document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
-window.addEventListener('pageshow', (e) => { if (e.persisted) refresh(); });
-setInterval(() => { if (!document.hidden && !acting) refresh(); }, 60_000);
 
-load(true).then(() => { connect(); loadFeed(); }).catch(() => { $('#page').replaceChildren(h('div', { class: 'card' }, 'Нет доступа. Открой ссылку с токеном из журнала сервиса (вида /?t=…).')); });
+// ------------------------------------------------------------------ the outside world
+function World() {
+  const q = useQuery(pq('/world'), { kinds: ['message', 'decision', 'meta'], match: inProject(P), throttle: 1000 });
+  const f = { key: useDraft(''), title: useDraft(''), desc: useDraft('') };
+  if (!q.data) return html`<h1>Внешний мир</h1><${Loading} />`;
+  return html`<h1>Внешний мир</h1><p class="muted">Настоящие каналы пока не подключены. Здесь ты играешь за людей снаружи: отвечаешь на сообщения агентов и заводишь задачи в трекере компании.</p>
+    <${Section} title="Сообщения, на которые ещё нет ответа" count=${q.data.waiting.length}><${Cards} items=${q.data.waiting} empty="Нет." render=${(m) => html`<${SimReply} m=${m} />`} /><//>
+    <${Section} title="Трекер компании" count=${q.data.tracker.length}>${q.data.tracker.length ? html`<div class="card scroll"><table><tbody><tr><th>Ключ</th><th>Задача</th><th>Статус</th><th>Комментарии</th></tr>
+      ${q.data.tracker.map((i) => html`<tr key=${i.key}><td>${i.key}</td><td><b>${i.title}</b><div class="small muted pre">${i.description}</div></td><td><${Chip}>${i.status}<//></td><td class="small">${i.comments.map((cm, n) => html`<div key=${n}>${cm.text}</div>`)}</td></tr>`)}</tbody></table></div>` : html`<${Empty}>Задач нет.<//>`}
+      <div class="card"><h3>Завести задачу в трекере</h3><div class="row"><${Field} label="Ключ"><${TextInput} draft=${f.key} placeholder="DEMO-1" /><//><div class="grow"><${Field} label="Заголовок"><${TextInput} wide draft=${f.title} placeholder="Заголовок" /><//></div></div>
+        <${Field} label="Описание"><${TextArea} draft=${f.desc} placeholder="Описание задачи, как его написал бы человек" /><//>
+        <div class="row" style="margin-top:8px"><${Act} cls="primary" path="/sim/tracker" body=${() => ({ key: f.key.value.trim(), title: f.title.value, description: f.desc.value, projectId: P })} ok="Задача заведена, ПМ уведомлён" then=${() => { f.key.reset(''); f.title.reset(''); f.desc.reset(''); }}>Завести и сообщить ПМ<//></div></div><//>`;
+}
+function SimReply({ m }) {
+  const t = useDraft('');
+  const d = m.decision;
+  return html`<${MsgHead} m=${m} /><${MsgText} m=${m} />
+    ${d && d.status === 'awaiting' ? html`<div class="row">Быстрый ответ:${d.options.map((o) => html`<button key=${o.key} onClick=${() => t.set(`Вариант ${o.key}. `)}>${o.key}: ${o.label}</button>`)}</div>` : null}
+    <${TextArea} draft=${t} placeholder=${`Ответ от имени: ${persona(m.personaId)?.name}`} />
+    <div class="row" style="margin-top:8px"><${Act} cls="primary" path="/sim/reply" body=${() => ({ messageId: m.id, text: t.value })} ok="Ответ доставлен" then=${() => t.reset('')}>Ответить<//></div>`;
+}
+
+const VIEWS = { overview: Overview, inbox: Inbox, decisions: Decisions, messages: Messages, tasks: Tasks, team: Team, style: Style, autonomy: Autonomy, knowledge: Knowledge, feed: Feed, world: World, goal: GoalPage, decision: DecisionPage, task: TaskPage, thread: ThreadPage };
+
+connect();
+render(html`<${App} />`, document.getElementById('root'));

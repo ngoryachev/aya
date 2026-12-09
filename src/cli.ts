@@ -17,6 +17,7 @@ import { Secrets } from './secrets.js';
 import { SlackConnector } from './connector.js';
 import { JiraTracker } from './jira.js';
 import { Workspaces } from './workspace.js';
+import { scheduleArchive } from './archive.js';
 
 function arg(name: string, def?: string): string | undefined { const i = process.argv.indexOf(`--${name}`); return i >= 0 ? process.argv[i + 1] : def; }
 
@@ -30,7 +31,11 @@ async function main() {
   const executors: Record<string, Executor> = {};
   try { executors.sdlc = SdlcExecutor.fromLocalConfig(); } catch (e) { console.warn(`[aya] sdlc is not available as an executor: ${e instanceof Error ? e.message : String(e)}`); }
 
-  const team = new Team({ db: new Db(path.join(home, 'aya.db')), executors });
+  // a database of an earlier version is copied to aya.db.before-console before it is migrated; without the copy it is not touched
+  const db = new Db(path.join(home, 'aya.db'));
+  if (db.opened.backup) console.log(`[aya] the database before the migration: ${db.opened.backup}`);
+  if (db.opened.vacuumed) console.log('[aya] the database was compacted after the migration');
+  const team = new Team({ db, executors });
   // the owner's keys: written in the console, read by the project bots and the role tool servers
   team.secrets = new Secrets(process.env.AYA_SECRETS_FILE ?? path.join(home, 'secrets.env'));
   ensureBasics(team);
@@ -83,12 +88,14 @@ async function main() {
   team.schedules.start();
   // what the owner taught one team is taken out for every team
   team.knowledge.start(Number(process.env.AYA_LEARN_MS ?? 3_600_000));
+  // old rows go to archive.db next to the database: now, in portions, and then once a day
+  const stopArchive = scheduleArchive(db);
 
   serve({ fetch: app.fetch, port, hostname: host }, () => {
     console.log(`[aya] data: ${home}`);
     console.log(`[aya] open: http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${port}/?t=${ensureToken(team)}`);
   });
-  const stop = () => { runtime.stop(); team.exec.stopTicker(); team.schedules.stop(); team.knowledge.stop(); process.exit(0); };
+  const stop = () => { stopArchive(); runtime.stop(); team.exec.stopTicker(); team.schedules.stop(); team.knowledge.stop(); process.exit(0); };
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
 }
 

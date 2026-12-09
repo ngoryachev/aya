@@ -1,0 +1,199 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { afterEach, describe, expect, it } from 'vitest';
+import { Db, PREVIEW, SCHEMA_STEPS } from '../src/db.js';
+import { Team } from '../src/team.js';
+import { Runtime } from '../src/runtime.js';
+import { callTool, TOOLS } from '../src/tools.js';
+import { ensureBasics, createProject } from '../src/seed.js';
+import { createHttpApp, ensureToken } from '../src/http.js';
+import { ARCHIVE_POLICY, runArchive } from '../src/archive.js';
+import { consoleApi } from '../src/console-api.js';
+import { FakeExecutor, ScriptRunner, makeTeam } from './fakes.js';
+
+const dirs: string[] = [];
+const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'aya-storage-')); dirs.push(d); return d; };
+afterEach(() => { for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
+
+const BIG = Array.from({ length: 6000 }, (_, i) => `строка ${String(i).padStart(4, '0')}`).join('\n').slice(0, 60_000);
+/** The migration of read results, and the schema just before it. */
+const CONSOLE = SCHEMA_STEPS.findIndex((m) => m.includes('CREATE TABLE read_bodies'));
+
+/** A database of the version before read results moved out, with a project, an agent and a 60k-character read. */
+function oldDatabase(dir: string, extra = '') {
+  const file = path.join(dir, 'aya.db');
+  const raw = new DatabaseSync(file);
+  raw.exec('PRAGMA journal_mode = WAL; CREATE TABLE schema_version (v INTEGER NOT NULL)');
+  SCHEMA_STEPS.slice(0, CONSOLE).forEach((m, i) => { raw.exec(m); raw.prepare('INSERT INTO schema_version (v) VALUES (?)').run(i + 1); });
+  raw.exec(extra);
+  const at = new Date().toISOString();
+  raw.prepare("INSERT INTO projects (id, name, policy, created_at) VALUES ('p1', 'Старый', '{\"denyPatterns\":[],\"maxChars\":4000,\"allowCode\":true}', ?)").run(at);
+  raw.prepare("INSERT INTO messages (id, project_id, direction, channel, agent_id, kind, thread_id, draft_text, final_text, status, created_at) VALUES ('m_req', 'p1', 'out', 'slack', 'a1', 'read', 'm_req', 'прочитай канал', 'прочитай канал', 'sent', ?)").run(at);
+  raw.prepare("INSERT INTO messages (id, project_id, direction, channel, agent_id, kind, thread_id, draft_text, final_text, status, created_at) VALUES ('m_big', 'p1', 'in', 'slack', 'a1', 'read', 'm_req', ?, ?, 'received', ?)").run(BIG, BIG, at);
+  raw.prepare("INSERT INTO messages (id, project_id, direction, channel, agent_id, kind, thread_id, draft_text, final_text, status, created_at) VALUES ('m_small', 'p1', 'in', 'slack', 'a1', 'read', 'm_req', 'коротко', 'коротко', 'received', ?)").run(at);
+  raw.prepare("INSERT INTO messages (id, project_id, direction, channel, agent_id, kind, draft_text, final_text, status, created_at) VALUES ('m_q', 'p1', 'out', 'mock', 'a1', 'question', ?, NULL, 'pending_approval', ?)").run('x'.repeat(5000), at);
+  raw.close();
+  return file;
+}
+
+describe('storage', () => {
+  it('moves the whole text of a read out of messages, keeps a copy of the old database, and the agent still reads all of it', async () => {
+    const dir = tmp(); const file = oldDatabase(dir);
+    const db = new Db(file);
+    expect(db.opened).toMatchObject({ migrated: SCHEMA_STEPS.length - CONSOLE, backup: `${file}.before-console`, vacuumed: true });
+    // the copy is the database as it was: the old schema and the whole text in the message
+    const copy = new DatabaseSync(`${file}.before-console`, { readOnly: true });
+    expect((copy.prepare('SELECT MAX(v) v FROM schema_version').get() as { v: number }).v).toBe(CONSOLE);
+    expect((copy.prepare("SELECT length(draft_text) n FROM messages WHERE id = 'm_big'").get() as { n: number }).n).toBe(60_000);
+    copy.close();
+    const row = db.query<{ d: number; f: number; t: number }>("SELECT length(draft_text) d, length(final_text) f, truncated t FROM messages WHERE id = 'm_big'")[0]!;
+    expect(row).toEqual({ d: PREVIEW, f: PREVIEW, t: 1 });
+    expect(db.query<{ n: number }>("SELECT length(text) n FROM read_bodies WHERE message_id = 'm_big'")[0]!.n).toBe(60_000);
+    // a short read and an outgoing draft stay as they were
+    expect(db.query("SELECT truncated FROM messages WHERE id IN ('m_small', 'm_q') AND truncated = 0").length).toBe(2);
+    expect(db.query<{ n: number }>("SELECT length(draft_text) n FROM messages WHERE id = 'm_q'")[0]!.n).toBe(5000);
+    expect(db.query('SELECT message_id FROM read_bodies').length).toBe(1);
+
+    const team = new Team({ db, executors: { fake: new FakeExecutor() } }); ensureBasics(team);
+    expect(team.gateway.readText('m_big')).toBe(BIG);
+    expect(team.gateway.readText('m_small')).toBe('коротко');
+    // the agent woken with the result of an approved read gets all of it
+    const p = createProject(team, { name: 'Новый', goal: 'цель', executor: 'fake', start: false });
+    const pm = team.pm(p.id)!;
+    const runtime = new Runtime(team, new ScriptRunner());
+    const prompt = runtime.wakePrompt({ id: 'w1', agentId: pm.id, reason: 'read_result', payload: { messageId: 'm_big', requestId: 'm_req' }, status: 'queued', error: null, createdAt: '', startedAt: null, endedAt: null });
+    expect(prompt).toContain(BIG);
+    // /api/state keeps its shape: the beginning, the mark of how long the whole is, no new field
+    const app = createHttpApp(team, runtime); const token = ensureToken(team);
+    const state = await (await app.request('/api/state?project=p1', { headers: { authorization: `Bearer ${token}` } })).json() as any;
+    const big = state.messages.find((m: any) => m.id === 'm_big');
+    expect(big.finalText).toBe(`${BIG.slice(0, 4000)}\n\n[в консоли показано начало: 4000 из 60000 знаков]`);
+    expect(big).not.toHaveProperty('truncated');
+    db.close();
+
+    // opening it again changes nothing: no second migration, the copy is not taken again
+    const before = fs.statSync(`${file}.before-console`).mtimeMs;
+    const again = new Db(file);
+    expect(again.opened).toEqual({ migrated: 0, backup: null, vacuumed: false });
+    expect(again.query('SELECT message_id FROM read_bodies').length).toBe(1);
+    expect(fs.statSync(`${file}.before-console`).mtimeMs).toBe(before);
+    again.close();
+  });
+
+  it('gives the agent the whole text of a read done right away', async () => {
+    const c = makeTeam(); const p = createProject(c.team, { name: 'Чтение', goal: 'цель', executor: 'fake', start: false });
+    c.team.gateway.reader = { read: async () => ({ text: BIG, calls: [{ tool: 'slack_read', input: {}, isError: false }] }) } as any;
+    const pm = c.team.pm(p.id)!;
+    const tool = TOOLS.find((t) => t.name === 'outside_read')!;
+    const r = await callTool(tool, { team: c.team, agent: pm }, { request: 'прочитай канал', reason: 'нужно для задачи' });
+    expect(r.isError).toBe(false); expect(r.text).toContain(BIG);
+    const m = c.db.one<{ id: string; draftText: string; truncated: boolean }>('messages', "kind = 'read' AND direction = 'in'")!;
+    expect(m.draftText.length).toBe(PREVIEW); expect(m.truncated).toBe(true);
+    // a character outside the basic plane at the cut is kept whole, counted as the migration counts: by characters
+    const emoji = `${'а'.repeat(PREVIEW - 1)}😀😀${'б'.repeat(10)}`;
+    c.team.gateway.reader = { read: async () => ({ text: emoji, calls: [] }) } as any;
+    const r2 = await callTool(tool, { team: c.team, agent: pm }, { request: 'прочитай ещё', reason: 'нужно для задачи' });
+    expect(r2.text).toContain(emoji);
+    const e = c.db.one<{ draftText: string }>('messages', "kind = 'read' AND direction = 'in' AND draft_text LIKE 'аа%'")!;
+    expect([...e.draftText].length).toBe(PREVIEW); expect(e.draftText.endsWith('😀')).toBe(true);
+    expect(c.db.query<{ n: number }>("SELECT length(draft_text) n FROM messages WHERE draft_text LIKE 'аа%'")[0]!.n).toBe(PREVIEW);
+  });
+
+  it('leaves the database as it was when the migration fails', () => {
+    const dir = tmp(); const file = oldDatabase(dir, 'CREATE TABLE read_bodies (something TEXT);');
+    expect(() => new Db(file)).toThrow();
+    const raw = new DatabaseSync(file);
+    expect((raw.prepare('SELECT MAX(v) v FROM schema_version').get() as { v: number }).v).toBe(CONSOLE);
+    expect((raw.prepare("SELECT length(draft_text) n FROM messages WHERE id = 'm_big'").get() as { n: number }).n).toBe(60_000);
+    expect(raw.prepare("SELECT name FROM pragma_table_info('messages') WHERE name = 'truncated'").all()).toEqual([]);
+    raw.close();
+  });
+
+  it('does not migrate when the copy cannot be taken', () => {
+    const dir = tmp(); const file = oldDatabase(dir);
+    fs.mkdirSync(`${file}.before-console`);   // something that is not a file stands where the copy goes
+    expect(() => new Db(file)).toThrow(/копию базы.*база не изменена/);
+    const raw = new DatabaseSync(file);
+    expect((raw.prepare('SELECT MAX(v) v FROM schema_version').get() as { v: number }).v).toBe(CONSOLE);
+    raw.close();
+  });
+
+  it('archives only what the policy lets go, keeps every metric, and the log reads the archive', async () => {
+    const c = makeTeam(); const { team, db, runtime } = c;
+    const p = createProject(team, { name: 'Архив', goal: 'цель', executor: 'fake', start: false });
+    const pm = team.pm(p.id)!; const lead = team.lead(p.id)!;
+    team.ownerNote(pm.id, 'Старое поручение'); team.wake(lead.id, 'owner_change', { what: 'настройки' }); await runtime.settle();
+    const open = team.createTask({ projectId: p.id, title: 'Открытая' }, { kind: 'agent', id: pm.id });
+    const closed = team.createTask({ projectId: p.id, title: 'Закрытая' }, { kind: 'agent', id: pm.id }); team.setTaskStatus(closed.id, 'done', { kind: 'agent', id: pm.id });
+    const NOW = Date.now(); const days = (n: number) => new Date(NOW - n * 86_400_000).toISOString();
+    const ev = (type: string, ageDays: number, actor = 'agent', taskId: string | null = null) => { const e = team.emit({ type, projectId: p.id, actor: { kind: actor as 'agent', id: pm.id }, taskId, summary: type }); db.run('UPDATE events SET ts = ? WHERE id = ?', days(ageDays), e.id); return e.id; };
+    const ids = {
+      chattyOld: ev('agent.tool', 31), chattyNew: ev('agent.tool', 29), runOld: ev('agent.run_finished', 40), actionOld: ev('agent.action', 45),
+      otherOld: ev('task.updated', 181), otherMid: ev('task.updated', 100), ownerOld: ev('intervention.note', 400, 'owner'),
+      reportOpen: ev('agent.report', 400), reportDone: ev('agent.report', 400), openTask: ev('agent.tool', 60, 'agent', open.id), closedTask: ev('agent.tool', 60, 'agent', closed.id),
+    };
+    team.settleReport(ids.reportDone, { kind: 'owner' });
+    const late = ev('agent.tool', 50);
+    db.setSetting('learn.cursor', String(late - 1));   // the learner has read everything before this one
+    // turns and wakeups: the owner's assignment and the turn that answered it stay
+    db.run('UPDATE wakeups SET created_at = ?, started_at = ?', days(100), days(100)); db.run('UPDATE agent_runs SET started_at = ?', days(100));
+    const assignmentRun = db.query<{ id: string }>("SELECT r.id FROM agent_runs r JOIN wakeups w ON w.agent_id = r.agent_id WHERE w.reason = 'owner_note'")[0]!.id;
+    // a read whose whole text is old
+    team.gateway.reader = { read: async () => ({ text: BIG, calls: [] }) } as any;
+    const read = await team.gateway.submitRead({ agentId: pm.id, request: 'прочитай', reason: 'нужно' });
+    db.run('UPDATE messages SET created_at = ? WHERE id = ?', days(31), read.result!.id);
+
+    const api = consoleApi(team, runtime);
+    const before = { metrics: api.metrics(p.id), spent: api.agentsOf(p.id).map((a) => a.costUsd), assignments: api.assignmentsOf(team.agents(p.id)) };
+    const runsBefore = db.query<{ n: number }>('SELECT COUNT(*) n FROM agent_runs')[0]!.n;
+    const revs = db.rev(['agent_runs', 'wakeups', 'events', 'read_bodies']);
+    const r = await runArchive(db, NOW, 3);
+    // the move is a write of the working tables: answers built from them get new ETags
+    expect(db.rev(['agent_runs', 'wakeups', 'events', 'read_bodies'])).toBeGreaterThan(revs);
+    const inMain = (id: number) => db.query('SELECT 1 FROM main.events WHERE id = ?', id).length === 1;
+    const inArchive = (id: number) => db.query('SELECT 1 FROM archive.events WHERE id = ?', id).length === 1;
+    for (const k of ['chattyOld', 'runOld', 'actionOld', 'otherOld', 'reportDone', 'closedTask'] as const) { expect(inArchive(ids[k]), k).toBe(true); expect(inMain(ids[k]), k).toBe(false); }
+    for (const k of ['chattyNew', 'otherMid', 'ownerOld', 'reportOpen', 'openTask'] as const) { expect(inMain(ids[k]), k).toBe(true); expect(inArchive(ids[k]), k).toBe(false); }
+    expect(inMain(late)).toBe(true);   // after the learner's cursor
+    expect(r.events).toBe(6);
+    // every turn but the one that answered the owner, every wakeup but his
+    expect(db.query("SELECT 1 FROM main.wakeups WHERE reason = 'owner_note'").length).toBe(1);
+    expect(db.query('SELECT id FROM main.agent_runs').map((x: any) => x.id)).toContain(assignmentRun);
+    expect(db.query<{ n: number }>('SELECT COUNT(*) n FROM main.agent_runs')[0]!.n + db.query<{ n: number }>('SELECT COUNT(*) n FROM archive.agent_runs')[0]!.n).toBe(runsBefore);
+    expect(r.agentRuns).toBeGreaterThan(0); expect(r.wakeups).toBeGreaterThan(0);
+    // the old read keeps its beginning; its whole text is read from the archive
+    expect(r.readBodies).toBe(1);
+    expect(db.query('SELECT 1 FROM main.read_bodies').length).toBe(0);
+    expect(team.gateway.readText(read.result!.id)).toBe(BIG);
+    expect(team.gateway.message(read.result!.id).draftText.length).toBe(PREVIEW);
+    // nothing the owner sees as a number moved with them
+    expect(api.metrics(p.id)).toEqual(before.metrics);
+    expect(api.agentsOf(p.id).map((a) => a.costUsd)).toEqual(before.spent);
+    expect(api.assignmentsOf(team.agents(p.id))).toEqual(before.assignments);
+    // the log: the working part by default, the archive with archive=1
+    const app = createHttpApp(team, runtime); const token = ensureToken(team);
+    const hist = async (q: string) => ((await (await app.request(`/api/events/history?project=${p.id}&limit=2000${q}`, { headers: { authorization: `Bearer ${token}` } })).json()) as any).events.map((e: any) => e.id) as number[];
+    expect(await hist('')).not.toContain(ids.chattyOld);
+    const withArchive = await hist('&archive=1');
+    expect(withArchive).toContain(ids.chattyOld); expect(withArchive).toContain(ids.ownerOld);
+    expect(withArchive).toEqual([...withArchive].sort((a, b) => a - b));
+    const older = await hist(`&archive=1&before=${ids.otherMid}`);
+    expect(older.every((id) => id < ids.otherMid)).toBe(true); expect(older).toContain(ids.chattyOld);
+    // a second run has nothing more to move
+    const again = await runArchive(db, NOW);
+    expect([again.events, again.agentRuns, again.wakeups, again.readBodies]).toEqual([0, 0, 0, 0]);
+    expect(ARCHIVE_POLICY).toEqual({ chattyDays: 30, eventDays: 180, runDays: 90, bodyDays: 30 });
+  });
+
+  it('keeps the archive in a file next to the database', () => {
+    const dir = tmp(); const db = new Db(path.join(dir, 'aya.db'));
+    db.run('INSERT INTO archive.events (id, ts, type, actor_kind) VALUES (?,?,?,?)', 1, 'x', 't', 'system');
+    db.close();
+    expect(fs.existsSync(path.join(dir, 'archive.db'))).toBe(true);
+    const raw = new DatabaseSync(path.join(dir, 'archive.db'));
+    expect(raw.prepare('SELECT COUNT(*) n FROM events').get()).toEqual({ n: 1 });
+    raw.close();
+  });
+});
