@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import os from 'node:os';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
 import { Db } from './db.js';
 import { Team } from './team.js';
@@ -59,6 +61,16 @@ async function main() {
     else if (tg === 'sdlc') { new OwnerNotifier(team, TelegramTarget.fromSdlc(), publicUrl, 5000, { only: (id) => !bots.hasBot(id) }); console.log('[aya] telegram notifications: on (the sdlc bot)'); }
   } catch (e) { console.warn(`[aya] telegram notifications are off: ${e instanceof Error ? e.message : String(e)}`); }
   runtime.recover();
+  // a new version may answer what the team had nothing to do with: the authors of open gaps check them
+  void (async () => {
+    try {
+      const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+      const git = (...a: string[]) => new Promise<string>((res, rej) => execFile('git', ['-C', root, ...a], (e, out) => (e ? rej(e) : res(out.trim()))));
+      const version = await git('rev-parse', 'HEAD'); const before = team.db.setting('aya.version');
+      const changes = before && before !== version ? (await git('log', '--format=%s', `${before}..${version}`).catch(() => '')).split('\n').filter(Boolean) : [];
+      team.afterUpdate(version, changes);
+    } catch { /* not a git checkout: nothing to compare */ }
+  })();
   team.exec.startTicker(Number(process.env.AYA_SYNC_MS ?? 5000));
   // answers people give in Slack threads: asked for only while some thread waits for one
   const replyTimer = setInterval(() => { void team.gateway.pollReplies().catch((e) => console.warn(`[aya] reply poll failed: ${e instanceof Error ? e.message : String(e)}`)); }, Number(process.env.AYA_REPLY_POLL_MS ?? 120_000));

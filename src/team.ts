@@ -448,14 +448,29 @@ export class Team {
     this.emit({ type: 'gap.reported', projectId: g.projectId, actor: { kind: 'agent', id: a.id }, taskId: g.taskId, summary: `${a.alias}: команде нечем сделать — ${g.what.slice(0, 140)}. Не хватает: ${g.needed.slice(0, 140)}`, payload: { gapId: g.id } });
     return { gap: g, added: true };
   }
-  closeGap(id: string, note?: string): Gap {
+  /**
+   * The service started on a new version of aya: what it brought may answer an open gap. Each author of an open gap
+   * is told once, with the changes, to check its gaps and close the ones that are no longer gaps; the owner should
+   * not have to sort out the stale ones. The first start only remembers the version.
+   */
+  afterUpdate(version: string, changes: string[]) {
+    const before = this.db.setting('aya.version');
+    this.db.setSetting('aya.version', version);
+    if (!before || before === version) return;
+    const byAgent = new Map<string, string[]>();
+    for (const g of this.gaps(undefined, 'open')) byAgent.set(g.agentId, [...(byAgent.get(g.agentId) ?? []), g.id]);
+    for (const [agentId, gapIds] of byAgent) if (this.db.get('agents', agentId)) this.wake(agentId, 'aya_updated', { gapIds, changes: changes.slice(0, 40) }, `upd:${version}:${agentId}`);
+  }
+  closeGap(id: string, note?: string, by: Actor = OWNER): Gap {
     const g = this.db.get<Gap>('gaps', id); if (!g) throw new TeamError(`запись ${id} не найдена`, 404);
+    if (g.status === 'closed') return g;
     this.db.update('gaps', g.id, { status: 'closed', note: note?.trim() || null, closedAt: now() });
-    this.emit({ type: 'gap.closed', projectId: g.projectId, actor: OWNER, taskId: g.taskId, summary: `Закрыто: ${g.what.slice(0, 140)}${note ? ` (${note.slice(0, 200)})` : ''}`, payload: { gapId: g.id } });
-    // whoever reported it, and whoever does the task, can go on
-    this.wake(g.agentId, 'gap_closed', { gapId: g.id }, `gap:${g.id}`);
+    this.emit({ type: 'gap.closed', projectId: g.projectId, actor: by, taskId: g.taskId, summary: `Закрыто: ${g.what.slice(0, 140)}${note ? ` (${note.slice(0, 200)})` : ''}`, payload: { gapId: g.id } });
+    // whoever reported it, and whoever does the task, can go on; the one who closed it knows already
+    const self = by.kind === 'agent' ? by.id : null;
+    if (g.agentId !== self) this.wake(g.agentId, 'gap_closed', { gapId: g.id }, `gap:${g.id}`);
     const t = g.taskId ? this.db.get<Task>('tasks', g.taskId) : undefined;
-    if (t?.assigneeId && t.assigneeId !== g.agentId) this.wake(t.assigneeId, 'gap_closed', { gapId: g.id }, `gap:${g.id}`);
+    if (t?.assigneeId && t.assigneeId !== g.agentId && t.assigneeId !== self) this.wake(t.assigneeId, 'gap_closed', { gapId: g.id }, `gap:${g.id}`);
     return this.db.get<Gap>('gaps', g.id)!;
   }
 

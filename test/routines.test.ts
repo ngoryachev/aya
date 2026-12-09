@@ -106,3 +106,31 @@ describe('work without code', () => {
     expect(c.team.deps(build.id)).toEqual([design.id]);
   });
 });
+
+describe('gaps the team had nothing to do with', () => {
+  it('are closed by their author or the PM, and rechecked by their authors after an update of the system', async () => {
+    const c = makeTeam();
+    const p = createProject(c.team, { name: 'Своё', goal: 'x', executor: 'fake', start: false, team: [{ alias: 'Майя', role: 'pm' }, { alias: 'Тимур', role: 'techlead', boss: 'Майя' }, { alias: 'Дима', role: 'developer', boss: 'Тимур' }] });
+    const maya = c.team.agentByAlias(p.id, 'Майя'); const timur = c.team.agentByAlias(p.id, 'Тимур'); const dima = c.team.agentByAlias(p.id, 'Дима');
+    const g1 = c.team.reportGap(timur.id, { what: 'Закрыть служебную задачу', needed: 'перехода в done без PR' }).gap;
+    const g2 = c.team.reportGap(timur.id, { what: 'Приложить файл к тикету', needed: 'вложений в tracker_update' }).gap;
+    const close = (agent: typeof maya, gap_id: string) => callTool(toolsFor(c.team.role(agent.roleId).name, []).find((t) => t.name === 'gap_close')!, { team: c.team, agent }, { gap_id, note: 'теперь есть инструмент, сделано' });
+
+    // the first start only remembers the version; a new one sends the authors to check their gaps
+    c.team.afterUpdate('v1', []);
+    expect(c.team.db.all('wakeups', "reason = 'aya_updated'")).toHaveLength(0);
+    c.team.afterUpdate('v2', ['Agents close work without code themselves']);
+    const w = c.team.db.all<{ agentId: string; payload: { gapIds: string[]; changes: string[] } }>('wakeups', "reason = 'aya_updated'");
+    expect(w).toHaveLength(1);
+    expect(w[0]).toMatchObject({ agentId: timur.id, payload: { gapIds: [g1.id, g2.id], changes: ['Agents close work without code themselves'] } });
+    c.team.afterUpdate('v2', []);
+    expect(c.team.db.all('wakeups', "reason = 'aya_updated'")).toHaveLength(1);
+
+    expect((await close(dima, g1.id)).text).toContain('не твой пробел');
+    expect((await close(timur, g1.id)).isError).toBe(false);
+    expect((await close(maya, g2.id)).isError).toBe(false);
+    expect(c.team.gaps(p.id, 'open')).toHaveLength(0);
+    // the one who closed it is not woken about it
+    expect(c.team.db.all<{ agentId: string }>('wakeups', "reason = 'gap_closed'").map((x) => x.agentId)).toEqual([timur.id]);
+  });
+});
