@@ -45,7 +45,11 @@ const personaBody = z.object({
 /** What a read brought back is raw Slack output, often tens of thousands of characters: the console shows its beginning, the full text stays with the agent. */
 const CLIP = 4000;
 const clipText = (t: string | null) => (t && t.length > CLIP ? `${t.slice(0, CLIP)}\n\n[в консоли показано начало: ${CLIP} из ${t.length} знаков]` : t);
-const clipRead = (m: Message): Message => (m.kind === 'read' && m.direction === 'in' ? { ...m, draftText: clipText(m.draftText) ?? '', finalText: clipText(m.finalText) } : m);
+const clipRead = (m: Message): Message => {
+  const x = m.kind === 'read' && m.direction === 'in' ? { ...m, draftText: clipText(m.draftText) ?? '', finalText: clipText(m.finalText) } : m;
+  // a message gone or come unchanged carries its text twice: the console shows the final one
+  return (x.status === 'sent' || x.status === 'received') && x.finalText && x.finalText === x.draftText ? { ...x, draftText: '' } : x;
+};
 
 function safeEq(a: string, b: string) { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && crypto.timingSafeEqual(x, y); }
 
