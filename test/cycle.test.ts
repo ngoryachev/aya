@@ -876,6 +876,34 @@ describe('files sent into threads', () => {
     expect(s.reads).toBe(reads);   // nothing to count answers from: the thread is not asked about
   });
 
+  it('an answer in a thread is still heard while the team has a later message there that is waiting or was turned down', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!;
+    let answers: { threadId: string; ts: string; author: string; text: string }[] = [];
+    c.team.gateway.channels.set('slack', {
+      name: 'slack',
+      send: async (m) => ({ externalId: '400.000001', threadId: m.threadId ?? `${m.to}:400.000001` }),
+      replies: async () => answers,
+      sendFile: async () => ({ externalId: '400.000009' }),
+    });
+    const olya = createPersona(c.team, { name: 'Оля', title: 'Дизайнер', channel: 'slack', address: 'U0OLYA0001' });
+    c.team.gateway.setContact(pm.id, olya.id, 'approved');
+    c.db.update('projects', project.id, { writeChannels: 'C0PODCHAN1' });
+    const first = await c.team.gateway.submit({ agentId: pm.id, personaId: olya.id, kind: 'question', text: 'Посмотришь макет?', channelId: 'C0PODCHAN1' });
+    await c.team.gateway.approve(first.id);
+    // a follow-up in the same thread waits for the owner: it has no Slack id yet
+    const follow = await c.team.gateway.submit({ agentId: pm.id, personaId: olya.id, kind: 'question', text: 'И ещё вопрос.', replyTo: first.id });
+    expect(follow).toMatchObject({ status: 'pending_approval', externalId: null, threadId: 'C0PODCHAN1:400.000001' });
+    answers = [{ threadId: 'C0PODCHAN1:400.000001', ts: '400.000002', author: 'Оля', text: 'Да, посмотрю.' }];
+    expect(await c.team.gateway.pollReplies()).toBe(1);
+    // the owner turns the follow-up down: the thread is still watched
+    c.team.gateway.reject(follow.id, 'не нужно');
+    const again = await c.team.gateway.submit({ agentId: pm.id, personaId: olya.id, kind: 'question', text: 'Когда успеешь?', replyTo: first.id });
+    c.team.gateway.reject(again.id, 'не торопи');
+    answers = [...answers, { threadId: 'C0PODCHAN1:400.000001', ts: '400.000003', author: 'Оля', text: 'Посмотрела, всё хорошо.' }];
+    expect(await c.team.gateway.pollReplies()).toBe(1);
+  });
+
   it('reads the upload ticket and finds the posted file message in what Slack printed', async () => {
     const { parseUploadTicket, pickSentFile } = await import('../src/connector.js');
     expect(parseUploadTicket(JSON.stringify({ upload_url: 'https://files.slack.com/upload/v1/ABC123xyz', file_id: 'F0TESTFILE1' }))).toEqual({ url: 'https://files.slack.com/upload/v1/ABC123xyz', fileId: 'F0TESTFILE1' });

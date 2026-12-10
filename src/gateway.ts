@@ -765,10 +765,11 @@ export class Gateway {
         const threads = new Map<string, { after: string; known: Set<string> }>();
         for (const threadId of new Set(sent.map((m) => m.threadId!))) {
           const all = this.team.db.all<Message>('messages', 'thread_id = ? AND channel = ? ORDER BY created_at', threadId, name);
-          const last = all[all.length - 1]!;
-          if (last.direction !== 'out') continue;   // answered, and the team has not written since
-          // the channel could not say which message the team's last one is: nothing to count answers from
-          if (!last.externalId) continue;
+          if (all[all.length - 1]!.direction !== 'out') continue;   // answered, and the team has not written since
+          // the channel could not say which message the team's last sent one is (a file whose ts is unknown): nothing to
+          // count answers from. Messages still waiting, turned down or blocked never had an id and do not count here.
+          const lastSent = all.filter((m) => m.direction === 'out' && m.status === 'sent').at(-1);
+          if (lastSent && !lastSent.externalId) continue;
           const ids = all.map((m) => m.externalId).filter((x): x is string => !!x);
           if (ids.length) threads.set(threadId, { after: ids.reduce((a, b) => (Number(b) > Number(a) ? b : a)), known: new Set(ids) });
         }
