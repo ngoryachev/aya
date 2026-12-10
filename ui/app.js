@@ -8,7 +8,7 @@ import { h, render } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import htm from 'htm';
 import { act, errorBar, get, toast } from './api.js';
-import { connect, inProject, onEvent, onStatus, release, useEntity, useHeld, useQuery, useStableList } from './store.js';
+import { actedHere, connect, inProject, onEvent, onStatus, release, useEntity, useHeld, useQuery, useStableList } from './store.js';
 import { md } from './md.js';
 
 const html = htm.bind(h);
@@ -82,8 +82,9 @@ function Act({ method = 'POST', path, body, ok, confirm: ask, then, cls = '', ti
     if (ask && !window.confirm(typeof ask === 'function' ? ask() : ask)) return;
     const b = typeof body === 'function' ? body() : body;
     if (b === false) return;
+    const el = e?.currentTarget;
     setBusy(true);
-    try { const r = await act(method, path, b); if (ok) toast(ok); await then?.(r); } catch { /* on the error bar */ } finally { setBusy(false); release(); }
+    try { const r = await act(method, path, b); actedHere(el); if (ok) toast(ok); await then?.(r); } catch { /* on the error bar */ } finally { setBusy(false); release(); }
   };
   return html`<button class=${`${cls}${busy ? ' busy' : ''}`} title=${title} disabled=${disabled || busy} data-busy=${busy ? '1' : null} onClick=${run}>${children}</button>`;
 }

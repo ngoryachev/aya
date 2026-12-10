@@ -152,6 +152,19 @@ const cards = new Map();
 export const cardHeld = (key) => [...(cards.get(key) ?? [])].some(isHeld);
 
 /**
+ * Cards the owner just acted on, by key: when such an item leaves its list, it left because of him, not elsewhere,
+ * so it goes at once, even while a field of it still holds his text.
+ */
+const actedOn = new Map();
+export function actedHere(el) {
+  const key = el?.closest?.('[data-key]')?.dataset.key;
+  if (!key) return;
+  actedOn.set(key, Date.now());
+  for (const [k, at] of actedOn) if (Date.now() - at > 60_000) actedOn.delete(k);
+}
+const leftByOwner = (key) => actedOn.has(key) && Date.now() - actedOn.get(key) <= 60_000;
+
+/**
  * What a card shows: the value it had while it is held, the new one as soon as it is not. `changed`: a newer value
  * waits; `show()` takes it now.
  */
@@ -190,7 +203,7 @@ export function useStableList(items, keyOf) {
   for (const p of prev.current) {
     const k = p.key;
     if (fresh.has(k)) { out.push({ key: k, item: fresh.get(k), gone: false }); seen.add(k); }
-    else if (cardHeld(k)) out.push({ ...p, gone: true });
+    else if (!leftByOwner(k) && cardHeld(k)) out.push({ ...p, gone: true });
   }
   // new items go where the server put them, relative to the ones already shown
   const order = (items || []).map(keyOf);
