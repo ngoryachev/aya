@@ -66,7 +66,7 @@ describe('changed', () => {
     const task = team.createTask({ projectId: P, title: 'Задача' }, OWNER);
     const goal = team.goals.create({ projectId: P, title: 'Цель' }, OWNER);
     const propose = (title: string) => team.decisions.propose({ projectId: P, agentId: lead.id, title, context: '', options: [{ key: 'A', label: 'Да' }, { key: 'B', label: 'Нет' }], recommendation: 'A', rationale: '', klass: 'process', reversible: true, importance: 'low', confidence: 0.5, proposedPivotal: false, proposedDecider: { kind: 'owner' } });
-    const dClassify = propose('классифицировать'); const dOverride = propose('изменить'); const dReview = propose('проверить'); const dCancel = propose('снять');
+    const dClassify = propose('классифицировать'); const dOverride = propose('изменить'); const dReview = propose('проверить'); const dCancel = propose('снять'); const dLater = propose('отложить');
     team.decisions.classify(dOverride.id, { pivotal: false, decider: { kind: 'owner' }, chosen: 'A' }); team.decisions.classify(dReview.id, { pivotal: false, decider: { kind: 'owner' }, chosen: 'A' });
     db.update('decisions', dReview.id, { needsReview: true, reviewed: false });
     const mApprove = await team.gateway.submit({ agentId: pm.id, personaId: ira.id, kind: 'question', text: 'Вопрос раз' });
@@ -117,6 +117,8 @@ describe('changed', () => {
       { route: 'POST /api/decisions/:id/classify', run: () => call('POST', `/decisions/${dClassify.id}/classify`, { pivotal: false, decider: { kind: 'owner' }, chosen: 'B' }), want: [{ kind: 'decision', id: dClassify.id, projectId: P }] },
       { route: 'POST /api/decisions/:id/override', run: () => call('POST', `/decisions/${dOverride.id}/override`, { chosen: 'B' }), want: [{ kind: 'decision', id: dOverride.id, projectId: P }] },
       { route: 'POST /api/decisions/:id/review', run: () => call('POST', `/decisions/${dReview.id}/review`, { ok: true }), want: [{ kind: 'decision', id: dReview.id, projectId: P }] },
+      { route: 'POST /api/decisions/:id/postpone', run: () => call('POST', `/decisions/${dLater.id}/postpone`), want: [{ kind: 'decision', id: dLater.id, projectId: P }] },
+      { route: 'POST /api/decisions/:id/resume', run: () => call('POST', `/decisions/${dLater.id}/resume`), want: [{ kind: 'decision', id: dLater.id, projectId: P }] },
       { route: 'POST /api/decisions/:id/cancel', run: () => call('POST', `/decisions/${dCancel.id}/cancel`, {}), want: [{ kind: 'decision', id: dCancel.id, projectId: P }] },
       { route: 'POST /api/autonomy', run: () => call('POST', '/autonomy', { roleId: role.id, klass: 'process', level: 2, projectId: P }), want: [{ kind: 'meta', id: 'autonomy', projectId: P }] },
       { route: 'POST /api/messages/:id/approve', run: () => call('POST', `/messages/${mApprove.id}/approve`, {}), want: [{ kind: 'message', id: mApprove.id, projectId: P }] },

@@ -226,6 +226,10 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE agents ADD COLUMN mcp TEXT NOT NULL DEFAULT '[]';
   `,
+  // the owner may put a decision aside for later: it waits, but not in his «waiting for you»
+  `
+  ALTER TABLE decisions ADD COLUMN postponed_at TEXT;
+  `,
 ];
 /** The migration that moved read results out of `messages`: the database is copied aside before it runs. */
 const CONSOLE_MIGRATION = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE read_bodies')) + 1;

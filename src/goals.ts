@@ -236,7 +236,7 @@ export class Goals {
   private holdsOf(m: Message, s: Scope): string | null { return m.taskId ?? (m.decisionId ? s.decisions.get(m.decisionId)?.taskId ?? null : null); }
   private decisionBlocker(d: Decision, holds: string): WidgetBlocker {
     const owner = d.status === 'candidate' || d.decider?.kind === 'owner';
-    return { kind: 'blocker', type: 'decision', holds, owner, label: d.title, decisionId: d.id, href: `#decision/${d.id}`, note: d.status === 'candidate' ? 'ждёт классификации' : owner ? 'решаешь ты' : null };
+    return { kind: 'blocker', type: 'decision', holds, owner, label: d.title, decisionId: d.id, href: `#decision/${d.id}`, note: d.postponedAt ? 'отложено тобой' : d.status === 'candidate' ? 'ждёт классификации' : owner ? 'решаешь ты' : null };
   }
   private approvalBlocker(m: Message, holds: string, s: Scope): WidgetBlocker {
     const to = m.personaId ? s.names.get(m.personaId) ?? '' : m.action?.type === 'tracker_update' ? `трекер ${m.action.key}` : m.kind === 'read' ? 'чтение Slack' : 'канал';

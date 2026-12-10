@@ -65,7 +65,7 @@ export function consoleApi(team: Team, runtime: Runtime) {
     const name = (id: string) => ps.find((p) => p.id === id)?.name ?? db.get<Project>('projects', id)?.name ?? '';
     const inScope = new Set(ps.map((p) => p.id));
     return [
-      ...ps.flatMap((p) => team.decisions.list(p.id).filter((d) => d.status === 'candidate' || (d.status === 'awaiting' && d.decider?.kind === 'owner')).map((d) => { const t = d.taskId ? db.get<Task>('tasks', d.taskId) : undefined; return {
+      ...ps.flatMap((p) => team.decisions.list(p.id).filter((d) => !d.postponedAt && (d.status === 'candidate' || (d.status === 'awaiting' && d.decider?.kind === 'owner'))).map((d) => { const t = d.taskId ? db.get<Task>('tasks', d.taskId) : undefined; return {
         projectId: p.id, project: p.name, kind: 'decision' as const, page: 'decisions', id: d.id, title: d.title, at: d.createdAt, status: d.status,
         by: all.find((a) => a.id === d.agentId)?.alias ?? '', context: d.context, rationale: d.rationale, options: d.options, recommendation: d.recommendation,
         proposedPivotal: d.proposedPivotal, proposedDecider: d.proposedDecider, proposedDeciderName: d.proposedDecider.kind === 'self' ? all.find((a) => a.id === d.agentId)?.alias ?? 'агент' : d.proposedDecider.kind === 'agent' ? all.find((a) => a.id === d.proposedDecider.id)?.alias ?? 'агент' : d.proposedDecider.kind === 'persona' && d.proposedDecider.id ? team.persona(d.proposedDecider.id).name : 'владелец',
@@ -148,11 +148,13 @@ export function consoleApi(team: Team, runtime: Runtime) {
     return {
       projectId,
       attention: {
-        decisions: decisions.filter((x) => x.status === 'candidate' || (x.status === 'awaiting' && x.decider?.kind === 'owner') || (x.needsReview && !x.reviewed && x.status === 'resolved')).length,
+        decisions: decisions.filter((x) => (!x.postponedAt && (x.status === 'candidate' || (x.status === 'awaiting' && x.decider?.kind === 'owner'))) || (x.needsReview && !x.reviewed && x.status === 'resolved')).length,
         messages: pending + contacts,
       },
       tasks: { total: tasks.length, byStatus },
       checkpointsOpen: team.exec.checkpoints(projectId).filter((c) => c.status === 'open' || c.status === 'proposed').length,
+      // put aside by the owner: waiting, but not for now
+      postponed: decisions.filter((x) => x.postponedAt && (x.status === 'candidate' || x.status === 'awaiting')).length,
       goals: team.goals.list(projectId).map(({ layout: _, ...g }) => ({ ...g, counts: counts.get(g.id) })),
       agents: agents.map((a) => ({ id: a.id, status: a.status, running: runtime.isRunning(a.id), queued: db.query<{ n: number }>("SELECT COUNT(*) n FROM wakeups WHERE agent_id = ? AND status = 'queued'", a.id)[0]!.n })),
       metrics: metrics(projectId, decisions),

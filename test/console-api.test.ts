@@ -59,7 +59,7 @@ describe('console api', () => {
     const { call, p, q, tasks } = await seeded();
     const pages: [string, string[]][] = [
       [`/meta?project=${p.id}`, ['projects', 'projectId', 'roles', 'personas', 'classes', 'taskStatuses', 'reasonTitles', 'agents']],
-      [`/summary?project=${p.id}`, ['projectId', 'attention', 'tasks', 'checkpointsOpen', 'goals', 'agents', 'metrics', 'reports', 'gaps']],
+      [`/summary?project=${p.id}`, ['projectId', 'attention', 'tasks', 'checkpointsOpen', 'postponed', 'goals', 'agents', 'metrics', 'reports', 'gaps']],
       [`/tasks?project=${p.id}`, ['projectId', 'tasks', 'checkpoints']],
       [`/tasks/${tasks.b.id}`, ['id', 'title', 'dependsOn', 'ready', 'goal', 'checkpoints', 'executorUrl']],
       [`/decisions?project=${p.id}&section=open`, ['projectId', 'section', 'items', 'next', 'total']],
@@ -223,5 +223,44 @@ describe('console api', () => {
     const one = (await call('GET', `/messages/${r.result!.id}`)).json; expect(one.draftText.length).toBe(4000);
     const full = await call('GET', `/messages/${r.result!.id}/full`); expect(String(full.json).length).toBe(9000);
     const thread = (await call('GET', `/threads/${r.request.id}?project=${p.id}`)).json.messages; expect(thread.map((m: any) => m.id)).toEqual([r.request.id, r.result!.id]);
+  });
+});
+
+describe('a decision the owner is not ready to take', () => {
+  it('can be put aside and taken back, or withdrawn; the agent hears of each, and it leaves «waiting for you» meanwhile', async () => {
+    const { team, call, runtime, runner } = setup();
+    runner.scripts = {};
+    const p = createProject(team, { name: 'Проект', goal: 'цель', executor: 'fake', start: false });
+    const lead = team.lead(p.id)!;
+    const propose = (title: string) => team.decisions.propose({ projectId: p.id, agentId: lead.id, title, context: 'контекст', options: [{ key: 'A', label: 'Да' }, { key: 'B', label: 'Нет' }], recommendation: 'A', rationale: '', klass: 'process', reversible: true, importance: 'high', confidence: 0.6, proposedPivotal: true, proposedDecider: { kind: 'owner' } });
+    const d = propose('Безопасность'); team.decisions.classify(d.id, { pivotal: true, decider: { kind: 'owner' } });
+    const waiting = async () => { const s = (await call('GET', `/summary?project=${p.id}`)).json; return { ...s.attention, postponed: s.postponed }; };
+    expect((await waiting()).decisions).toBe(1);
+
+    expect((await call('POST', `/decisions/${d.id}/postpone`)).json.postponedAt).toBeTruthy();
+    expect(await waiting()).toMatchObject({ decisions: 0, postponed: 1 });
+    // still among the open ones, for the console to show apart, and still holding its task back
+    const open = (await call('GET', `/decisions?project=${p.id}&section=open`)).json.items;
+    expect(open.find((x: Decision) => x.id === d.id)).toMatchObject({ status: 'awaiting' });
+    const wake = (reason: string) => team.db.query<{ n: number }>('SELECT COUNT(*) n FROM wakeups WHERE agent_id = ? AND reason = ?', lead.id, reason)[0]!.n;
+    expect(wake('decision_postponed')).toBe(1);
+    // putting it aside twice tells the agent once
+    await call('POST', `/decisions/${d.id}/postpone`); expect(wake('decision_postponed')).toBe(1);
+
+    await call('POST', `/decisions/${d.id}/resume`);
+    expect((await waiting()).decisions).toBe(1);
+    // decided after being put aside, it is no longer aside
+    await call('POST', `/decisions/${d.id}/postpone`);
+    await call('POST', `/decisions/${d.id}/override`, { chosen: 'B' });
+    expect(team.decisions.get(d.id)).toMatchObject({ status: 'resolved', postponedAt: null });
+    expect((await call('POST', `/decisions/${d.id}/postpone`)).status).toBe(409);
+
+    // withdrawn while waiting for the owner: the agent learns that no decision will come
+    const e = propose('Ещё вопрос'); team.decisions.classify(e.id, { pivotal: true, decider: { kind: 'owner' } });
+    await call('POST', `/decisions/${e.id}/cancel`, { reason: 'владелец снял вопрос' });
+    expect(team.decisions.get(e.id).status).toBe('cancelled');
+    expect(wake('decision_cancelled')).toBe(1);
+    expect((await waiting()).decisions).toBe(0);
+    await runtime.settle();
   });
 });

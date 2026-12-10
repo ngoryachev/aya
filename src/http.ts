@@ -409,6 +409,8 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
   app.post('/api/decisions/:id/classify', async (c) => c.json(team.decisions.classify(c.req.param('id'), z.object({ pivotal: z.boolean(), decider, klass: klass.optional(), note: z.string().optional(), chosen: z.string().optional(), comment: z.string().optional() }).parse(await c.req.json()))));
   app.post('/api/decisions/:id/override', async (c) => { const b = z.object({ chosen: z.string(), comment: z.string().optional() }).parse(await c.req.json()); return c.json(team.decisions.override(c.req.param('id'), b.chosen, b.comment)); });
   app.post('/api/decisions/:id/review', async (c) => { const b = z.object({ ok: z.boolean(), note: z.string().optional() }).parse(await c.req.json()); return c.json(team.decisions.review(c.req.param('id'), b.ok, b.note)); });
+  app.post('/api/decisions/:id/postpone', (c) => c.json(team.decisions.postpone(c.req.param('id'))));
+  app.post('/api/decisions/:id/resume', (c) => c.json(team.decisions.resume(c.req.param('id'))));
   app.post('/api/decisions/:id/cancel', async (c) => { const b = z.object({ reason: z.string().optional() }).parse(await c.req.json().catch(() => ({}))); return c.json(team.decisions.cancel(c.req.param('id'), OWNER, b.reason)); });
   app.post('/api/autonomy', async (c) => { const b = z.object({ roleId: z.string(), klass, level: z.number().int().min(1).max(3).nullable(), projectId: z.string().nullable().optional() }).parse(await c.req.json()); team.decisions.setLevel(b.roleId, b.klass, b.level, b.projectId ?? null); return c.json({ ok: true }); });
 
