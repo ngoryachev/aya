@@ -182,6 +182,7 @@ export const TOOLS: ToolDef[] = [
       style_version: z.string().optional().describe('Версия правил стиля из style_guide'),
       reply_to: z.string().optional().describe('Идентификатор сообщения из этой переписки (твоего отправленного или пришедшего ответа): твоё сообщение уйдёт в тот же тред. Всегда указывай, когда отвечаешь на вопрос человека. В самом тексте не пиши, что это ответ в треде'),
       channel_id: z.string().optional().describe('Канал Slack, который владелец открыл команде: сообщение уйдёт туда с упоминанием человека, а не в личку. Его увидят все, кто в канале, и ответ вернётся из треда так же, как из лички. Выбирай канал по теме; с reply_to не нужен'),
+      attachment: z.string().optional().describe('Абсолютный путь к файлу (до 10 МБ), который уйдёт вместе с текстом одним сообщением. Только в существующий тред: с reply_to или по решению, по которому уже есть переписка с этим человеком. Первое сообщение человеку и новое сообщение в канале с файла не начинают. Сообщение с файлом всегда ждёт одобрения владельца'),
     },
     handler: async ({ team, agent }, a) => {
       const p = team.personaByName(a.persona);
@@ -195,9 +196,9 @@ export const TOOLS: ToolDef[] = [
         const d = team.decisions.get(a.decision_id);
         if (d.status !== 'awaiting' || d.decider?.kind !== 'persona' || d.decider.id !== p.id) throw new TeamError(`решение ${d.id} не направлено персоне ${p.name}`);
       }
-      const m = await team.gateway.submit({ replyTo: a.reply_to ?? null, agentId: agent.id, personaId: p.id, kind: a.kind, text: a.text, decisionId: a.decision_id ?? null, taskId: a.task_id ?? null, channelId: a.channel_id ?? null });
+      const m = await team.gateway.submit({ replyTo: a.reply_to ?? null, agentId: agent.id, personaId: p.id, kind: a.kind, text: a.text, decisionId: a.decision_id ?? null, taskId: a.task_id ?? null, channelId: a.channel_id ?? null, attachment: a.attachment ?? null });
       if (m.status === 'blocked') return { not_sent: true, blocked_by_policy: m.violations, next: 'Убери нарушения и отправь заново.' };
-      return { message_id: m.id, status: m.status, next: m.status === 'sent' ? 'Отправлено. Заверши ход, ответ придёт отдельно.' : m.status === 'pending_contact' ? 'Владелец ещё не утвердил твой контакт с этим человеком. Сообщение ждёт. Заверши ход.' : 'Сообщение ждёт одобрения владельца. Заверши ход.' };
+      return { message_id: m.id, status: m.status, next: m.status === 'sent' ? 'Отправлено. Заверши ход, ответ придёт отдельно.' : m.status === 'pending_contact' ? 'Владелец ещё не утвердил твой контакт с этим человеком. Сообщение ждёт. Заверши ход.' : m.attachment ? 'Сообщение с файлом ждёт одобрения владельца: файл уйдёт только после того, как он его увидит. Не меняй файл до отправки. Заверши ход.' : 'Сообщение ждёт одобрения владельца. Заверши ход.' };
     },
   },
   {
@@ -417,8 +418,8 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'thread_reply', description: 'Ответить в треде канала, который владелец открыл для команды. Уходит от имени владельца после его одобрения, поэтому пиши так, как написал бы он сам: от первого лица, коротко, только проверенное. Только ответ в существующий тред: новых тем в канале команда не заводит. В тексте не пиши, куда и на что это ответ.',
-    schema: { channel_id: z.string().describe('Идентификатор канала, вида C0BE6GMPWDN'), thread_ts: z.string().describe('Метка времени первого сообщения треда (Message TS), вида 1796133144.738129'), text: z.string().min(2), task_id: z.string().optional() },
-    handler: async ({ team, agent }, a) => { const m = await team.gateway.submitThreadReply({ agentId: agent.id, channelId: a.channel_id, threadTs: a.thread_ts, text: a.text, taskId: a.task_id ?? null }); return m.status === 'blocked' ? { not_sent: true, blocked_by_policy: m.violations } : { status: m.status, message_id: m.id }; },
+    schema: { channel_id: z.string().describe('Идентификатор канала, вида C0BE6GMPWDN'), thread_ts: z.string().describe('Метка времени первого сообщения треда (Message TS), вида 1796133144.738129'), text: z.string().min(2), task_id: z.string().optional(), attachment: z.string().optional().describe('Абсолютный путь к файлу (до 10 МБ), который уйдёт в тред вместе с текстом одним сообщением. Всегда ждёт одобрения владельца') },
+    handler: async ({ team, agent }, a) => { const m = await team.gateway.submitThreadReply({ agentId: agent.id, channelId: a.channel_id, threadTs: a.thread_ts, text: a.text, taskId: a.task_id ?? null, attachment: a.attachment ?? null }); return m.status === 'blocked' ? { not_sent: true, blocked_by_policy: m.violations } : { status: m.status, message_id: m.id, ...(m.attachment && m.status === 'pending_approval' ? { next: 'Ответ с файлом ждёт одобрения владельца. Не меняй файл до отправки.' } : {}) }; },
   },
   {
     name: 'gap_report', description: 'Записать, что работу нечем сделать: у команды нет нужного инструмента, параметра или доступа. Это не выбор для владельца, а то, что нужно добавить команде. Вызывай вместо decision_propose, когда любой вариант сводится к «владелец делает это руками». По одной задаче хватает одной записи.',

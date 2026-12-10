@@ -230,6 +230,10 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE decisions ADD COLUMN postponed_at TEXT;
   `,
+  // a file that goes out with a message into a thread: its path and the size the owner saw when he approved it
+  `
+  ALTER TABLE messages ADD COLUMN attachment TEXT;
+  `,
 ];
 /** The migration that moved read results out of `messages`: the database is copied aside before it runs. */
 const CONSOLE_MIGRATION = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE read_bodies')) + 1;
@@ -241,7 +245,7 @@ const JSON_COLS: Record<string, string[]> = {
   personas: ['classes_required', 'classes_advisory', 'substitute_classes'],
   roles: ['tools', 'can_decide', 'mcp'], agents: ['mcp'], projects: ['policy', 'repos', 'telegram'], tasks: ['intake'],
   decisions: ['options', 'proposed_decider', 'decider', 'reinforcement'],
-  messages: ['violations', 'action'], checkpoints: ['payload', 'allowed', 'response'],
+  messages: ['violations', 'action', 'attachment'], checkpoints: ['payload', 'allowed', 'response'],
   packages: ['task_ids'], wakeups: ['payload'], tracker_issues: ['comments'], events: ['payload'], schedules: ['days'], goals: ['layout'],
 };
 const BOOL_COLS: Record<string, string[]> = {

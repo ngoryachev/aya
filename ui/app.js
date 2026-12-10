@@ -541,8 +541,10 @@ function Paged({ title, url, kinds, empty, render: draw, cls = 'card', entity })
 function MsgHead({ m }) {
   const a = agent(m.agentId)?.alias ?? '';
   const who = m.kind === 'read' ? (m.direction === 'in' ? `Slack → ${a}` : `${a} → Slack`) : m.direction === 'in' ? `${m.author || persona(m.personaId)?.name || ''} → ${a}` : m.action?.type === 'thread_reply' ? `${a} → тред в канале ${m.action.conversation}` : m.action?.type === 'review_mark' || m.action?.type === 'review_request' ? `${a} → канал ревью` : m.action ? `${a} → трекер ${m.action.key}` : `${a} → ${persona(m.personaId)?.name ?? ''}`;
-  return html`<div class="row" style="margin-bottom:6px"><b>${who}</b><${Chip}>${KIND_RU[m.kind]}<//><${Chip} cls=${m.status === 'sent' || m.status === 'received' ? 'ok' : m.status === 'blocked' || m.status === 'rejected' ? 'bad' : 'warn'}>${MSG_RU[m.status]}<//>${m.edited ? html`<${Chip} cls="acc">с твоими правками<//>` : null}${m.decisionId ? html`<${Chip}>по решению<//>` : null}${m.threadId && m.kind !== 'read' ? html`<a class="small" href=${`#thread/${m.threadId}`}>переписка</a>` : null}<span class="muted small">${date(m.sentAt || m.createdAt)}</span></div>`;
+  return html`<div class="row" style="margin-bottom:6px"><b>${who}</b><${Chip}>${KIND_RU[m.kind]}<//><${Chip} cls=${m.status === 'sent' || m.status === 'received' ? 'ok' : m.status === 'blocked' || m.status === 'rejected' ? 'bad' : 'warn'}>${MSG_RU[m.status]}<//>${m.edited ? html`<${Chip} cls="acc">с твоими правками<//>` : null}${m.attachment ? html`<${Chip} title=${m.attachment.path}>📎 ${fileLabel(m.attachment)}<//>` : null}${m.decisionId ? html`<${Chip}>по решению<//>` : null}${m.threadId && m.kind !== 'read' ? html`<a class="small" href=${`#thread/${m.threadId}`}>переписка</a>` : null}<span class="muted small">${date(m.sentAt || m.createdAt)}</span></div>`;
 }
+/** A file going out with a message, as the owner judges it: its name and size. */
+const fileLabel = (a) => `${a.path.split('/').pop()} (${Math.max(1, Math.round(a.size / 1024))} КБ)`;
 /** A message's text as the list has it: its beginning, with the rest a tap away. */
 function MsgText({ m, cls = '' }) {
   const [full, setFull] = useState(null);
@@ -581,6 +583,7 @@ function ApprovalCard({ m }) {
   const a = agent(m.agentId); const prefix = `[${a?.alias} · ${role(a?.roleId)?.title}] `;
   useEffect(() => { if (text.dirty && !scope && m.personaId) setScope('persona'); }, [text.dirty]);
   return html`<${MsgHead} m=${m} /><div class="small muted">Уйдёт от твоего имени с префиксом: ${prefix}</div>
+    ${m.attachment ? html`<div class="small" style="margin:4px 0">📎 С этим текстом уйдёт файл <b>${fileLabel(m.attachment)}</b> <span class="muted">${m.attachment.path}</span></div>` : null}
     <${TextArea} draft=${text} sizeKey=${`approve:${m.id}`} />
     <div class="row" style="margin-top:8px"><select value=${scope} onChange=${(e) => setScope(e.currentTarget.value)}><option value="">не сохранять урок</option>${m.personaId ? html`<option value="persona">урок для адресата: ${persona(m.personaId)?.name}</option>` : null}<option value="role">урок для роли: ${role(a?.roleId)?.title}</option><option value="all">урок для всех сообщений</option></select>
       <div class="grow"><${TextInput} wide draft=${lesson} placeholder="Правило словами (необязательно): что агент должен делать иначе" /></div></div>
