@@ -598,6 +598,12 @@ function TaskNode({ t, all, cps, goals }) {
   return html`<${Card} k=${t.id} value=${{ t, cps: cps.filter((c) => c.taskId === t.id), goals }} render=${(v) => html`<${TaskCard} t=${v.t} all=${all} cps=${v.cps} goals=${v.goals} />`} />
     ${kids.length ? html`<div class="tree">${kids.map((k) => html`<${TaskNode} key=${k.id} t=${k} all=${all} cps=${cps} goals=${goals} />`)}</div>` : null}`;
 }
+/** A task's description, read when the owner opens it: the list of tasks does not carry them. */
+function TaskDescription({ id }) {
+  const [text, setText] = useState(null);
+  const onToggle = (e) => { if (e.currentTarget.open) get(`/tasks/${encodeURIComponent(id)}`).then((d) => setText(d.description ?? ''), () => setText(null)); };
+  return html`<details onToggle=${onToggle}><summary>Описание</summary><div class="pre">${text ?? 'Загружается…'}</div></details>`;
+}
 function TaskCard({ t, all, cps, goals }) {
   const task = (id) => all.find((x) => x.id === id);
   const usable = goals.filter((g) => g.status !== 'dropped' || g.id === t.goalId); const goalOf = (id) => goals.find((g) => g.id === id);
@@ -613,7 +619,7 @@ function TaskCard({ t, all, cps, goals }) {
       : html`<${Act} method="PATCH" path=${`/tasks/${t.id}`} title="Твоя пауза: задачу не запускают и о ней не напоминают, пока ты её не снимешь" body=${() => { const r = window.prompt('Причина паузы (агенты её увидят)'); return r && r.trim() ? { pausedReason: r.trim() } : false; }} ok="Задача на паузе">Пауза<//>`}
     ${(t.executorRef || t.prUrl) && !t.merged && (t.status === 'verify' || t.status === 'done') ? html`<${Act} path=${`/tasks/${t.id}/land`} body=${{}} ok="Слито">Слить<//>` : null}
     ${!t.takenOver ? html`<${Act} method="PATCH" path=${`/tasks/${t.id}`} body=${{ takeOver: true }} ok="Задача у тебя">Забрать себе<//>` : null}</div>
-    ${t.description ? html`<details><summary>Описание</summary><div class="pre">${t.description}</div></details>` : null}
+    ${t.hasDescription ? html`<${TaskDescription} id=${t.id} />` : null}
     <div class="small muted" style="margin-top:6px">${[
       t.dependsOn.length ? `Зависит от: ${t.dependsOn.map((id) => task(id)?.title ?? id).join(', ')}` : null,
       t.intake ? `Входной контроль: ${t.intake.ready ? 'пройден' : `пробелов ${t.intake.gaps.length}`}${t.intake.gaps.length ? ` (${t.intake.gaps.map((g) => `${g.what}: ${g.resolution === 'self' ? 'сам' : 'нужен человек'}`).join('; ')})` : ''}` : null,
