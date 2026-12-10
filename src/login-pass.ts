@@ -32,7 +32,8 @@ export function checkPass(token: string, pass: string, at = Date.now()): boolean
   return until * 1000 > at && safeEq(mac, sign(token, until));
 }
 
-/** A link to a page of the console that opens on any device: the page, with a fresh pass. */
-export function consoleLink(team: Team, publicUrl: string, page: string, at = Date.now()): string {
-  return `${publicUrl.replace(/\/$/, '')}/?p=${issuePass(ensureToken(team), at)}#${page}`;
+/** A link to a page of the console that opens on any device: the page of its project, with a fresh pass. */
+export function consoleLink(team: Team, publicUrl: string, page: string, projectId: string | null = null, at = Date.now()): string {
+  const project = projectId ? `&project=${encodeURIComponent(projectId)}` : '';
+  return `${publicUrl.replace(/\/$/, '')}/?p=${issuePass(ensureToken(team), at)}${project}#${page}`;
 }

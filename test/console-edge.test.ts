@@ -299,12 +299,14 @@ describe('migration and archive edges', () => {
 describe('a link from a notification', () => {
   it('lets a browser in for a day with a pass, without the console key, and the cookie is renewed in use', async () => {
     const { app, token, team } = http();
-    const link = consoleLink(team, 'http://aya.test', 'decisions');
+    const link = consoleLink(team, 'http://aya.test', 'decisions', 'prj_x');
     expect(link).not.toContain(token);
+    expect(link).toMatch(/&project=prj_x#decisions$/);
     const pass = new URL(link).searchParams.get('p')!;
-    const r = await app.request(`/?p=${pass}`);
+    const r = await app.request(`/?p=${pass}&project=prj_x`);
     expect(r.status).toBe(302);
-    expect(r.headers.get('location')).toBe('/');
+    // the pass is taken off the address; the project stays for the page to open it
+    expect(r.headers.get('location')).toBe('/?project=prj_x');
     const cookie = r.headers.get('set-cookie') ?? '';
     expect(cookie).toContain(`aya_token=${token}`);
     expect(cookie).toContain(`Max-Age=${60 * 60 * 24 * 30}`);

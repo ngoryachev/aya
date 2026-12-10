@@ -26,7 +26,7 @@ describe('owner notifications', () => {
     expect(sent[0]).not.toContain('Вопрос process');
     expect(sent[0]).toContain('Тимур просит утвердить контакт с Олег');
     expect(sent[0]).toContain('Сообщение ждёт одобрения: Тимур → Олег');
-    expect(sent[0]).toMatch(/http:\/\/aya\.test\/\?p=[0-9a-z]+\.[A-Za-z0-9_-]+#decisions/);
+    expect(sent[0]).toMatch(/http:\/\/aya\.test\/\?p=[0-9a-z]+\.[A-Za-z0-9_-]+&project=prj_\w+#decisions/);
     // the console's own key never goes into the chat
     expect(sent[0]).not.toContain(ensureToken(c.team));
 
