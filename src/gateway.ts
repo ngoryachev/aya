@@ -22,6 +22,12 @@ export interface Channel {
   mentions?(conversation: string, phrase: string): Promise<boolean>;
   /** Writes as the owner's own personal account: every message waits for his approval, whatever the rules say. */
   asOwner?: boolean;
+  /**
+   * Shares a file in an existing thread with this text as the message that goes with it: one item, not two. Returns
+   * the id of the posted message, or null when the channel could not learn it (then answers in the thread are not
+   * heard by themselves). Once the file is shared it does not throw, so a retry cannot post it twice.
+   */
+  sendFile?(msg: { threadId: string; text: string; file: string }): Promise<{ externalId: string | null }>;
 }
 
 /** A message someone wrote to the owner: in a thread he took part in or in his direct conversation. */
@@ -46,12 +52,17 @@ const MSG_DONE: Partial<Record<Message['status'], string>> = { sent: 'отпра
 const PR_URL = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)$/;
 
 export class MockChannel implements Channel {
-  sent: { to: string; text: string; threadId: string; externalId: string }[] = [];
+  sent: { to: string; text: string; threadId: string; externalId: string; attachment?: string }[] = [];
   constructor(public name = 'mock') {}
   async send(msg: { to: string; text: string; threadId: string | null }) {
     const externalId = newId('x'); const threadId = msg.threadId ?? newId('th');
     this.sent.push({ to: msg.to, text: msg.text, threadId, externalId });
     return { externalId, threadId };
+  }
+  async sendFile(msg: { threadId: string; text: string; file: string }) {
+    const externalId = newId('x');
+    this.sent.push({ to: msg.threadId, text: msg.text, threadId: msg.threadId, externalId, attachment: msg.file });
+    return { externalId };
   }
 }
 
@@ -62,8 +73,21 @@ export interface Tracker {
   /** `attachment`: a file to attach to the issue, by its path. */
   update(key: string, patch: { status?: string; comment?: string; author?: string; attachment?: string }): Promise<TrackerIssue>;
 }
-/** What a file attached to a tracker issue may weigh. */
+/** What a file attached to a tracker issue or to a message may weigh. */
 export const MAX_ATTACHMENT = 10 * 1024 * 1024;
+
+/** A file an agent wants to send out: an absolute path to a regular file of at most MAX_ATTACHMENT. Returns it with its size. */
+export function checkAttachment(file: string): { path: string; size: number } {
+  if (!path.isAbsolute(file)) throw new TeamError('вложение: нужен абсолютный путь к файлу');
+  const st = fs.statSync(file, { throwIfNoEntry: false });
+  if (!st?.isFile()) throw new TeamError(`вложение: файла ${file} нет`);
+  if (st.size > MAX_ATTACHMENT) throw new TeamError(`вложение: файл больше ${MAX_ATTACHMENT / 1024 / 1024} МБ`);
+  return { path: file, size: st.size };
+}
+/** How a file is shown to the owner: its name and size, as he decides whether it may go out. */
+export const attachmentLabel = (a: { path: string; size: number }) => `${path.basename(a.path)} (${Math.max(1, Math.round(a.size / 1024))} КБ)`;
+/** A Slack thread a file can be shared in: the conversation (not a user) and the thread's first message. */
+const SLACK_FILE_THREAD = /^[CDG][A-Z0-9]+:\d+\.\d+$/;
 
 export class MockTracker implements Tracker {
   constructor(private team: Team) {}
@@ -100,6 +124,8 @@ export interface SubmitInput {
   replyTo?: string | null;
   /** A channel the owner opened for the team: the message goes there, mentioning the person, instead of a direct message. */
   channelId?: string | null;
+  /** An absolute path to a file that goes out with the text. Only into a thread that already exists; always waits for the owner. */
+  attachment?: string | null;
 }
 
 /**
@@ -238,12 +264,16 @@ export class Gateway {
       if (!open.includes(channelId)) throw new TeamError(open.length ? `в канал ${channelId} команда не пишет. Владелец открыл: ${open.join(', ')}` : 'владелец не открыл команде ни одного канала: пиши в личку');
       if (persona.channel !== 'slack') throw new TeamError(`${persona.name} не в Slack: в канал его не позвать, пиши как обычно`);
     }
+    // a new message in a channel starts its own thread there; a reply goes into the thread it answers
+    const threadId = origin?.threadId ?? (channelId ? null : this.threadFor(input.decisionId ?? null, persona.id));
+    const file = input.attachment?.trim() || null;
+    const attachment = file ? this.attachmentFor(file, persona.channel, threadId) : null;
     const m: Message = {
       id: newId('m'), projectId: project.id, direction: 'out', channel: persona.channel, agentId: agent.id, personaId: persona.id, kind: input.kind,
-      // a new message in a channel starts its own thread there; a reply goes into the thread it answers
-      threadId: origin?.threadId ?? (channelId ? null : this.threadFor(input.decisionId ?? null, persona.id)), decisionId: input.decisionId ?? null, taskId: input.taskId ?? null,
+      threadId, decisionId: input.decisionId ?? null, taskId: input.taskId ?? null,
       draftText: input.text, finalText: null, status: violations.length ? 'blocked' : contact?.status === 'approved' ? 'pending_approval' : 'pending_contact',
       edited: false, violations, externalId: null, rejectReason: null, action: channelId && !origin ? { type: 'channel_post', conversation: channelId } : null, createdAt: now(), sentAt: null,
+      ...(attachment ? { attachment } : {}),
     };
     team.db.insert('messages', m);
     if (violations.length) { team.emit({ type: 'gateway.blocked', projectId: project.id, actor: { kind: 'agent', id: agent.id }, decisionId: m.decisionId, taskId: m.taskId, summary: `Сообщение ${agent.alias} → ${persona.name} остановлено политикой: ${violations.join('; ')}`, payload: { messageId: m.id, violations } }); return m; }
@@ -280,7 +310,7 @@ export class Gateway {
    * waits for the owner unless the owner lifted that. The thread has to exist: a wrong mark would start a new
    * conversation in front of the whole channel.
    */
-  async submitThreadReply(input: { agentId: string; channelId: string; threadTs: string; text: string; taskId?: string | null }): Promise<Message> {
+  async submitThreadReply(input: { agentId: string; channelId: string; threadTs: string; text: string; taskId?: string | null; attachment?: string | null }): Promise<Message> {
     const { team } = this; const agent = team.agent(input.agentId); const project = team.project(agent.projectId);
     // the review channel is one the team already writes in: a thread there can be answered too
     const allowed = this.openChannels(project);
@@ -290,6 +320,8 @@ export class Gateway {
     const channel = this.channels.get('slack');
     if (!channel?.replies) throw new TeamError('канал Slack не подключён');
     const threadId = `${input.channelId}:${input.threadTs}`;
+    const file = input.attachment?.trim() || null;
+    const attachment = file ? this.attachmentFor(file, 'slack', threadId) : null;
     const thread = await channel.replies([{ threadId, after: '0.000000' }]);
     if (!thread.some((x) => x.ts === input.threadTs)) throw new TeamError('в этом канале нет треда с такой меткой времени: нужна метка первого сообщения треда');
     const violations = this.checkPolicy(project, input.text);
@@ -297,6 +329,7 @@ export class Gateway {
       id: newId('m'), projectId: project.id, direction: 'out', channel: 'slack', agentId: agent.id, personaId: null, kind: 'thread_reply', threadId, decisionId: null, taskId: input.taskId ?? null,
       draftText: input.text.trim(), finalText: null, status: violations.length ? 'blocked' : 'pending_approval', edited: false, violations, externalId: null, rejectReason: null,
       action: { type: 'thread_reply', conversation: input.channelId, ts: input.threadTs }, createdAt: now(), sentAt: null,
+      ...(attachment ? { attachment } : {}),
     };
     team.db.insert('messages', m);
     if (violations.length) { team.emit({ type: 'gateway.blocked', projectId: project.id, actor: { kind: 'agent', id: agent.id }, summary: `Ответ в тред остановлен политикой: ${violations.join('; ')}`, payload: { messageId: m.id, violations } }); return m; }
@@ -394,13 +427,7 @@ export class Gateway {
     if (!(await this.tracker.get(input.key))) throw new TeamError(`задача ${input.key} не найдена в трекере`);
     const file = input.attachment?.trim() || undefined;
     let attached = '';
-    if (file) {
-      if (!path.isAbsolute(file)) throw new TeamError('вложение: нужен абсолютный путь к файлу');
-      const st = fs.statSync(file, { throwIfNoEntry: false });
-      if (!st?.isFile()) throw new TeamError(`вложение: файла ${file} нет`);
-      if (st.size > MAX_ATTACHMENT) throw new TeamError(`вложение: файл больше ${MAX_ATTACHMENT / 1024 / 1024} МБ`);
-      attached = `Вложение: ${path.basename(file)} (${Math.max(1, Math.round(st.size / 1024))} КБ), ${file}`;
-    }
+    if (file) attached = `Вложение: ${attachmentLabel(checkAttachment(file))}, ${file}`;
     const text = [input.status ? `Статус → ${input.status}` : '', input.comment ? `Комментарий: ${input.comment}` : '', attached].filter(Boolean).join('\n');
     if (!text) throw new TeamError('нужен статус, комментарий или вложение');
     const violations = this.checkPolicy(project, input.comment ?? '');
@@ -470,11 +497,25 @@ export class Gateway {
     return this.team.db.one<Message>('messages', 'decision_id = ? AND persona_id = ? AND thread_id IS NOT NULL', decisionId, personaId)?.threadId ?? null;
   }
 
+  /**
+   * Whether a file may go out with a message, checked before anything is stored. Only into a thread that exists: the
+   * channel shares the file with the text in it and cannot start a conversation with a file (a direct message is
+   * addressed to a person, not to a conversation, and the new message's thread could not be learnt to hear answers).
+   */
+  private attachmentFor(file: string, channelName: string, threadId: string | null): { path: string; size: number } {
+    const a = checkAttachment(file);
+    if (!a.size) throw new TeamError(`вложение: файл ${file} пуст`);
+    if (!threadId) throw new TeamError('вложение: файл можно отправить только в существующий тред (reply_to или тред этого решения); новый разговор с файла не начинают. Сначала напиши без файла, а файл пришли ответом в тот же тред');
+    if (!this.channels.get(channelName)?.sendFile) throw new TeamError(`вложение: в канале «${channelName}» файлы не отправить`);
+    if (channelName === 'slack' && !SLACK_FILE_THREAD.test(threadId)) throw new TeamError('вложение: у этого треда неизвестен разговор Slack, файл в него не отправить');
+    return a;
+  }
+
   /** Past the contact check: either wait for the owner or go out. */
   private async advance(id: string) {
     const m = this.message(id);
     // a file leaves only with the owner's look at it, whatever the rules for tracker writes say; so does a message from his own account
-    if (this.requiresApproval(m.kind, m.personaId) || (m.action?.type === 'tracker_update' && m.action.attachment) || this.channels.get(m.channel)?.asOwner) {
+    if (this.requiresApproval(m.kind, m.personaId) || (m.action?.type === 'tracker_update' && m.action.attachment) || m.attachment || this.channels.get(m.channel)?.asOwner) {
       if (m.status !== 'pending_approval') this.team.db.update('messages', m.id, { status: 'pending_approval' });
       this.team.emit({ type: 'gateway.approval_needed', projectId: m.projectId, actor: SYSTEM, decisionId: m.decisionId, taskId: m.taskId, summary: 'Сообщение ждёт одобрения владельца', payload: { messageId: m.id } });
       return;
@@ -560,9 +601,10 @@ export class Gateway {
     } else if (m.action?.type === 'thread_reply') {
       const channel = this.channels.get('slack');
       if (!channel) throw new TeamError('канал Slack не подключён');
-      const r = await channel.send({ to: m.action.conversation, text: signed, threadId: m.threadId });
+      const r = m.attachment ? await this.sendFile(m, channel, signed) : await channel.send({ to: m.action.conversation, text: signed, threadId: m.threadId });
       team.db.update('messages', m.id, { status: 'sent', finalText: signed, externalId: r.externalId, sentAt: now() });
-      team.emit({ type: 'gateway.sent', projectId: m.projectId, actor: agent ? { kind: 'agent', id: agent.id } : SYSTEM, taskId: m.taskId, summary: `Ответ в тред канала ${m.action.conversation} отправлен`, payload: { messageId: m.id, kind: m.kind } });
+      team.emit({ type: 'gateway.sent', projectId: m.projectId, actor: agent ? { kind: 'agent', id: agent.id } : SYSTEM, taskId: m.taskId, summary: `Ответ в тред канала ${m.action.conversation} отправлен${m.attachment ? ` с файлом ${path.basename(m.attachment.path)}` : ''}`, payload: { messageId: m.id, kind: m.kind } });
+      if (m.attachment && !r.externalId) this.unheard(m);
       return this.message(m.id);
     } else if (m.action?.type === 'review_request') {
       const channel = this.channels.get('slack');
@@ -588,14 +630,42 @@ export class Gateway {
       // in a channel the person is mentioned, so it reaches them and everyone there sees it
       const inChannel = m.action?.type === 'channel_post';
       const mention = inChannel && /^[UW][A-Z0-9]{6,}$/.test(persona.address) ? `<@${persona.address}> ` : '';
-      const r = await channel.send({ to: inChannel ? m.action!.conversation : persona.address || persona.name, text: mention + signed, threadId: m.threadId });
-      externalId = r.externalId; threadId = r.threadId;
+      if (m.attachment) {
+        externalId = (await this.sendFile(m, channel, mention + signed)).externalId;
+      } else {
+        const r = await channel.send({ to: inChannel ? m.action!.conversation : persona.address || persona.name, text: mention + signed, threadId: m.threadId });
+        externalId = r.externalId; threadId = r.threadId;
+      }
     }
     team.db.update('messages', m.id, { status: 'sent', finalText: signed, externalId, threadId, sentAt: now() });
     team.emit({ type: 'gateway.sent', projectId: m.projectId, actor: agent ? { kind: 'agent', id: agent.id } : SYSTEM, decisionId: m.decisionId, taskId: m.taskId, summary: m.action?.type === 'tracker_update' ? `В трекер ${m.action.key}: ${m.draftText.replace(/\n/g, '; ')}` : `Отправлено ${agent?.alias ?? ''} → ${m.action?.type === 'channel_post' ? `канал ${m.action.conversation}, ` : ''}${team.persona(m.personaId!).name}`, payload: { messageId: m.id, channel: m.channel } });
+    if (m.attachment && !externalId) this.unheard(m);
     const sent = this.message(m.id);
     void this.maybeSubstitute(sent).catch((e) => team.emit({ type: 'gateway.error', projectId: m.projectId, actor: SYSTEM, summary: `ИИ-подмена не ответила: ${e instanceof Error ? e.message : String(e)}` }));
     return sent;
+  }
+
+  /**
+   * Shares the message's file with the text in its thread. The file must be the one the owner saw: still there and of
+   * the size he approved. If not, nothing goes out: the message is turned down and its author learns why.
+   */
+  private async sendFile(m: Message, channel: Channel, text: string): Promise<{ externalId: string | null }> {
+    const a = m.attachment!;
+    if (!channel.sendFile || !m.threadId) throw new TeamError(`вложение: в канале «${channel.name}» файлы не отправить`);
+    let problem: string | null = null;
+    try { const cur = checkAttachment(a.path); if (cur.size !== a.size) problem = `файл ${a.path} изменился после одобрения: был ${a.size} байт, стал ${cur.size}`; } catch (e) { problem = e instanceof Error ? e.message : String(e); }
+    if (problem) {
+      const reason = `Не отправлено: ${problem}. Владелец одобрял другой файл; если он нужен, отправь сообщение заново.`;
+      this.team.db.update('messages', m.id, { status: 'rejected', rejectReason: reason });
+      this.team.emit({ type: 'gateway.error', projectId: m.projectId, actor: SYSTEM, decisionId: m.decisionId, taskId: m.taskId, summary: `Сообщение с файлом не отправлено: ${problem}`, payload: { messageId: m.id } });
+      if (m.agentId) this.team.wake(m.agentId, 'message_rejected', { messageId: m.id });
+      throw new TeamError(`не отправлено: ${problem}`, 409);
+    }
+    return channel.sendFile({ threadId: m.threadId, text, file: a.path });
+  }
+  /** A file went out, but the channel could not tell which message it is: answers after it are not heard by themselves. */
+  private unheard(m: Message) {
+    this.team.emit({ type: 'gateway.error', projectId: m.projectId, actor: SYSTEM, decisionId: m.decisionId, taskId: m.taskId, summary: 'Файл отправлен в тред, но канал не сообщил метку сообщения: ответы в этом треде сами не подхватятся, проверь тред вручную', payload: { messageId: m.id } });
   }
 
   /** The persona's AI stand-in answers instead of the human, for the classes the owner allowed. */
@@ -696,6 +766,10 @@ export class Gateway {
         for (const threadId of new Set(sent.map((m) => m.threadId!))) {
           const all = this.team.db.all<Message>('messages', 'thread_id = ? AND channel = ? ORDER BY created_at', threadId, name);
           if (all[all.length - 1]!.direction !== 'out') continue;   // answered, and the team has not written since
+          // the channel could not say which message the team's last sent one is (a file whose ts is unknown): nothing to
+          // count answers from. Messages still waiting, turned down or blocked never had an id and do not count here.
+          const lastSent = all.filter((m) => m.direction === 'out' && m.status === 'sent').at(-1);
+          if (lastSent && !lastSent.externalId) continue;
           const ids = all.map((m) => m.externalId).filter((x): x is string => !!x);
           if (ids.length) threads.set(threadId, { after: ids.reduce((a, b) => (Number(b) > Number(a) ? b : a)), known: new Set(ids) });
         }

@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { CanUseTool, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 
@@ -130,6 +132,35 @@ export function parseSearch(output: string): OwnerMessage[] {
   return out;
 }
 
+/**
+ * Where to POST a file's bytes and the file's id, from what slack_get_file_upload_url answered. Only an https address
+ * of Slack itself is taken: the bytes of a file on this machine go nowhere else.
+ */
+export function parseUploadTicket(output: string): { url: string; fileId: string } | null {
+  let url: string | null = null; let fileId: string | null = null;
+  try {
+    const v = JSON.parse(output) as Record<string, unknown>;
+    if (v && typeof v === 'object') { if (typeof v.upload_url === 'string') url = v.upload_url; if (typeof v.file_id === 'string') fileId = v.file_id; }
+  } catch { /* not JSON: read it as text */ }
+  url ??= /upload_?url"?\s*[:=]\s*"?(https:\/\/[^\s"'<>]+)/i.exec(output)?.[1] ?? /(https:\/\/files\.slack\.com\/upload\/[^\s"'<>]+)/.exec(output)?.[1] ?? null;
+  fileId ??= /file_?id"?\s*[:=]\s*"?(F[A-Z0-9]{6,})\b/i.exec(output)?.[1] ?? /\b(F[A-Z0-9]{8,})\b/.exec(output)?.[1] ?? null;
+  if (!url || !fileId || !/^F[A-Z0-9]{6,}$/.test(fileId)) return null;
+  let host: string;
+  try { const u = new URL(url); if (u.protocol !== 'https:') return null; host = u.hostname; } catch { return null; }
+  return host === 'slack.com' || host.endsWith('.slack.com') ? { url, fileId } : null;
+}
+
+/** The message a shared file was posted as: the newest one after `after` whose text is the text sent with it. */
+export function pickSentFile(items: { ts: string; text: string }[], text: string, after: string): string | null {
+  const want = text.trim();
+  return items.filter((m) => Number(m.ts) > Number(after) && m.text.trim() === want).sort((a, b) => Number(b.ts) - Number(a.ts))[0]?.ts ?? null;
+}
+
+const MIME: Record<string, string> = {
+  '.txt': 'text/plain', '.md': 'text/markdown', '.csv': 'text/csv', '.json': 'application/json', '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml', '.zip': 'application/zip', '.html': 'text/html', '.log': 'text/plain', '.xml': 'application/xml', '.yaml': 'text/yaml', '.yml': 'text/yaml',
+};
+
 export class SlackConnector implements Reader {
   name = 'slack';
   /** `serviceModel`: for sessions that only make the calls they are given and return the raw output. */
@@ -175,6 +206,63 @@ export class SlackConnector implements Reader {
     const conversation = thread?.conversation ?? /\/archives\/([CDG][A-Z0-9]+)\//.exec(call.output)?.[1] ?? /"?channel(?:_id)?"?\s*[:=]\s*"?([CDG][A-Z0-9]+)/i.exec(call.output)?.[1] ?? (/^[CDG]/.test(msg.to) ? msg.to : null);
     // without the conversation the message is still sent: its thread just cannot be watched for answers
     return { externalId: ts, threadId: msg.threadId ?? (conversation ? threadKey(conversation, ts) : ts) };
+  }
+
+  /**
+   * Shares a file in an existing thread, with the approved text as the message that goes with it. Two service
+   * sessions, each allowed exactly one call with exactly these parameters, and the bytes are posted by code, not by
+   * the model. Slack does not say which message the file became, so it is read back from the thread; once the file is
+   * shared nothing here throws, and a failed read back gives a null id instead of a second file.
+   */
+  async sendFile(msg: { threadId: string; text: string; file: string }): Promise<{ externalId: string | null }> {
+    const thread = splitThread(msg.threadId);
+    if (!thread) throw new Error(`тред «${msg.threadId}» не из Slack или без разговора: файл туда не отправить`);
+    const bytes = fs.readFileSync(msg.file);
+    if (!bytes.length) throw new Error(`файл ${msg.file} пуст`);
+    const filename = path.basename(msg.file);
+    const GET_URL = `${SLACK}slack_get_file_upload_url`; const COMPLETE = `${SLACK}slack_complete_file_upload`;
+    const exactly = (input: Record<string, unknown>, want: Record<string, unknown>) => Object.keys(input).length === Object.keys(want).length && Object.entries(want).every(([k, v]) => input[k] === v);
+
+    const ask = { filename, content_length: bytes.length };
+    let asked = false;
+    const gateA: CanUseTool = async (toolName, input) => {
+      if (toolName !== GET_URL || asked || !exactly(input, ask)) return { behavior: 'deny', message: 'Разрешён один вызов slack_get_file_upload_url с параметрами ровно как в задании, без других.' };
+      asked = true;
+      return { behavior: 'allow', updatedInput: input };
+    };
+    const a = await session({
+      system: 'Ты служебная утилита. Сделай ровно один вызов slack_get_file_upload_url с параметрами из задания, ничего в них не меняя. Другие инструменты не вызывай и файл сам не загружай. После вызова ответь одним словом «готово».',
+      prompt: `Параметры вызова в JSON:\n${JSON.stringify(ask)}`,
+      allowed: [], disallowed: WRITE.filter((t) => t !== GET_URL), canUseTool: gateA, maxTurns: 4, timeoutMs: 120_000, model: this.opts.serviceModel ?? this.opts.model,
+    });
+    const got = a.calls.find((c) => c.tool === 'slack_get_file_upload_url' && !c.isError);
+    if (!got) throw new Error(a.error ?? 'Slack не выдал адрес для загрузки файла');
+    const ticket = parseUploadTicket(got.output);
+    if (!ticket) throw new Error(`Slack не вернул адрес загрузки и id файла: ${got.output.slice(0, 200)}`);
+
+    const posted = await fetch(ticket.url, { method: 'POST', body: bytes, headers: { 'content-type': MIME[path.extname(filename).toLowerCase()] ?? 'application/octet-stream' }, signal: AbortSignal.timeout(120_000) });
+    if (!posted.ok) throw new Error(`загрузка файла в Slack не удалась: HTTP ${posted.status}`);
+
+    // a moment before the file is shared: the message it becomes is newer
+    const before = `${Math.floor(Date.now() / 1000) - 1}.000000`;
+    const share = { file_id: ticket.fileId, channel_id: thread.conversation, thread_ts: thread.ts, initial_comment: msg.text };
+    let shared = false;
+    const gateB: CanUseTool = async (toolName, input) => {
+      if (toolName !== COMPLETE || shared || !exactly(input, share)) return { behavior: 'deny', message: 'Разрешён один вызов slack_complete_file_upload с параметрами ровно как в задании, без других.' };
+      shared = true;
+      return { behavior: 'allow', updatedInput: input };
+    };
+    const b = await session({
+      system: 'Ты служебная утилита отправки. Сделай ровно один вызов slack_complete_file_upload с параметрами из задания, ничего не меняя в тексте initial_comment: ни знака, ни пробела, ни переноса. Других параметров не добавляй, другие инструменты не вызывай. После вызова ответь одним словом «готово».',
+      prompt: `Параметры вызова в JSON:\n${JSON.stringify(share)}`,
+      allowed: [], disallowed: WRITE.filter((t) => t !== COMPLETE), canUseTool: gateB, maxTurns: 4, timeoutMs: 180_000, model: this.opts.model,
+    });
+    if (!b.calls.some((c) => c.tool === 'slack_complete_file_upload' && !c.isError)) throw new Error(b.error ?? (shared ? 'Slack не подтвердил отправку файла' : 'служебная сессия не отправила файл'));
+
+    try {
+      const items = await this.replies([{ threadId: msg.threadId, after: before }]);
+      return { externalId: pickSentFile(items, msg.text, before) };
+    } catch { return { externalId: null }; }
   }
 
   /** What was written in these threads after the given moments. One session reads them all; only these threads may be read. */

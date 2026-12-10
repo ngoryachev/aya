@@ -1,5 +1,8 @@
 // A playable demo without Claude and without sdlc: scripted agents and a fake executor behind the real server and UI.
 //   npx tsx scripts/demo.ts [port]
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { serve } from '@hono/node-server';
 import { makeTeam, type Script } from '../test/fakes.js';
 import { createHttpApp, ensureToken } from '../src/http.js';
@@ -98,6 +101,10 @@ async function seedGoal(projectId: string) {
   // ⏳ a question that went out and has no answer yet
   const q = await team.gateway.submit({ agentId: dasha!.id, personaId: oleg.id, kind: 'question', taskId: acq.id, text: 'Олег, какой терминал банка брать для стенда: общий тестовый или выделенный под нас?' });
   await team.gateway.approve(q.id);
+  // 📎 a reply in that thread with a file, waiting for the owner: the file goes out with the text as one message
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aya-demo-'));
+  const file = path.join(dir, 'terminal-options.md'); fs.writeFileSync(file, '# Терминалы банка для стенда\n\n| Вариант | Плюсы | Минусы |\n|---|---|---|\n| Общий тестовый | сразу доступен | чужие платежи в логах |\n| Выделенный | чистые логи | заявка на неделю |\n');
+  await team.gateway.submit({ agentId: dasha!.id, personaId: oleg.id, kind: 'question', taskId: acq.id, replyTo: q.id, attachment: file, text: 'Олег, сравнение двух вариантов в файле. Мне кажется, выделенный лучше, но он будет через неделю.' });
   // 🚧 blocked with a reason, 🧰 nothing to do it with, ⏸ the owner's pause
   team.setTaskStatus(receipts.id, 'blocked', asDasha, 'банк ещё не выдал тестовую кассу ОФД');
   team.reportGap(dima!.id, { taskId: monitor.id, what: 'Настроить алерты на ошибки оплаты', needed: 'доступ к проекту в Sentry и токен API' });

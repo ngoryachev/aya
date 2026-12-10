@@ -745,6 +745,179 @@ describe('gateway', () => {
   });
 });
 
+describe('files sent into threads', () => {
+  const fsm = () => import('node:fs');
+  /** An invented file in a fresh temp directory. */
+  const makeFile = async (name: string, body: string) => {
+    const fs = await fsm(); const os = await import('node:os'); const path = await import('node:path');
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'aya-file-')), name); fs.writeFileSync(file, body);
+    return file;
+  };
+  /** A scripted Slack: what was sent as text, what was sent with a file, and how many times threads were read. */
+  const slack = (opts: { fileId?: string | null } = {}) => {
+    const s = { sent: [] as any[], files: [] as any[], reads: 0 };
+    c.team.gateway.channels.set('slack', {
+      name: 'slack',
+      send: async (m) => { s.sent.push(m); return { externalId: '400.000001', threadId: m.threadId ?? `${m.to}:400.000001` }; },
+      replies: async ([t]) => { s.reads++; return t!.threadId === 'C0PODCHAN1:300.000001' ? [{ threadId: t!.threadId, ts: '300.000001', author: 'Оля', text: 'Есть сравнение?' }] : []; },
+      sendFile: async (m) => { s.files.push(m); return { externalId: opts.fileId === undefined ? '300.000005' : opts.fileId }; },
+    });
+    return s;
+  };
+
+  it('a thread reply with a file waits for the owner whatever the rules say, and goes out once as the file with his edited text', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!; const s = slack();
+    c.db.update('projects', project.id, { writeChannels: 'C0PODCHAN1' });
+    c.team.gateway.setApprovalRule('thread_reply', '*', false);
+    const file = await makeFile('compare.md', '# Сравнение\n\nвыдуманные данные');
+    const reply = (attachment: string) => c.team.gateway.submitThreadReply({ agentId: pm.id, channelId: 'C0PODCHAN1', threadTs: '300.000001', text: 'Сравнение в файле.', attachment });
+    const before = c.team.gateway.messages(project.id).length;
+    await expect(reply('compare.md')).rejects.toThrow('абсолютный путь');
+    await expect(reply(`${file}.missing`)).rejects.toThrow('нет');
+    await expect(reply(await makeFile('empty.txt', ''))).rejects.toThrow('пуст');
+    expect(c.team.gateway.messages(project.id).length).toBe(before);
+    const m = await reply(file);
+    expect(m).toMatchObject({ status: 'pending_approval', attachment: { path: file, size: Buffer.byteLength('# Сравнение\n\nвыдуманные данные') } });
+    // the card in the chat shows what goes out: the name, the size and where it lies
+    const { approvalCard } = await import('../src/approvals.js');
+    const e = c.team.events({ projectId: project.id }).filter((x) => x.type === 'gateway.approval_needed').at(-1)!;
+    expect(approvalCard(c.team, e, 'http://127.0.0.1:1')!.text).toContain(`📎 С этим текстом уйдёт файл: compare.md (1 КБ)\n${file}`);
+    const sent = await c.team.gateway.approve(m.id, { text: 'Сравнение вариантов — в файле.' });
+    expect(sent).toMatchObject({ status: 'sent', externalId: '300.000005', edited: true });
+    expect(sent.finalText).toMatch(/^\[.+\] Сравнение вариантов — в файле\.$/);
+    expect(s.files).toEqual([{ threadId: 'C0PODCHAN1:300.000001', text: sent.finalText, file }]);
+    expect(s.sent).toEqual([]);
+  });
+
+  it('does not send a file that changed after the owner approved it', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!; const s = slack();
+    c.db.update('projects', project.id, { writeChannels: 'C0PODCHAN1' });
+    const file = await makeFile('log.txt', 'строка 1\n');
+    const m = await c.team.gateway.submitThreadReply({ agentId: pm.id, channelId: 'C0PODCHAN1', threadTs: '300.000001', text: 'Лог в файле.', attachment: file });
+    (await fsm()).appendFileSync(file, 'строка 2, дописанная после\n');
+    await expect(c.team.gateway.approve(m.id)).rejects.toThrow(/изменился после одобрения/);
+    expect(s.files).toEqual([]);
+    expect(c.team.gateway.message(m.id)).toMatchObject({ status: 'rejected' });
+    expect(c.team.events({ projectId: project.id }).some((e) => e.type === 'gateway.error' && /изменился после одобрения/.test(e.summary))).toBe(true);
+  });
+
+  it('a message to a person goes with a file only into a thread that exists; a new conversation with a file is refused and nothing is stored', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!; const s = slack();
+    const olya = createPersona(c.team, { name: 'Оля', title: 'Дизайнер', channel: 'slack', address: 'U0OLYA0001' });
+    const anna = createPersona(c.team, { name: 'Анна', title: 'Аналитик', channel: 'slack', address: 'U0ANNA0001' });
+    c.team.gateway.setContact(pm.id, olya.id, 'approved');
+    c.db.update('projects', project.id, { writeChannels: 'C0PODCHAN1' });
+    const file = await makeFile('mockup.png', 'выдуманная картинка');
+    const count = () => ({ messages: c.team.gateway.messages(project.id).length, contacts: c.team.gateway.contacts().length });
+    const was = count();
+    // a first direct message, to someone the team never wrote to
+    await expect(c.team.gateway.submit({ agentId: pm.id, personaId: anna.id, kind: 'question', text: 'Посмотрите макет?', attachment: file })).rejects.toThrow(/только в существующий тред/);
+    // a new post in a channel, which would start its own thread
+    await expect(c.team.gateway.submit({ agentId: pm.id, personaId: olya.id, kind: 'question', text: 'Посмотришь макет?', channelId: 'C0PODCHAN1', attachment: file })).rejects.toThrow(/только в существующий тред/);
+    expect(count()).toEqual(was);
+    expect(c.team.gateway.contact(pm.id, anna.id)).toBeUndefined();
+    // the same question without the file starts the thread; the file then goes as an answer in it
+    const first = await c.team.gateway.submit({ agentId: pm.id, personaId: olya.id, kind: 'question', text: 'Посмотришь макет?', channelId: 'C0PODCHAN1' });
+    await c.team.gateway.approve(first.id);
+    c.team.gateway.setApprovalRule('question', '*', false);
+    const pmTool = (name: string, args: unknown) => callTool(toolsFor('pm', []).find((x) => x.name === name)!, { team: c.team, agent: pm }, args);
+    const r = JSON.parse((await pmTool('message_send', { persona: 'Оля', kind: 'question', text: 'Вот он.', reply_to: first.id, attachment: file })).text);
+    expect(r).toMatchObject({ status: 'pending_approval' });
+    expect(r.next).toMatch(/с файлом/);
+    const sent = await c.team.gateway.approve(r.message_id);
+    expect(s.files).toEqual([{ threadId: 'C0PODCHAN1:400.000001', text: sent.finalText, file }]);
+    expect(sent).toMatchObject({ status: 'sent', threadId: 'C0PODCHAN1:400.000001', externalId: '300.000005' });
+  });
+
+  it('a file goes into the thread of an earlier message on the same decision', async () => {
+    start({ gap: true }); await c.runtime.settle();
+    const [cand] = candidates();
+    c.team.decisions.classify(cand!.id, { pivotal: true, decider: { kind: 'persona', id: expert.id } });
+    await c.runtime.settle();
+    const dev = c.team.agentByAlias(project.id, 'Даша');
+    c.team.gateway.setContact(dev.id, expert.id, 'approved');
+    await new Promise((r) => setTimeout(r, 10));
+    const pkg = await c.team.gateway.approve(pending('pending_approval')[0]!.id);
+    const file = await makeFile('bench.csv', 'вариант,мс\nA,12\nB,9\n');
+    const m = await c.team.gateway.submit({ agentId: dev.id, personaId: expert.id, kind: 'question', decisionId: cand!.id, text: 'Замеры по вариантам в файле.', attachment: file });
+    expect(m).toMatchObject({ status: 'pending_approval', threadId: pkg.threadId });
+    await c.team.gateway.approve(m.id);
+    const mock = c.team.gateway.channels.get('mock') as any;
+    expect(mock.sent.at(-1)).toMatchObject({ threadId: pkg.threadId, attachment: file, text: c.team.gateway.message(m.id).finalText });
+  });
+
+  it('a channel that cannot send files refuses one at once', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!;
+    c.team.gateway.channels.set('chat', { name: 'chat', send: async (m) => ({ externalId: '100.000001', threadId: m.threadId ?? 'D1:100.000001' }) });
+    const vera = createPersona(c.team, { name: 'Вера', title: 'Юрист', channel: 'chat', address: 'vera' });
+    c.team.gateway.setContact(pm.id, vera.id, 'approved');
+    const first = await c.team.gateway.submit({ agentId: pm.id, personaId: vera.id, kind: 'question', text: 'Можно вопрос по договору?' });
+    await c.team.gateway.approve(first.id);
+    const file = await makeFile('contract.txt', 'выдуманный договор');
+    const n = c.team.gateway.messages(project.id).length;
+    await expect(c.team.gateway.submit({ agentId: pm.id, personaId: vera.id, kind: 'question', text: 'Вот договор.', replyTo: first.id, attachment: file })).rejects.toThrow(/файлы не отправить/);
+    expect(c.team.gateway.messages(project.id).length).toBe(n);
+  });
+
+  it('when Slack does not say which message the file became, the thread is not watched and the owner is told', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!; const s = slack({ fileId: null });
+    c.db.update('projects', project.id, { writeChannels: 'C0PODCHAN1' });
+    const file = await makeFile('notes.md', 'заметки');
+    const m = await c.team.gateway.submitThreadReply({ agentId: pm.id, channelId: 'C0PODCHAN1', threadTs: '300.000001', text: 'Заметки в файле.', attachment: file });
+    expect(await c.team.gateway.approve(m.id)).toMatchObject({ status: 'sent', externalId: null });
+    expect(c.team.events({ projectId: project.id }).some((e) => e.type === 'gateway.error' && /сами не подхватятся/.test(e.summary))).toBe(true);
+    const reads = s.reads;
+    expect(await c.team.gateway.pollReplies()).toBe(0);
+    expect(s.reads).toBe(reads);   // nothing to count answers from: the thread is not asked about
+  });
+
+  it('an answer in a thread is still heard while the team has a later message there that is waiting or was turned down', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!;
+    let answers: { threadId: string; ts: string; author: string; text: string }[] = [];
+    c.team.gateway.channels.set('slack', {
+      name: 'slack',
+      send: async (m) => ({ externalId: '400.000001', threadId: m.threadId ?? `${m.to}:400.000001` }),
+      replies: async () => answers,
+      sendFile: async () => ({ externalId: '400.000009' }),
+    });
+    const olya = createPersona(c.team, { name: 'Оля', title: 'Дизайнер', channel: 'slack', address: 'U0OLYA0001' });
+    c.team.gateway.setContact(pm.id, olya.id, 'approved');
+    c.db.update('projects', project.id, { writeChannels: 'C0PODCHAN1' });
+    const first = await c.team.gateway.submit({ agentId: pm.id, personaId: olya.id, kind: 'question', text: 'Посмотришь макет?', channelId: 'C0PODCHAN1' });
+    await c.team.gateway.approve(first.id);
+    // a follow-up in the same thread waits for the owner: it has no Slack id yet
+    const follow = await c.team.gateway.submit({ agentId: pm.id, personaId: olya.id, kind: 'question', text: 'И ещё вопрос.', replyTo: first.id });
+    expect(follow).toMatchObject({ status: 'pending_approval', externalId: null, threadId: 'C0PODCHAN1:400.000001' });
+    answers = [{ threadId: 'C0PODCHAN1:400.000001', ts: '400.000002', author: 'Оля', text: 'Да, посмотрю.' }];
+    expect(await c.team.gateway.pollReplies()).toBe(1);
+    // the owner turns the follow-up down: the thread is still watched
+    c.team.gateway.reject(follow.id, 'не нужно');
+    const again = await c.team.gateway.submit({ agentId: pm.id, personaId: olya.id, kind: 'question', text: 'Когда успеешь?', replyTo: first.id });
+    c.team.gateway.reject(again.id, 'не торопи');
+    answers = [...answers, { threadId: 'C0PODCHAN1:400.000001', ts: '400.000003', author: 'Оля', text: 'Посмотрела, всё хорошо.' }];
+    expect(await c.team.gateway.pollReplies()).toBe(1);
+  });
+
+  it('reads the upload ticket and finds the posted file message in what Slack printed', async () => {
+    const { parseUploadTicket, pickSentFile } = await import('../src/connector.js');
+    expect(parseUploadTicket(JSON.stringify({ upload_url: 'https://files.slack.com/upload/v1/ABC123xyz', file_id: 'F0TESTFILE1' }))).toEqual({ url: 'https://files.slack.com/upload/v1/ABC123xyz', fileId: 'F0TESTFILE1' });
+    expect(parseUploadTicket('Upload URL: https://files.slack.com/upload/v1/QwErTy-12_3\nFile ID: F0TESTFILE2\n')).toEqual({ url: 'https://files.slack.com/upload/v1/QwErTy-12_3', fileId: 'F0TESTFILE2' });
+    // the bytes of a local file go to Slack and nowhere else
+    expect(parseUploadTicket(JSON.stringify({ upload_url: 'https://evil.example.com/upload', file_id: 'F0TESTFILE3' }))).toBeNull();
+    expect(parseUploadTicket(JSON.stringify({ upload_url: 'http://files.slack.com/upload/v1/x', file_id: 'F0TESTFILE3' }))).toBeNull();
+    expect(parseUploadTicket('error: uploads are disabled')).toBeNull();
+    const items = [{ ts: '700.000001', text: 'Сравнение в файле.' }, { ts: '700.000009', text: 'Другое' }, { ts: '700.000005', text: 'Сравнение в файле.' }, { ts: '600.000001', text: 'Сравнение в файле.' }];
+    expect(pickSentFile(items, 'Сравнение в файле.', '650.000000')).toBe('700.000005');
+    expect(pickSentFile(items, 'Не отправлялось', '650.000000')).toBeNull();
+  });
+});
+
 describe('autonomy', () => {
   const leadRole = () => c.team.role(c.team.lead(project.id)!.roleId);
 
