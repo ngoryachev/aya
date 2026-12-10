@@ -135,7 +135,7 @@ export class Decisions {
     if (!d.options.some((o) => o.key === chosen)) throw new TeamError(`вариант должен быть одним из: ${d.options.map((o) => o.key).join(', ')}`);
     const reinforcement: Reinforcement = { ...d.reinforcement, recommendationMatch: chosen === d.recommendation };
     team.db.update('decisions', d.id, {
-      status: 'resolved', chosen, chosenComment: comment ?? null, resolvedBy: `${by.kind}${by.id ? `:${by.id}` : ''}`, resolvedAt: now(), reinforcement,
+      status: 'resolved', postponedAt: null, chosen, chosenComment: comment ?? null, resolvedBy: `${by.kind}${by.id ? `:${by.id}` : ''}`, resolvedAt: now(), reinforcement,
       bySubstitute: !!opts.bySubstitute, needsReview: d.needsReview || !!opts.bySubstitute,
     });
     team.emit({ type: 'decision.resolved', projectId: d.projectId, actor: by, taskId: d.taskId, decisionId: d.id, summary: `Решение «${d.title}»: ${this.label(d, chosen)} (${team.actorName(by)}${opts.bySubstitute ? ', ИИ-подмена' : ''})`, payload: { chosen, comment, recommendationMatch: reinforcement.recommendationMatch, bySubstitute: !!opts.bySubstitute } });
@@ -175,7 +175,7 @@ export class Decisions {
     if (!d.options.some((o) => o.key === chosen)) throw new TeamError(`вариант должен быть одним из: ${d.options.map((o) => o.key).join(', ')}`);
     const wasResolved = d.status === 'resolved';
     const reinforcement: Reinforcement = { ...d.reinforcement, recommendationMatch: chosen === d.recommendation, overridden: wasResolved && d.chosen !== chosen ? true : d.reinforcement.overridden, ownerNote: comment || d.reinforcement.ownerNote };
-    team.db.update('decisions', d.id, { status: 'resolved', chosen, chosenComment: comment ?? null, resolvedBy: 'owner', resolvedAt: now(), reinforcement, pivotal: d.pivotal ?? true, decider: { kind: 'owner' }, classifiedBy: d.classifiedBy ?? 'owner', classifiedAt: d.classifiedAt ?? now(), reviewed: true });
+    team.db.update('decisions', d.id, { status: 'resolved', postponedAt: null, chosen, chosenComment: comment ?? null, resolvedBy: 'owner', resolvedAt: now(), reinforcement, pivotal: d.pivotal ?? true, decider: { kind: 'owner' }, classifiedBy: d.classifiedBy ?? 'owner', classifiedAt: d.classifiedAt ?? now(), reviewed: true });
     team.emit({ type: 'intervention.override', projectId: d.projectId, actor: OWNER, taskId: d.taskId, decisionId: d.id, summary: `Владелец ${wasResolved ? 'изменил' : 'принял'} решение «${d.title}»: ${this.label(d, chosen)}`, payload: { chosen, previous: d.chosen, comment } });
     this.applyEffects(this.get(d.id), OWNER);
     team.wake(d.agentId, wasResolved ? 'decision_overridden' : 'decision_resolved', { decisionId: d.id }, `res:${d.id}:${chosen}`);
@@ -194,8 +194,29 @@ export class Decisions {
   cancel(id: string, by: Actor, reason?: string): Decision {
     const d = this.get(id);
     if (d.status === 'resolved') throw new TeamError('решение уже принято', 409);
-    this.team.db.update('decisions', d.id, { status: 'cancelled', chosenComment: reason ?? null });
+    if (d.status === 'cancelled') return d;
+    this.team.db.update('decisions', d.id, { status: 'cancelled', chosenComment: reason ?? null, postponedAt: null });
     this.team.emit({ type: 'decision.cancelled', projectId: d.projectId, actor: by, decisionId: d.id, taskId: d.taskId, summary: `Решение отменено: «${d.title}»`, payload: { reason } });
+    // the agent who asked learns that the question is off, and goes on without it
+    if (by === OWNER) this.team.wake(d.agentId, 'decision_cancelled', { decisionId: d.id }, `cancel:${d.id}`);
+    return this.get(d.id);
+  }
+
+  /** The owner is not ready to decide: the decision waits aside, out of what waits for him, until he takes it back. */
+  postpone(id: string): Decision {
+    const d = this.get(id);
+    if (d.status !== 'candidate' && d.status !== 'awaiting') throw new TeamError(`решение уже ${d.status === 'resolved' ? 'принято' : 'снято'}`, 409);
+    if (d.postponedAt) return d;
+    this.team.db.update('decisions', d.id, { postponedAt: now() });
+    this.team.emit({ type: 'decision.postponed', projectId: d.projectId, actor: OWNER, decisionId: d.id, taskId: d.taskId, summary: `Владелец отложил решение: «${d.title}»`, payload: {} });
+    this.team.wake(d.agentId, 'decision_postponed', { decisionId: d.id }, `postpone:${d.id}`);
+    return this.get(d.id);
+  }
+  resume(id: string): Decision {
+    const d = this.get(id);
+    if (!d.postponedAt) return d;
+    this.team.db.update('decisions', d.id, { postponedAt: null });
+    this.team.emit({ type: 'decision.resumed', projectId: d.projectId, actor: OWNER, decisionId: d.id, taskId: d.taskId, summary: `Владелец вернулся к решению: «${d.title}»`, payload: {} });
     return this.get(d.id);
   }
 

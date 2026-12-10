@@ -202,6 +202,8 @@ export interface Decision {
   reinforcement: Reinforcement;
   source: 'agent' | 'checkpoint' | 'intake' | 'obsolete'; sourceRef: string | null;
   createdAt: string; classifiedAt: string | null; resolvedAt: string | null;
+  /** The owner put it aside for later: it still waits, but not among what waits for him. */
+  postponedAt?: string | null;
 }
 
 /** `read` is a request to read the outside world (the owner's Slack): the same door as writing, its own approval rule. */

@@ -409,18 +409,19 @@ function deciderName(d, who) {
   return 'владелец';
 }
 const optionLabel = (d, key) => { const o = d.options.find((x) => x.key === key); return o ? `${o.key}: ${o.label}` : key; };
-const modeOf = (d) => (d.status === 'candidate' ? 'classify' : d.status === 'awaiting' ? 'await' : d.status === 'resolved' && d.needsReview && !d.reviewed ? 'review' : 'history');
+const modeOf = (d) => (d.postponedAt && (d.status === 'candidate' || d.status === 'awaiting') ? 'postponed' : d.status === 'candidate' ? 'classify' : d.status === 'awaiting' ? 'await' : d.status === 'resolved' && d.needsReview && !d.reviewed ? 'review' : 'history');
 const reviewOpen = new Set();   // decisions taken without the owner that he unfolded: they stay open across refreshes
 
 function Decisions() {
   const open = useQuery(pq('/decisions', 'section=open'), { kinds: ['decision', 'task', 'meta'], match: inProject(P) });
   const items = open.data?.items;
   if (!items) return html`<h1>Решения</h1><${Loading} />`;
-  const cand = items.filter((d) => d.status === 'candidate'); const awaiting = items.filter((d) => d.status === 'awaiting'); const review = items.filter((d) => modeOf(d) === 'review');
+  const cand = items.filter((d) => modeOf(d) === 'classify'); const awaiting = items.filter((d) => modeOf(d) === 'await'); const review = items.filter((d) => modeOf(d) === 'review'); const later = items.filter((d) => modeOf(d) === 'postponed');
   return html`<h1>Решения</h1>
     <${Section} title="Классифицировать" count=${cand.length}><${DecisionList} items=${cand} mode="classify" empty="Новых кандидатов нет." /><//>
     <${Section} title="Ждут решающего" count=${awaiting.length}><${DecisionList} items=${awaiting} mode="await" empty="Нет." /><//>
     <${Section} title="Приняты без тебя, посмотри" count=${review.length}><${DecisionList} items=${review} mode="review" empty="Нет." /><//>
+    ${later.length ? html`<${Section} title="Отложено" count=${later.length}><p class="muted small">Ты отложил их на потом: они не в «ждёт тебя», агенты не торопят. Задачи, которые от них зависят, ждут.</p><${DecisionList} items=${later} mode="postponed" /><//>` : null}
     <${Paged} title="История" url=${pq('/decisions', 'section=history')} kinds=${['decision']} entity=${DECISION} empty="Пока пусто." render=${(d) => html`<${DecisionBody} d=${d} mode="history" />`} />`;
 }
 const DECISION = { kind: 'decision', url: (id) => `/decisions/${id}` };
@@ -455,7 +456,13 @@ function DecisionBody({ d, mode, expanded }) {
   }
   if (mode === 'await') {
     const mine = d.decider?.kind === 'owner';
-    return html`${body}<p style="margin-top:8px"><b>Решает: </b>${deciderName(d, d.decider)}${d.pivotal ? html`<${Chip} cls="warn" style="margin-left:8px">разворотное<//>` : null}</p><${OverrideForm} d=${d} title=${mine ? 'Принять решение' : 'Решить самому, не дожидаясь'} />`;
+    return html`${body}<p style="margin-top:8px"><b>Решает: </b>${deciderName(d, d.decider)}${d.pivotal ? html`<${Chip} cls="warn" style="margin-left:8px">разворотное<//>` : null}</p><${OverrideForm} d=${d} title=${mine ? 'Принять решение' : 'Решить самому, не дожидаясь'} />
+      <div class="row" style="margin-top:8px">${mine ? html`<${Postpone} d=${d} />` : null}<${Withdraw} d=${d} /></div>`;
+  }
+  if (mode === 'postponed') {
+    return html`${body}<p style="margin-top:8px"><${Chip} cls="warn">отложено ${date(d.postponedAt)}<//></p>
+      <div class="row" style="margin-top:8px"><${Act} cls="primary" path=${`/decisions/${d.id}/resume`} ok="Вернул в «ждёт тебя»">Вернуться к решению<//><${Withdraw} d=${d} /></div>
+      ${d.status === 'awaiting' ? html`<${OverrideForm} d=${d} title="Принять решение" />` : null}`;
   }
   return html`${body}<${Classify} d=${d} />`;
 }
@@ -477,8 +484,14 @@ function Classify({ d }) {
     ${who === 'owner' ? html`<div><${Field} label="Твой выбор"><select value=${chosen} onChange=${(e) => setChosen2(e.currentTarget.value)}>${d.options.map((o) => html`<option key=${o.key} value=${o.key}>${o.key}: ${o.label}</option>`)}</select><//><${TextInput} wide draft=${comment} placeholder="Комментарий к решению (агент его получит)" /></div>` : null}
     <${TextInput} wide draft=${note} placeholder="Заметка о самооценке агента (необязательно)" />
     <div class="row" style="margin-top:8px"><${Act} path=${`/decisions/${d.id}/classify`} body=${() => ({ pivotal, decider: parse(), klass, note: note.value || undefined, chosen: who === 'owner' ? chosen : undefined, comment: who === 'owner' ? comment.value || undefined : undefined })} ok="Классифицировано">Классифицировать так<//>
-      <${Act} cls="danger" path=${`/decisions/${d.id}/cancel`} body=${{ reason: 'владелец снял вопрос' }} ok="Снято">Снять вопрос<//></div></div>`;
+      <${Postpone} d=${d} /><${Withdraw} d=${d} /></div></div>`;
 }
+
+/** Not now: the decision waits aside, out of «waiting for you»; the agent is told the owner will come back to it. */
+const Postpone = ({ d }) => html`<${Act} path=${`/decisions/${d.id}/postpone`} ok="Отложено" title="Убрать из «ждёт тебя» до тех пор, пока не вернёшься к нему. Агент узнает, что ты вернёшься позже, и не будет торопить.">Отложить<//>`;
+/** The question is off: no decision will be taken; the agent is told and goes on without it. */
+const Withdraw = ({ d }) => html`<${Act} cls="danger" path=${`/decisions/${d.id}/cancel`} body=${{ reason: 'владелец снял вопрос' }} ok="Снято"
+  confirm=${`Снять вопрос «${d.title}»? Решения по нему не будет, агент продолжит без него.`}>Снять вопрос<//>`;
 
 function OverrideForm({ d, title }) {
   const [chosen, setChosenKey] = useState(d.chosen || d.recommendation); const comment = useDraft('');

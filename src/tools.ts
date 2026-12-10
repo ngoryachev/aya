@@ -70,7 +70,7 @@ export const TOOLS: ToolDef[] = [
   {
     name: 'task_get', description: 'Одна задача полностью: описание, входной контроль, исполнитель, связанные решения.',
     schema: { task_id: z.string() },
-    handler: ({ team }, a) => { const t = team.task(a.task_id); return { ...taskView(team, t), description: t.description, decisions: team.decisions.list(t.projectId).filter((d) => d.taskId === t.id).map((d) => ({ id: d.id, title: d.title, status: d.status, chosen: d.chosen })) }; },
+    handler: ({ team }, a) => { const t = team.task(a.task_id); return { ...taskView(team, t), description: t.description, decisions: team.decisions.list(t.projectId).filter((d) => d.taskId === t.id).map((d) => ({ id: d.id, title: d.title, status: d.status, chosen: d.chosen, ...(d.postponedAt ? { postponedByOwner: true } : {}) })) }; },
   },
   {
     name: 'task_create', description: 'Создать задачу или подзадачу. depends_on: задачи, которые должны быть сделаны раньше. Описание должно быть самодостаточным: по нему будет работать другой агент.',
