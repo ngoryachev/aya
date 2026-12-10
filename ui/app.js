@@ -148,7 +148,7 @@ function App() {
   useEffect(() => { if (P) sessionStorage.setItem('aya.project', P); }, [P]);
   const summary = useQuery(P ? `/summary?project=${encodeURIComponent(P)}` : null, { kinds: ALL_KINDS, match: inProject(P), throttle: 2000 });
 
-  if (meta.error?.status === 401) return html`<div class="card" style="margin:20px">Нет доступа. Открой ссылку с токеном из журнала сервиса (вида /?t=…).</div>`;
+  if (meta.error?.status === 401) return html`<div class="card" style="margin:20px">Нет доступа. Ссылка из уведомления пускает сутки: открой свежую или ссылку с токеном из журнала сервиса (вида /?t=…).</div>`;
   if (!meta.data) return html`<div style="padding:20px">${meta.error ? html`<div class="card">Сервер недоступен: ${meta.error.message}. Повторю сам.</div>` : html`<${Loading} />`}</div>`;
   const att = summary.data?.attention ?? {};
   const p = project();
