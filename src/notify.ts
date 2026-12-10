@@ -128,7 +128,7 @@ export class OwnerNotifier {
 
   private push(projectId: string | null, text: string, page: string) {
     const key = projectId ?? '';
-    const list = this.lines.get(key) ?? []; list.push(`• ${text}\n  ${consoleLink(this.team, this.publicUrl, page)}`); this.lines.set(key, list);
+    const list = this.lines.get(key) ?? []; list.push(`• ${text}\n  ${consoleLink(this.team, this.publicUrl, page, projectId)}`); this.lines.set(key, list);
     if (!this.timer) { this.timer = setTimeout(() => { void this.flush(); }, this.delayMs); this.timer.unref(); }
   }
 

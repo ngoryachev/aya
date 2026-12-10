@@ -38,6 +38,14 @@ const ALL_KINDS = ['task', 'decision', 'message', 'assignment', 'agent', 'checkp
  * move this one. The last choice anywhere is what a new tab opens with.
  */
 let setChosen = () => {};
+/** A link from a notification names its project: the console opens on it, and the address is left clean. */
+function linkedProject() {
+  const u = new URL(location.href); const id = u.searchParams.get('project');
+  if (!id) return null;
+  u.searchParams.delete('project'); history.replaceState(null, '', u.pathname + u.search + u.hash);
+  sessionStorage.setItem('aya.project', id); localStorage.setItem('aya.project', id);
+  return id;
+}
 function chooseProject(id) { sessionStorage.setItem('aya.project', id); localStorage.setItem('aya.project', id); setChosen(id); }
 
 // ------------------------------------------------------------------ small parts
@@ -139,7 +147,7 @@ function LiveDot() {
 
 function App() {
   const [[route, arg], setRoute] = useState(parseRoute());
-  const [chosen, choose] = useState(sessionStorage.getItem('aya.project') || localStorage.getItem('aya.project') || '');
+  const [chosen, choose] = useState(() => linkedProject() || sessionStorage.getItem('aya.project') || localStorage.getItem('aya.project') || '');
   const [navOpen, setNavOpen] = useState(false);
   setChosen = choose;
   useEffect(() => { const f = () => { setRoute(parseRoute()); setNavOpen(false); window.scrollTo(0, 0); }; window.addEventListener('hashchange', f); return () => window.removeEventListener('hashchange', f); }, []);
