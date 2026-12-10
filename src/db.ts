@@ -222,6 +222,10 @@ const MIGRATIONS: string[] = [
   UPDATE messages SET draft_text = substr(draft_text, 1, ${PREVIEW}), final_text = substr(final_text, 1, ${PREVIEW}), truncated = 1
     WHERE id IN (SELECT message_id FROM read_bodies);
   `,
+  // an outside tool server can be given to one agent, not only to the whole role
+  `
+  ALTER TABLE agents ADD COLUMN mcp TEXT NOT NULL DEFAULT '[]';
+  `,
 ];
 /** The migration that moved read results out of `messages`: the database is copied aside before it runs. */
 const CONSOLE_MIGRATION = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE read_bodies')) + 1;
@@ -231,7 +235,7 @@ export const SCHEMA_STEPS: readonly string[] = MIGRATIONS;
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */
 const JSON_COLS: Record<string, string[]> = {
   personas: ['classes_required', 'classes_advisory', 'substitute_classes'],
-  roles: ['tools', 'can_decide', 'mcp'], projects: ['policy', 'repos', 'telegram'], tasks: ['intake'],
+  roles: ['tools', 'can_decide', 'mcp'], agents: ['mcp'], projects: ['policy', 'repos', 'telegram'], tasks: ['intake'],
   decisions: ['options', 'proposed_decider', 'decider', 'reinforcement'],
   messages: ['violations', 'action'], checkpoints: ['payload', 'allowed', 'response'],
   packages: ['task_ids'], wakeups: ['payload'], tracker_issues: ['comments'], events: ['payload'], schedules: ['days'], goals: ['layout'],

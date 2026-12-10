@@ -65,6 +65,8 @@ const roleMcp = z.object({
   tools: z.array(z.string().regex(/^[\w-]+$/)).min(1, 'перечисли инструменты, которые роли можно вызывать'),
 });
 /** What the owner may set on a role besides its memory and text. */
+/** Outside tool servers given to one agent: the same shape as a role's. */
+const agentMcp = z.array(roleMcp).refine((l) => new Set(l.map((m) => m.name)).size === l.length, 'имена серверов повторяются');
 const roleBody = z.object({
   title: z.string().trim().min(1).optional(), responsibilities: z.string().optional(),
   tools: z.array(z.string()).refine((t) => t.every((n) => WEB_TOOLS.includes(n) || TOOLS.some((x) => x.name === n)), 'неизвестный инструмент команды').optional(),
@@ -294,7 +296,7 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
     return c.json(team.persona(p.id));
   });
   app.patch('/api/agents/:id', async (c) => {
-    const a = team.agent(c.req.param('id')); const b = z.object({ status: z.enum(['idle', 'paused']).optional(), alias: z.string().min(1).optional(), model: z.string().nullable().optional(), reportsTo: z.string().nullable().optional() }).parse(await c.req.json());
+    const a = team.agent(c.req.param('id')); const b = z.object({ status: z.enum(['idle', 'paused']).optional(), alias: z.string().min(1).optional(), model: z.string().nullable().optional(), reportsTo: z.string().nullable().optional(), mcp: agentMcp.optional() }).parse(await c.req.json());
     const { status, ...rest } = b;
     if (Object.keys(rest).length) { team.db.update('agents', a.id, rest); team.emit({ type: 'agent.updated', projectId: a.projectId, actor: OWNER, summary: `${a.alias}: ${Object.keys(rest).join(', ')}`, payload: rest }); }
     if (status === 'paused') { team.setAgentStatus(a.id, 'paused'); runtime.interrupt(a.id); }
@@ -302,11 +304,11 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
     return c.json(team.agent(a.id));
   });
   app.post('/api/agents', async (c) => {
-    const b = z.object({ projectId: z.string(), alias: z.string().trim().min(1), role: z.string(), reportsTo: z.string().nullable().optional() }).parse(await c.req.json());
+    const b = z.object({ projectId: z.string(), alias: z.string().trim().min(1), role: z.string(), reportsTo: z.string().nullable().optional(), mcp: agentMcp.optional() }).parse(await c.req.json());
     const p = team.project(b.projectId); const role = team.db.one<Role>('roles', 'name = ?', b.role); if (!role) throw new TeamError(`роль ${b.role} не найдена`);
     if (team.agents(p.id).some((x) => x.alias === b.alias)) throw new TeamError(`в команде уже есть ${b.alias}`);
     if (b.reportsTo && team.agent(b.reportsTo).projectId !== p.id) throw new TeamError('начальник из другого проекта');
-    const a: Agent = { id: newId('a'), alias: b.alias, roleId: role.id, projectId: p.id, nodeId: 'local', reportsTo: b.reportsTo ?? null, model: null, status: 'idle', sessionId: null, memory: '', createdAt: now() };
+    const a: Agent = { id: newId('a'), alias: b.alias, roleId: role.id, projectId: p.id, nodeId: 'local', reportsTo: b.reportsTo ?? null, model: null, status: 'idle', sessionId: null, memory: '', createdAt: now(), mcp: b.mcp ?? [] };
     team.db.insert('agents', a);
     team.emit({ type: 'agent.created', projectId: p.id, actor: OWNER, summary: `${a.alias}, ${role.title}`, payload: { agentId: a.id, role: role.name } });
     return c.json(a, 201);

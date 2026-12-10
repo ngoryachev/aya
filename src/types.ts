@@ -46,6 +46,8 @@ export interface Agent {
   /** Agent id of the superior; null means the owner. */
   reportsTo: string | null; model: string | null; status: AgentStatus;
   sessionId: string | null; memory: string; createdAt: string;
+  /** Outside tool servers this agent gets on top of its role's: the owner's Telegram for one PM, say. */
+  mcp?: RoleMcpServer[];
 }
 
 export interface ContentPolicy { denyPatterns: string[]; maxChars: number; allowCode: boolean }
