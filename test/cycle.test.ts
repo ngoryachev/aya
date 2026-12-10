@@ -576,6 +576,36 @@ describe('gateway', () => {
     expect(asked).toEqual([]);
   });
 
+  it('writes from the owner\'s own messenger account only with his approval, through an outside command', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!;
+    const { CommandChannel } = await import('../src/command-channel.js');
+    const requests: any[] = []; let answer: any = {};
+    c.team.gateway.channels.set('telegram', new CommandChannel('telegram', 'tg-send', async (cmd, input) => { expect(cmd).toBe('tg-send'); requests.push(JSON.parse(input)); return typeof answer === 'string' ? answer : JSON.stringify(answer); }));
+    const ilya = createPersona(c.team, { name: 'Илья', title: 'Партнёр', channel: 'telegram', address: '777' });
+    c.team.gateway.setContact(pm.id, ilya.id, 'approved');
+    // even where the owner let this kind of message go without him, a message from his own account waits for him
+    c.team.gateway.setApprovalRule('question', ilya.id, false);
+    const m = await c.team.gateway.submit({ agentId: pm.id, personaId: ilya.id, kind: 'question', text: 'Когда созвон?' });
+    expect(c.team.gateway.message(m.id).status).toBe('pending_approval');
+    expect(requests).toEqual([]);
+    answer = { externalId: 501, threadId: 777 };
+    await c.team.gateway.approve(m.id);
+    expect(requests).toEqual([{ op: 'send', to: '777', text: `[${pm.alias} · ПМ] Когда созвон?`, threadId: null }]);
+    expect(c.team.gateway.message(m.id)).toMatchObject({ status: 'sent', externalId: '501', threadId: '777' });
+    // his answer is heard; a line the owner added by hand is not an answer
+    answer = { items: [{ threadId: '777', ts: '502', author: 'Владелец', authorId: '1', text: 'и ещё', fromSender: true }, { threadId: '777', ts: '503', author: 'Илья', authorId: '777', text: 'Завтра в 10.' }] };
+    expect(await c.team.gateway.pollReplies()).toBe(1);
+    expect(requests.at(-1)).toEqual({ op: 'replies', threads: [{ threadId: '777', after: '501' }] });
+    const got = c.team.gateway.messages(project.id).find((x) => x.direction === 'in' && x.threadId === '777')!;
+    expect(got).toMatchObject({ draftText: 'Завтра в 10.', personaId: ilya.id });
+    // a command that fails leaves the message unsent, with the reason
+    const n = await c.team.gateway.submit({ agentId: pm.id, personaId: ilya.id, kind: 'question', text: 'Ещё вопрос' });
+    answer = 'not json';
+    await expect(c.team.gateway.approve(n.id)).rejects.toThrow(/не JSON/);
+    expect(c.team.gateway.message(n.id).status).not.toBe('sent');
+  });
+
   it('passes what people write to the owner in Slack to the PM, only within the watch hours', async () => {
     start(); await c.runtime.settle();
     const texts: string[] = [];

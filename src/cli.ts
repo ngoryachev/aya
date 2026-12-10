@@ -17,6 +17,7 @@ import { Secrets } from './secrets.js';
 import { SlackConnector } from './connector.js';
 import { JiraTracker } from './jira.js';
 import { Workspaces } from './workspace.js';
+import { CommandChannel } from './command-channel.js';
 import { scheduleArchive } from './archive.js';
 
 function arg(name: string, def?: string): string | undefined { const i = process.argv.indexOf(`--${name}`); return i >= 0 ? process.argv[i + 1] : def; }
@@ -50,6 +51,8 @@ async function main() {
     if (tracker) { team.gateway.tracker = tracker; console.log(`[aya] tracker: Jira${jira === 'sdlc' ? ' (the sdlc account)' : ''}`); }
   } catch (e) { console.warn(`[aya] Jira is not connected, the tracker is simulated: ${e instanceof Error ? e.message : String(e)}`); }
   team.gateway.channels.set('slack', slack);   // personas whose channel is `slack` are written to for real, from the owner's account
+  // personas whose channel is `telegram` are written to from the owner's Telegram account by an outside command (AYA_TELEGRAM_CHANNEL)
+  if (process.env.AYA_TELEGRAM_CHANNEL?.trim()) { team.gateway.channels.set('telegram', new CommandChannel('telegram', process.env.AYA_TELEGRAM_CHANNEL.trim())); console.log('[aya] telegram channel: on (the owner\'s account, every message approved by him)'); }
   const runtime = new Runtime(team, new SdkRunner(), { defaultModel: arg('model', process.env.AYA_MODEL) ?? null, workspaces: new Workspaces(home) });
   const app = createHttpApp(team, runtime);
   // notifications outside the console: aya's own bot (key AYA_BOT_TOKEN or AYA_TELEGRAM_TOKEN, chat AYA_TELEGRAM_CHAT or the one of sdlc), or the bot sdlc already uses (--telegram sdlc)

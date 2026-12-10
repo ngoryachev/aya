@@ -20,6 +20,8 @@ export interface Channel {
   react?(conversation: string, ts: string, emoji: string): Promise<void>;
   /** Whether the conversation already has a message with this phrase. */
   mentions?(conversation: string, phrase: string): Promise<boolean>;
+  /** Writes as the owner's own personal account: every message waits for his approval, whatever the rules say. */
+  asOwner?: boolean;
 }
 
 /** A message someone wrote to the owner: in a thread he took part in or in his direct conversation. */
@@ -471,8 +473,8 @@ export class Gateway {
   /** Past the contact check: either wait for the owner or go out. */
   private async advance(id: string) {
     const m = this.message(id);
-    // a file leaves only with the owner's look at it, whatever the rules for tracker writes say
-    if (this.requiresApproval(m.kind, m.personaId) || (m.action?.type === 'tracker_update' && m.action.attachment)) {
+    // a file leaves only with the owner's look at it, whatever the rules for tracker writes say; so does a message from his own account
+    if (this.requiresApproval(m.kind, m.personaId) || (m.action?.type === 'tracker_update' && m.action.attachment) || this.channels.get(m.channel)?.asOwner) {
       if (m.status !== 'pending_approval') this.team.db.update('messages', m.id, { status: 'pending_approval' });
       this.team.emit({ type: 'gateway.approval_needed', projectId: m.projectId, actor: SYSTEM, decisionId: m.decisionId, taskId: m.taskId, summary: 'Сообщение ждёт одобрения владельца', payload: { messageId: m.id } });
       return;
