@@ -678,6 +678,7 @@ function AgentCard({ a, depth }) {
       <span class="muted small">$${a.costUsd.toFixed(2)}</span>${a.running ? html`<${Act} path=${`/agents/${a.id}/interrupt`} body=${{}} ok="Ход прерван">Прервать ход<//>` : null}
       <${Act} method="PATCH" path=${`/agents/${a.id}`} body=${{ status: a.status === 'paused' ? 'idle' : 'paused' }}>${a.status === 'paused' ? 'Возобновить' : 'Пауза'}<//></div>
     <div class="small muted" style="margin-top:4px">${r?.responsibilities}</div>
+    ${a.mcp?.length ? html`<div class="small" style="margin-top:4px">Лично подключено: ${a.mcp.map((m) => html`<${Chip} key=${m.name} title=${m.tools.join(', ')} style="margin-right:4px">${m.name}<//>`)}</div>` : null}
     ${a.queued.length ? html`<div class="small" style="margin-top:6px">В очереди: ${a.queued.map((w) => html`<${Chip} key=${w.id} style="margin-right:4px">${w.title}<//>`)}</div>` : null}
     ${a.lastRun?.summary ? html`<div class="quote small">${a.lastRun.summary}</div>` : null}${a.lastRun?.error ? html`<div class="chip bad">${a.lastRun.error.slice(0, 200)}</div>` : null}
     <div class="row" style="margin-top:8px"><div class="grow"><${TextInput} wide draft=${note} placeholder=${`Написать ${a.alias}: указание или вопрос`} /></div><${Act} path=${`/agents/${a.id}/note`} body=${() => (note.value.trim() ? { text: note.value } : false)} ok="Передано" then=${() => note.reset('')}>Отправить<//></div>

@@ -135,8 +135,11 @@ export class Runtime {
       try { workspace = await this.opts.workspaces.prepare(project, agent, role.name === 'developer', team.repos(project)); }
       catch (e) { team.emit({ type: 'workspace.error', projectId: project.id, actor: SYSTEM, summary: `Рабочая копия для ${agent.alias} не готова: ${(e instanceof Error ? e.message : String(e)).slice(0, 300)}` }); }
     }
+    // the agent's own servers come with its role's; one of the same name is the agent's
+    const own = agent.mcp ?? [];
+    const runRole = own.length ? { ...role, mcp: [...role.mcp.filter((m) => !own.some((o) => o.name === m.name)), ...own] } : role;
     const spec: RunSpec = {
-      agent, role, project, systemPrompt: this.systemPrompt(agent, role, project, !resume), prompt: wakeups.map((w) => this.wakePrompt(w)).join('\n\n---\n\n'),
+      agent, role: runRole, project, systemPrompt: this.systemPrompt(agent, role, project, !resume), prompt: wakeups.map((w) => this.wakePrompt(w)).join('\n\n---\n\n'),
       resume, tools: toolsFor(role.name, role.tools), ctx: { team, agent }, cwd: workspace?.path ?? (project.repoPath && fs.existsSync(project.repoPath) ? project.repoPath : process.cwd()),
       model: agent.model ?? role.model ?? this.opts.defaultModel ?? null, signal: abort.signal, wakeups, workspace,
       onAction: (tool, what) => team.emit({ type: 'agent.action', projectId: project.id, actor: { kind: 'agent', id: agent.id }, summary: `${agent.alias} ${tool === 'Bash' ? '$' : `${tool}:`} ${what.replace(/\s+/g, ' ').slice(0, 300)}`, payload: { runId: run.id, tool, what: what.slice(0, 4000) } }),
@@ -209,6 +212,7 @@ export class Runtime {
       ((mem) => (mem ? `# Память роли «${role.title}» (общая для всех проектов)\n\n${mem}` : ''))([role.memory, project.isolated ? '' : team.knowledge.rules('role', role.id)].filter(Boolean).join('\n')),
       ((own) => (own ? `# Правила, выученные в этом проекте\n\n${own}` : ''))(team.knowledge.rules('project', project.id)),
       project.memory ? `# Память проекта\n\n${project.memory}` : '',
+      agent.mcp?.length ? `# Твои внешние инструменты\n\nКроме инструментов роли, тебе лично подключены:\n${agent.mcp.map((m) => `- ${m.name}: ${m.tools.join(', ')}`).join('\n')}\nДругим агентам команды они не доступны: что нужно им, передавай сам.` : '',
       agent.memory ? `# Твоя память\n\n${agent.memory}` : '',
       withDigest ? this.digest(agent) : '',
     ].filter(Boolean).join('\n\n');

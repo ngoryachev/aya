@@ -1454,3 +1454,27 @@ describe('which review is marked', () => {
     expect(await pick([])).toBeNull();
   });
 });
+
+describe('outside tool servers of one agent', () => {
+  it('come with the role\'s for that agent only, and its prompt names them', async () => {
+    defaultScripts(c);
+    const seen: { id: string; servers: string[]; prompt: string }[] = [];
+    const run = c.runner.run.bind(c.runner);
+    c.runner.run = async (spec) => { seen.push({ id: spec.agent.id, servers: spec.role.mcp.map((m) => m.name), prompt: spec.systemPrompt }); return run(spec); };
+    c.runner.scripts = {};
+    const a = createProject(c.team, { name: 'Один', goal: 'x', executor: 'fake', start: false });
+    const b = createProject(c.team, { name: 'Другой', goal: 'x', executor: 'fake', start: false });
+    const pmA = c.team.pm(a.id)!; const pmB = c.team.pm(b.id)!;
+    const chat = { name: 'chat', command: 'chat-server', args: [], env: {}, tools: ['get_history', 'search_messages'] };
+    c.team.db.update('agents', pmA.id, { mcp: [chat] });
+    expect(c.team.agent(pmA.id).mcp).toEqual([chat]);
+    c.team.wake(pmA.id, 'owner_note', { text: 'раз' }); c.team.wake(pmB.id, 'owner_note', { text: 'два' }); await c.runtime.settle();
+    const of = (id: string) => seen.find((s) => s.id === id)!;
+    expect(of(pmA.id).servers).toEqual(['chat']);
+    expect(of(pmA.id).prompt).toContain('- chat: get_history, search_messages');
+    expect(of(pmB.id).servers).toEqual([]);
+    expect(of(pmB.id).prompt).not.toContain('Твои внешние инструменты');
+    // the role itself is not changed
+    expect(c.team.role(pmA.roleId).mcp).toEqual([]);
+  });
+});
