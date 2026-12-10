@@ -9,6 +9,7 @@ import { Changes, Idempotency, changeItems } from '../src/changes.js';
 import { runArchive } from '../src/archive.js';
 import { consoleApi } from '../src/console-api.js';
 import { createHttpApp, ensureToken } from '../src/http.js';
+import { PASS_TTL_MS, checkPass, consoleLink, issuePass } from '../src/login-pass.js';
 import { createPersona, createProject } from '../src/seed.js';
 import { OWNER } from '../src/team.js';
 import { makeTeam } from './fakes.js';
@@ -292,5 +293,34 @@ describe('migration and archive edges', () => {
     const r = await runArchive(db, Date.now(), 1);
     expect(r.agentRuns + r.wakeups).toBeGreaterThan(0);
     expect(look()).toEqual(before);
+  });
+});
+
+describe('a link from a notification', () => {
+  it('lets a browser in for a day with a pass, without the console key, and the cookie is renewed in use', async () => {
+    const { app, token, team } = http();
+    const link = consoleLink(team, 'http://aya.test', 'decisions');
+    expect(link).not.toContain(token);
+    const pass = new URL(link).searchParams.get('p')!;
+    const r = await app.request(`/?p=${pass}`);
+    expect(r.status).toBe(302);
+    expect(r.headers.get('location')).toBe('/');
+    const cookie = r.headers.get('set-cookie') ?? '';
+    expect(cookie).toContain(`aya_token=${token}`);
+    expect(cookie).toContain(`Max-Age=${60 * 60 * 24 * 30}`);
+    // with that cookie the API answers
+    expect((await app.request('/api/meta', { headers: { cookie: `aya_token=${token}` } })).status).toBe(200);
+    // a page opened with the cookie moves its end on; the API and files do not set it again
+    expect((await app.request('/', { headers: { cookie: `aya_token=${token}` } })).headers.get('set-cookie')).toContain('aya_token=');
+    expect((await app.request('/api/meta', { headers: { cookie: `aya_token=${token}` } })).headers.get('set-cookie')).toBeNull();
+
+    // a pass that ran out, or a made-up one, lets nothing in
+    const old = issuePass(token, Date.now() - 2 * PASS_TTL_MS);
+    expect(checkPass(token, old)).toBe(false);
+    expect(checkPass(token, `${old.split('.')[0]}.forged`)).toBe(false);
+    expect(checkPass('another-key', issuePass(token))).toBe(false);
+    const late = await app.request(`/?p=${old}`);
+    expect(late.status).toBe(302);
+    expect(late.headers.get('set-cookie')).toBeNull();
   });
 });

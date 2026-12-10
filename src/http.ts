@@ -19,6 +19,7 @@ import { TOOLS, WEB_TOOLS } from './tools.js';
 import { Changes, DEPS, Idempotency } from './changes.js';
 import { consoleApi } from './console-api.js';
 import { eventsWithArchive } from './archive.js';
+import { COOKIE_DAYS, checkPass, ensureToken } from './login-pass.js';
 
 const UI_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'ui');
 const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
@@ -94,11 +95,7 @@ const clipRead = (msg: Message, lengths: Map<string, number>): Message => {
 
 function safeEq(a: string, b: string) { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && crypto.timingSafeEqual(x, y); }
 
-export function ensureToken(team: Team): string {
-  let t = team.db.setting('token');
-  if (!t) { t = crypto.randomBytes(24).toString('base64url'); team.db.setSetting('token', t); }
-  return t;
-}
+export { ensureToken };
 
 export interface HttpOptions {
   /** How often the changes are sent to the console, in ms. */
@@ -120,15 +117,19 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
     return c.json({ error: err.message }, 500);
   });
 
-  // ?t=<token> sets the cookie once; after that the cookie or a Bearer header is accepted
+  // ?t=<token>, or ?p=<pass> from a link in a notification, sets the cookie once; after that the cookie or a Bearer
+  // header is accepted. Each page the browser opens with the cookie moves its end on, so it does not run out in use.
+  const remember = (c: Context) => setCookie(c, 'aya_token', token, { httpOnly: true, sameSite: 'Lax', path: '/', maxAge: 60 * 60 * 24 * COOKIE_DAYS });
   app.use('*', async (c, next) => {
-    const t = c.req.query('t');
-    if (t) {
-      if (!safeEq(t, token)) return c.text('bad token', 401);
-      setCookie(c, 'aya_token', t, { httpOnly: true, sameSite: 'Lax', path: '/', maxAge: 60 * 60 * 24 * 30 });
-      const u = new URL(c.req.url); u.searchParams.delete('t');
+    const t = c.req.query('t'); const p = c.req.query('p');
+    if (t || p) {
+      if (t && !safeEq(t, token)) return c.text('bad token', 401);
+      const u = new URL(c.req.url); u.searchParams.delete('t'); u.searchParams.delete('p');
+      // a pass that ran out lets nothing in, and the page says how to come in
+      if (t || checkPass(token, p!)) remember(c);
       return c.redirect(u.pathname + (u.search || ''));
     }
+    if (!c.req.path.startsWith('/api/') && !/\.\w+$/.test(c.req.path)) { const cookie = getCookie(c, 'aya_token'); if (cookie && safeEq(cookie, token)) remember(c); }
     await next();
   });
   // answers and files go out compressed; the event stream goes out as it is written, frame by frame
