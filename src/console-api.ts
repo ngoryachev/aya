@@ -168,7 +168,8 @@ export function consoleApi(team: Team, runtime: Runtime) {
     const all = team.tasks(projectId); const goalOf = team.goals.goalsOf(all);
     // the checkpoints at the tech lead are named on the task's card
     const open = team.exec.checkpoints(projectId).filter((c) => c.status === 'open' || c.status === 'proposed').map((c) => ({ id: c.id, taskId: c.taskId, title: c.title, status: c.status }));
-    return { projectId, tasks: all.map((t) => taskView(t, goalOf)), checkpoints: open };
+    // the list carries no descriptions: they are long, and the card reads one from /api/tasks/:id when it is opened
+    return { projectId, tasks: all.map((t) => { const { description, ...v } = taskView(t, goalOf); return { ...v, hasDescription: Boolean(description) }; }), checkpoints: open };
   }
   function task(id: string) {
     const t = team.task(id); const goalOf = team.goals.goalsOf(team.tasks(t.projectId));

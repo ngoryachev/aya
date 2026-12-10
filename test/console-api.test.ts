@@ -104,6 +104,13 @@ describe('console api', () => {
     const by: Record<string, number> = {}; for (const t of S.tasks) by[t.status] = (by[t.status] ?? 0) + 1; expect(sum.tasks).toEqual({ total: S.tasks.length, byStatus: by });
     const pick = (x: any) => ({ id: x.id, status: x.status, ready: x.ready, goal: x.goal, dependsOn: x.dependsOn });
     expect((await call('GET', `/tasks?project=${p.id}`)).json.tasks.map(pick)).toEqual(S.tasks.map(pick));
+    // the list says whether a task has a description; the text itself comes with the task
+    const listed = (await call('GET', `/tasks?project=${p.id}`)).json.tasks;
+    expect(listed.every((t: any) => !('description' in t))).toBe(true);
+    for (const t of S.tasks) {
+      expect(listed.find((x: any) => x.id === t.id).hasDescription).toBe(Boolean(t.description));
+      expect((await call('GET', `/tasks/${t.id}`)).json.description).toBe(t.description);
+    }
     // decisions: the open ones and every page of the history are the state's, each once
     const all = async (url: string) => { const out: any[] = []; let next: string | null = ''; do { const r: any = (await call('GET', `${url}${next ? `&cursor=${encodeURIComponent(next)}` : ''}`)).json; out.push(...r.items); next = r.next; } while (next); return out; };
     const ds = [...(await all(`/decisions?project=${p.id}&section=open`)), ...(await all(`/decisions?project=${p.id}&section=history&limit=2`))];
