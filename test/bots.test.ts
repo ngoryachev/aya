@@ -142,6 +142,29 @@ describe('voice messages in a project bot', () => {
     expect(notes.map((n) => n.payload.text).join('\n')).toContain('Если можешь читать чаты владельца, найди его там и расшифруй');
     bots.stop();
   });
+
+  it('tries the download again when the network fails for a moment, and falls back to the chat only when it keeps failing', async () => {
+    const c = makeTeam(); const t = fakeApi();
+    const own = createProject(c.team, { name: 'Своё', goal: 'x', executor: 'fake', start: false, team: [{ alias: 'Рита', role: 'pm' }] });
+    c.team.db.update('projects', own.id, { telegram: { tokenEnv: 'OWN_BOT', chatId: '42' } });
+    const download = t.api.download; let failures = 0;
+    t.api.download = async (token, fileId, dir) => { if (fileId === 'down' || failures++ < 2) throw new Error('fetch failed'); return download(token, fileId, dir); };
+    const bots = new ProjectBots(c.team, 'http://aya.test', t.api, (n) => ({ OWN_BOT: 'tok' } as Record<string, string>)[n], async () => 'Перенеси встречу на завтра');
+    bots.voiceRetryMs = [5, 5, 5];
+    bots.sync();
+    const voice = (updateId: number, fileId: string) => parseMessage(updateId, { chat: { id: 42 }, date: 1796630000, voice: { duration: 5, file_id: fileId } });
+
+    t.queue.push(voice(1, 'flaky')); await tick(120);
+    let notes = c.team.db.all<{ payload: { text: string } }>('wakeups', "reason = 'owner_note'");
+    expect(notes).toHaveLength(1);
+    expect(notes[0]!.payload.text).toContain('Перенеси встречу на завтра');
+
+    t.queue.push(voice(2, 'down')); await tick(120);
+    notes = c.team.db.all<{ payload: { text: string } }>('wakeups', "reason = 'owner_note'");
+    expect(notes).toHaveLength(2);
+    expect(notes[1]!.payload.text).toContain('Если можешь читать чаты владельца, найди его там и расшифруй');
+    bots.stop();
+  });
 });
 
 describe('approvals from Telegram', () => {
