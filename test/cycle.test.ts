@@ -1441,6 +1441,66 @@ describe('accepted but unmerged work', () => {
   });
 });
 
+describe('a pull request closed without merging', () => {
+  const lead = () => c.team.lead(project.id)!;
+  const landWakes = () => c.team.db.all('wakeups', "agent_id = ? AND reason = 'tasks_to_land'", lead().id).length;
+  /** A task the executor has finished, its pull request open or closed unmerged; the test sets the states itself. */
+  const finished = (title: string, status: 'done' | 'verify', executorStatus: 'closed' | 'pr_open', n: number) => {
+    const t = c.team.createTask({ projectId: project.id, title, description: '' }, { kind: 'owner' });
+    c.db.update('tasks', t.id, { status, executorRef: `x${n}`, executorStatus, branch: `aya/x${n}`, prUrl: `https://github.com/example/org/pull/${n}` });
+    return c.team.task(t.id);
+  };
+  const setup = async () => { start(); c.runner.scripts = {}; c.db.update('projects', project.id, { mergeBy: 'techlead' }); await c.runtime.settle(); };
+
+  it('is not work to land, while an open one still is', async () => {
+    await setup();
+    expect(c.team.landable(finished('Закрытый', 'done', 'closed', 1))).toBe(false);
+    expect(c.team.landable(finished('Открытый', 'done', 'pr_open', 2))).toBe(true);
+  });
+
+  it('does not wake the lead when another task is handed in', async () => {
+    await setup();
+    const closed = finished('Закрытый', 'done', 'closed', 1);
+    const other = c.team.createTask({ projectId: project.id, title: 'Другая' }, { kind: 'owner' });
+    c.team.setTaskStatus(other.id, 'verify', { kind: 'owner' }); await c.runtime.settle();
+    expect(landWakes()).toBe(0);
+    // the same task with its pull request open is still waiting for the lead
+    c.db.update('tasks', closed.id, { executorStatus: 'pr_open' });
+    const next = c.team.createTask({ projectId: project.id, title: 'Ещё одна' }, { kind: 'owner' });
+    c.team.setTaskStatus(next.id, 'verify', { kind: 'owner' }); await c.runtime.settle();
+    expect(landWakes()).toBe(1);
+  });
+
+  it('does not wake the lead when the task itself is accepted', async () => {
+    await setup();
+    const closed = finished('Закрытый', 'verify', 'closed', 1);
+    c.team.setTaskStatus(closed.id, 'done', { kind: 'owner' }); await c.runtime.settle();
+    expect(landWakes()).toBe(0);
+    const open = finished('Открытый', 'verify', 'pr_open', 2);
+    c.team.setTaskStatus(open.id, 'done', { kind: 'owner' }); await c.runtime.settle();
+    expect(landWakes()).toBe(1);
+  });
+
+  it('is refused by task_land, for the owner and the lead alike', async () => {
+    await setup();
+    const closed = finished('Закрытый', 'done', 'closed', 1);
+    await expect(c.team.exec.land(closed.id, { kind: 'owner' })).rejects.toThrow(/PR закрыт без слияния/);
+    await expect(c.team.exec.land(closed.id, { kind: 'agent', id: lead().id })).rejects.toThrow(/PR закрыт без слияния/);
+    expect(c.executor.landed).toEqual([]);
+    expect(c.team.task(closed.id).merged).toBe(false);
+  });
+
+  it('is no base for the work that depends on it', async () => {
+    await setup();
+    const closed = finished('Закрытый', 'done', 'closed', 1); const open = finished('Открытый', 'done', 'pr_open', 2);
+    const onClosed = c.team.createTask({ projectId: project.id, title: 'После закрытого', dependsOn: [closed.id] }, { kind: 'owner' });
+    const onOpen = c.team.createTask({ projectId: project.id, title: 'После открытого', dependsOn: [open.id] }, { kind: 'owner' });
+    expect(c.team.stackBase(c.team.task(onClosed.id))).toBeNull();
+    expect(c.team.isReady(c.team.task(onClosed.id))).toBe(true);
+    expect(c.team.stackBase(c.team.task(onOpen.id))!.id).toBe(open.id);
+  });
+});
+
 describe('sessions', () => {
   it('are continued while recent and short, then restarted with a digest of the last turns', async () => {
     defaultScripts(c);
