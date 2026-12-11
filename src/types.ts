@@ -316,6 +316,8 @@ export interface PersonProposal {
   why: string; source: string; status: 'proposed' | 'approved' | 'declined'; personaId: string | null; createdAt: string; decidedAt: string | null;
   /** Names of known people this one resembles without being surely the same. */
   similarTo: string | null;
+  /** Where the person is written to: 'slack' or 'telegram'; null for an older proposal (Slack when it has an address). */
+  channel?: string | null;
 }
 
 export interface TeamEvent {

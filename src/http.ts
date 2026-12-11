@@ -12,7 +12,7 @@ import { CLASS_TITLES, DECISION_CLASSES, TASK_STATUSES, type Agent, type AgentRu
 import { OWNER, TeamError, type Team } from './team.js';
 import { newId, now } from './db.js';
 import { MockTracker } from './gateway.js';
-import { builtinPrompt, createPersona, createProject } from './seed.js';
+import { builtinPrompt, createPersona, createProject, personaFromProposal } from './seed.js';
 import { REVERT_REASONS, type Setup } from './knowledge.js';
 import { REASON_TITLES, rolePromptText, type Runtime } from './runtime.js';
 import { TOOLS, WEB_TOOLS } from './tools.js';
@@ -418,7 +418,7 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
   app.post('/api/messages/:id/approve', async (c) => { const b = z.object({ text: z.string().optional(), lesson: z.object({ scope, text: z.string().optional() }).optional() }).parse(await c.req.json().catch(() => ({}))); return c.json(await team.gateway.approve(c.req.param('id'), b)); });
   app.post('/api/messages/:id/reject', async (c) => { const b = z.object({ reason: z.string().min(1), lessonScope: scope.optional() }).parse(await c.req.json()); return c.json(team.gateway.reject(c.req.param('id'), b.reason, b.lessonScope)); });
   app.post('/api/reports/:id/settle', (c) => { team.settleReport(Number(c.req.param('id')), OWNER); return c.json({ ok: true }); });
-  app.post('/api/people/:id/decide', async (c) => { const b = z.object({ approve: z.boolean() }).parse(await c.req.json()); return c.json(team.decidePerson(c.req.param('id'), b.approve, (p) => createPersona(team, { name: p.name, title: p.title, expertise: p.expertise, channel: p.address ? 'slack' : 'mock', address: p.address, notes: `Предложил агент ${team.agent(p.agentId).alias} (${team.project(p.projectId).name}). Зачем: ${p.why}. Источник: ${p.source}` }))); });
+  app.post('/api/people/:id/decide', async (c) => { const b = z.object({ approve: z.boolean() }).parse(await c.req.json()); return c.json(team.decidePerson(c.req.param('id'), b.approve, (p) => personaFromProposal(team, p))); });
   app.post('/api/contacts', async (c) => { const b = z.object({ agentId: z.string(), personaId: z.string(), status: z.enum(['approved', 'denied']) }).parse(await c.req.json()); team.gateway.setContact(b.agentId, b.personaId, b.status); return c.json({ ok: true }); });
   app.post('/api/lessons', async (c) => c.json(team.gateway.addLesson(z.object({ scope, scopeId: z.string().nullable().optional(), text: z.string().min(1) }).parse(await c.req.json())), 201));
   app.patch('/api/lessons/:id', async (c) => { team.gateway.updateLesson(c.req.param('id'), z.object({ text: z.string().min(1).optional(), active: z.boolean().optional() }).parse(await c.req.json())); return c.json({ ok: true }); });
