@@ -1501,6 +1501,68 @@ describe('a pull request closed without merging', () => {
   });
 });
 
+describe('a pull request closed without merging, edge cases', () => {
+  const lead = () => c.team.lead(project.id)!;
+  const landWakes = () => c.team.db.all('wakeups', "agent_id = ? AND reason = 'tasks_to_land'", lead().id).length;
+  const setup = async () => { start(); c.runner.scripts = {}; c.db.update('projects', project.id, { mergeBy: 'techlead' }); await c.runtime.settle(); };
+
+  it('going to an integration branch is not landable and does not wake the lead', async () => {
+    await setup();
+    c.db.update('projects', project.id, { integrationBranches: 'feature/v2' });
+    const t = c.team.createTask({ projectId: project.id, title: 'В интеграционную', workBase: 'feature/v2' }, { kind: 'owner' });
+    c.db.update('tasks', t.id, { executorRef: 'r-int', executorStatus: 'closed', prUrl: 'https://github.com/example/org/pull/7' });
+    c.team.setTaskStatus(t.id, 'verify', { kind: 'owner' }); await c.runtime.settle();
+    expect(c.team.landable(c.team.task(t.id))).toBe(false);
+    expect(landWakes()).toBe(0);
+    // control: the same with an open pull request wakes the lead
+    const o = c.team.createTask({ projectId: project.id, title: 'В интеграционную, открытый', workBase: 'feature/v2' }, { kind: 'owner' });
+    c.db.update('tasks', o.id, { executorRef: 'r-int2', executorStatus: 'pr_open', prUrl: 'https://github.com/example/org/pull/8' });
+    c.team.setTaskStatus(o.id, 'verify', { kind: 'owner' }); await c.runtime.settle();
+    expect(landWakes()).toBe(1);
+  });
+
+  it('a merged task whose executor says closed is not "closed unmerged"', async () => {
+    await setup();
+    const t = c.team.createTask({ projectId: project.id, title: 'Слитая' }, { kind: 'owner' });
+    c.db.update('tasks', t.id, { status: 'done', executorRef: 'r-m', executorStatus: 'closed', merged: true });
+    expect(c.team.prClosed(c.team.task(t.id))).toBe(false);
+    await expect(c.team.exec.land(t.id, { kind: 'owner' })).rejects.toThrow(/уже слита/);
+  });
+
+  it('follows the executor: closed drops it from the land queue, reopened brings it back', async () => {
+    await setup();
+    const t = c.team.createTask({ projectId: project.id, title: 'Переоткрываемая' }, { kind: 'owner' });
+    c.executor.tasks.set('r-re', { prompt: '', title: '', baseBranch: null, reworks: [], status: 'pr_open', prUrl: 'https://github.com/example/org/pull/9', pending: [], answers: [] });
+    c.db.update('tasks', t.id, { status: 'done', executorRef: 'r-re', executorStatus: 'pr_open', prUrl: 'https://github.com/example/org/pull/9' });
+    expect(c.team.landable(c.team.task(t.id))).toBe(true);
+    c.executor.tasks.get('r-re')!.status = 'closed';
+    await c.team.exec.sync(); await c.runtime.settle();
+    expect(c.team.task(t.id)).toMatchObject({ status: 'done', executorStatus: 'closed', merged: false });
+    expect(c.team.landable(c.team.task(t.id))).toBe(false);
+    await expect(c.team.exec.land(t.id, { kind: 'agent', id: lead().id })).rejects.toThrow(/PR закрыт без слияния/);
+    c.executor.tasks.get('r-re')!.status = 'pr_open';
+    await c.team.exec.sync(); await c.runtime.settle();
+    expect(c.team.landable(c.team.task(t.id))).toBe(true);
+    await c.team.exec.land(t.id, { kind: 'agent', id: lead().id });
+    expect(c.team.task(t.id).merged).toBe(true);
+  });
+
+  it('work already started from the closed task branch still cannot be landed before it', async () => {
+    await setup();
+    const base = c.team.createTask({ projectId: project.id, title: 'Основа' }, { kind: 'owner' });
+    c.db.update('tasks', base.id, { status: 'done', executorRef: 'r-b', executorStatus: 'closed', prUrl: 'https://github.com/example/org/pull/10' });
+    const top = c.team.createTask({ projectId: project.id, title: 'Сверху' }, { kind: 'owner' });
+    c.executor.tasks.set('r-t', { prompt: '', title: '', baseBranch: null, reworks: [], status: 'pr_open', prUrl: 'https://github.com/example/org/pull/11', pending: [], answers: [] });
+    c.db.update('tasks', top.id, { status: 'done', executorRef: 'r-t', executorStatus: 'pr_open', baseTaskId: base.id, prUrl: 'https://github.com/example/org/pull/11' });
+    expect(c.team.landable(c.team.task(top.id))).toBe(true);
+    await expect(c.team.exec.land(top.id, { kind: 'agent', id: lead().id })).rejects.toThrow(/сначала слей/);
+    // the way out: the base is no longer relevant
+    c.team.setTaskStatus(base.id, 'obsolete', { kind: 'owner' });
+    await c.team.exec.land(top.id, { kind: 'agent', id: lead().id });
+    expect(c.team.task(top.id).merged).toBe(true);
+  });
+});
+
 describe('sessions', () => {
   it('are continued while recent and short, then restarted with a digest of the last turns', async () => {
     defaultScripts(c);
