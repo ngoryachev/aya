@@ -467,6 +467,7 @@ export class ExecutorSync {
     const direct = !t.executorRef && !!t.prUrl;   // a pull request the developer opened without the executor
     if (!t.executorRef && !direct) throw new TeamError('у задачи нет ни работы исполнителя, ни открытого PR: сливать нечего');
     if (t.merged) throw new TeamError('задача уже слита');
+    if (team.prClosed(t)) throw new TeamError('PR закрыт без слияния, сливать нечего');
     if (by.kind === 'agent') {
       if (p.mergeBy !== 'techlead') throw new TeamError('владелец не делегировал слияние: сливает он сам');
       if (!team.landable(t)) throw new TeamError(`задача в статусе ${t.status}: сливать можно только принятые тестировщиками задачи (done)${team.integrationBranches(p.id).length ? ` или сданные (verify), если они идут в интеграционную ветку: ${team.integrationBranches(p.id).join(', ')}` : ''}`);

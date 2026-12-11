@@ -177,9 +177,11 @@ export class Team {
   integrationBranches(projectId: string): string[] { return (this.project(projectId).integrationBranches ?? '').split(',').map((x) => x.trim()).filter(Boolean); }
   /** Work the tech lead may merge now: accepted by the testers, or finished work that goes to an integration branch. */
   landable(t: Task): boolean {
-    if (t.merged || !(t.executorRef || t.prUrl)) return false;
+    if (t.merged || !(t.executorRef || t.prUrl) || this.prClosed(t)) return false;
     return t.status === 'done' || (t.status === 'verify' && !!t.workBase && this.integrationBranches(t.projectId).includes(t.workBase));
   }
+  /** The task's pull request was closed without being merged: there is nothing left to merge until it is reopened. */
+  prClosed(t: Task): boolean { return t.executorStatus === 'closed' && !t.merged; }
   /** A task can be worked on when everything it depends on is finished (or no longer relevant). */
   isReady(t: Task): boolean {
     if (t.status !== 'open') return false;
@@ -194,8 +196,9 @@ export class Team {
    * branch will do, undefined when the dependencies do not form a chain yet and the task has to wait.
    */
   stackBase(t: Task): Task | null | undefined {
-    // not on the main branch yet: finished by the executor, or already accepted by the testers but not merged
-    const pending = this.deps(t.id).map((d) => this.db.get<Task>('tasks', d)).filter((d): d is Task => !!d && !d.merged && (d.status === 'verify' || (d.status === 'done' && !!d.executorRef)));
+    // not on the main branch yet: finished by the executor, or already accepted by the testers but not merged.
+    // A dependency whose pull request was closed unmerged is not a base: its branch is never going to land.
+    const pending = this.deps(t.id).map((d) => this.db.get<Task>('tasks', d)).filter((d): d is Task => !!d && !d.merged && !this.prClosed(d) && (d.status === 'verify' || (d.status === 'done' && !!d.executorRef)));
     if (!pending.length) return null;
     const chain = (x: Task) => { const ids = new Set<string>(); for (let cur: Task | undefined = x, i = 0; cur && i < 50; i++) { ids.add(cur.id); cur = cur.baseTaskId ? this.db.get<Task>('tasks', cur.baseTaskId) : undefined; } return ids; };
     return pending.find((top) => { const ids = chain(top); return pending.every((p) => ids.has(p.id)); });
@@ -286,7 +289,7 @@ export class Team {
       for (const d of this.db.all<Task>('tasks', 'base_task_id = ? AND stale_base = 1', t.id)) if (d.assigneeId) this.wake(d.assigneeId, 'base_changed', { taskId: d.id, baseTaskId: t.id }, `base:${d.id}`);
     }
     // work stacked on an accepted task has finished: the lead can merge what was waiting for it
-    if (status === 'verify' && this.project(t.projectId).mergeBy === 'techlead' && this.tasks(t.projectId).some((x) => x.status === 'done' && (x.executorRef || x.prUrl) && !x.merged)) { const lead = this.lead(t.projectId); if (lead) this.wake(lead.id, 'tasks_to_land', {}, 'land'); }
+    if (status === 'verify' && this.project(t.projectId).mergeBy === 'techlead' && this.tasks(t.projectId).some((x) => this.landable(x))) { const lead = this.lead(t.projectId); if (lead) this.wake(lead.id, 'tasks_to_land', {}, 'land'); }
     // …and what goes to an integration branch does not wait for anybody
     if (status === 'verify' && this.project(t.projectId).mergeBy === 'techlead' && this.landable(this.task(t.id))) { const lead = this.lead(t.projectId); if (lead) this.wake(lead.id, 'tasks_to_land', {}, 'land'); }
     // finished by the executor: the PM gathers such tasks into packages for the human testers
@@ -296,7 +299,7 @@ export class Team {
       else { const pm = this.pm(t.projectId); if (pm) this.wake(pm.id, 'tasks_to_package', {}, 'package'); }
     }
     // accepted work is merged by the tech lead when the owner delegated merging
-    if (status === 'done' && (t.executorRef || t.prUrl) && !t.merged && this.project(t.projectId).mergeBy === 'techlead') { const lead = this.lead(t.projectId); if (lead) this.wake(lead.id, 'tasks_to_land', {}, 'land'); }
+    if (status === 'done' && this.landable(this.task(t.id)) && this.project(t.projectId).mergeBy === 'techlead') { const lead = this.lead(t.projectId); if (lead) this.wake(lead.id, 'tasks_to_land', {}, 'land'); }
     // finished work is news for the PM: someone outside may be waiting to hear about it
     if (status === 'done') this.tellPm(t.projectId, 'task_done', { taskId: t.id, note }, `done:${t.id}`, by);
     if (status === 'blocked') { const lead = this.lead(t.projectId); if (lead && lead.id !== by.id) this.wake(lead.id, 'task_blocked', { taskId: t.id, note }, `blocked:${t.id}`); this.tellPm(t.projectId, 'task_blocked', { taskId: t.id, note }, `blocked:${t.id}`, by); }

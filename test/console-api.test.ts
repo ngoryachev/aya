@@ -224,6 +224,16 @@ describe('console api', () => {
     const full = await call('GET', `/messages/${r.result!.id}/full`); expect(String(full.json).length).toBe(9000);
     const thread = (await call('GET', `/threads/${r.request.id}?project=${p.id}`)).json.messages; expect(thread.map((m: any) => m.id)).toEqual([r.request.id, r.result!.id]);
   });
+
+  it('does not ask the owner to merge a pull request that was closed without merging', async () => {
+    const { call, team, p } = await seeded();
+    expect(team.project(p.id).mergeBy).toBe('owner');
+    const finished = (title: string, executorStatus: 'closed' | 'pr_open', n: number) => { const t = team.createTask({ projectId: p.id, title }, OWNER); team.db.update('tasks', t.id, { status: 'done', executorRef: `x${n}`, executorStatus, prUrl: `https://github.com/example/org/pull/${n}` }); return t; };
+    const open = finished('Открытый PR', 'pr_open', 1); const closed = finished('Закрытый PR', 'closed', 2);
+    const merges = (await call('GET', `/inbox?project=${p.id}`)).json.waiting.filter((w: any) => w.kind === 'merge').map((w: any) => w.id);
+    expect(merges).toContain(open.id);
+    expect(merges).not.toContain(closed.id);
+  });
 });
 
 describe('a decision the owner is not ready to take', () => {
