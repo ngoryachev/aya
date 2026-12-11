@@ -194,9 +194,21 @@ export class ProjectBots {
   private async hear(fileId: string | undefined, token: string): Promise<string | null> {
     if (!this.transcribe || !fileId) return null;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aya-voice-'));
-    try { return (await this.transcribe(await this.api.download(token, fileId, dir))) ?? ''; }
+    try { return (await this.transcribe(await this.fetchVoice(token, fileId, dir))) ?? ''; }
     catch (e) { console.warn(`[aya] voice message not transcribed: ${e instanceof Error ? e.message : String(e)}`); return null; }
     finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  }
+  /** Pauses before each new try to fetch a voice message: a moment without network must not lose it. */
+  voiceRetryMs = [2_000, 10_000, 30_000];
+  private async fetchVoice(token: string, fileId: string, dir: string): Promise<string> {
+    for (let i = 0; ; i++) {
+      try { return await this.api.download(token, fileId, dir); }
+      catch (e) {
+        if (i >= this.voiceRetryMs.length) throw e;
+        console.warn(`[aya] voice message not fetched, trying again: ${e instanceof Error ? e.message : String(e)}`);
+        await new Promise((r) => setTimeout(r, this.voiceRetryMs[i]));
+      }
+    }
   }
   private pass(projectId: string, note: string, target: NotifyTarget) {
     const head = this.head(projectId);
