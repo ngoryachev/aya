@@ -96,13 +96,18 @@ export class Runtime {
     return ids.map((id) => this.team.db.get<Agent>('agents', id)).filter((a): a is Agent => !!a && a.status !== 'paused' && !this.running.has(a.id) && this.team.project(a.projectId).status === 'active' && (!owners || owners.has(a.id)));
   }
 
+  private ownerWaiting(agentId: string): boolean {
+    return this.team.db.query<{ n: number }>("SELECT COUNT(*) n FROM wakeups WHERE agent_id = ? AND status = 'queued' AND reason = 'owner_note'", agentId)[0]!.n > 0;
+  }
+
   pump() {
     if (this.stopped) return;
     for (const a of this.runnable()) {
       if (this.running.size >= this.maxConcurrent) break;
       const hourAgo = new Date(Date.now() - 3_600_000).toISOString();
       const recent = this.team.db.query<{ n: number }>('SELECT COUNT(*) n FROM agent_runs WHERE agent_id = ? AND started_at > ?', a.id, hourAgo)[0]!.n;
-      if (recent >= this.maxRunsPerHour) {
+      // the limit stops an agent that wakes itself in a loop; a word of the owner is not such a loop and is not kept waiting
+      if (recent >= this.maxRunsPerHour && !this.ownerWaiting(a.id)) {
         if (!this.retry) { this.team.emit({ type: 'runtime.rate_limited', projectId: a.projectId, actor: SYSTEM, summary: `${a.alias}: больше ${this.maxRunsPerHour} ходов за час, работа придержана`, payload: { agentId: a.id } }); this.retry = setTimeout(() => { this.retry = null; this.pump(); }, 60_000); this.retry.unref(); }
         continue;
       }
