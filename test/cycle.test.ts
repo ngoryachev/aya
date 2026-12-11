@@ -1714,6 +1714,23 @@ describe('the quota reserve', () => {
   });
 });
 
+describe('the hourly limit of turns', () => {
+  it('holds an agent that has had too many turns this hour, but never keeps the owner\'s word waiting', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!;
+    (c.runtime as { maxRunsPerHour: number }).maxRunsPerHour = c.team.db.all('agent_runs', 'agent_id = ?', pm.id).length;
+    const turns = () => c.team.db.all('agent_runs', 'agent_id = ?', pm.id).length;
+    const before = turns();
+    c.team.wake(pm.id, 'agent_message', { from: c.team.lead(project.id)!.id, text: 'доска поменялась' }); await new Promise((r) => setTimeout(r, 50));
+    expect(turns()).toBe(before);
+    expect(c.team.db.all('events', "type = 'runtime.rate_limited'")).toHaveLength(1);
+    c.team.wake(pm.id, 'owner_note', { text: 'ответь сейчас' }); await c.runtime.settle();
+    expect(turns()).toBe(before + 1);
+    expect(c.team.db.all('wakeups', "agent_id = ? AND status = 'queued'", pm.id)).toHaveLength(0);   // what waited went with it
+    c.runtime.stop();
+  });
+});
+
 describe('working hours of an interval schedule', () => {
   const at = (d: number, h: number, m = 0) => new Date(2026, 11, d, h, m, 0, 0);   // December 2026: the 4th is a Friday
   const hourly = { at: null, everyMinutes: 60, hours: '09:00-21:00', days: [1, 2, 3, 4, 5] };
