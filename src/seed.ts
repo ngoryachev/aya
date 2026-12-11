@@ -1,5 +1,5 @@
 import { newId, now } from './db.js';
-import type { Agent, DecisionClass, Node, Persona, Project, Role } from './types.js';
+import type { Agent, DecisionClass, Node, Persona, PersonProposal, Project, Role } from './types.js';
 import { OWNER, TeamError, type Actor, type Team } from './team.js';
 
 const ROLES: (Omit<Role, 'id' | 'tools' | 'model' | 'memory' | 'mcp'>)[] = [
@@ -32,6 +32,11 @@ export function createPersona(team: Team, input: Partial<Persona> & { name: stri
   team.db.insert('personas', p);
   team.emit({ type: 'persona.created', actor: by, summary: `Персона: ${p.name}${p.title ? `, ${p.title}` : ''}${by.kind === 'agent' && by.id ? ` (завёл агент ${team.agent(by.id).alias})` : ''}`, payload: { personaId: p.id } });
   return p;
+}
+
+/** The card for a person an agent proposed and the owner approved: in Slack or in the owner's Telegram, as found. */
+export function personaFromProposal(team: Team, p: PersonProposal): Persona {
+  return createPersona(team, { name: p.name, title: p.title, expertise: p.expertise, channel: p.address ? (p.channel ?? 'slack') : 'mock', address: p.address, notes: `Предложил агент ${team.agent(p.agentId).alias} (${team.project(p.projectId).name}). Зачем: ${p.why}. Источник: ${p.source}` });
 }
 
 const DEFAULT_TEAM: { alias: string; role: string; boss?: string }[] = [

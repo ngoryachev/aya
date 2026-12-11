@@ -367,13 +367,15 @@ export const TOOLS: ToolDef[] = [
     schema: {
       name: z.string().min(2).max(80).describe('Имя и фамилия так, как их пишет сам человек'),
       slack_id: z.string().regex(/^[UW][A-Z0-9]{6,}$/).optional().describe('Slack id из прочитанного (вида U0123ABCD), если человек из Slack: по нему людей не путают. Без него человека узнают по имени'),
+      telegram_id: z.string().regex(/^\d{5,}$/).optional().describe('Числовой id пользователя Telegram из прочитанных чатов владельца, если человек оттуда: карточка будет для Telegram, и писать ему можно будет от аккаунта владельца (каждое сообщение он одобряет). Только если нет slack_id'),
       title: z.string().max(120).describe('Должность или роль; пусто, если из переписки не видно').default(''),
       expertise: z.string().max(300).describe('Чем занимается, за что отвечает; только то, что видно из переписки').default(''),
       why: z.string().min(10).max(300).describe('Зачем проекту эта карточка: что от этого человека зависит'),
       source: z.string().min(5).max(300).describe('Откуда это известно: канал, тред, дата'),
     },
     handler: ({ team, agent }, a) => {
-      const r = team.proposePerson(agent.id, { name: a.name, address: a.slack_id ?? '', title: a.title, expertise: a.expertise, why: a.why, source: a.source });
+      if (a.slack_id && a.telegram_id) throw new TeamError('укажи что-то одно: slack_id или telegram_id');
+      const r = team.proposePerson(agent.id, { name: a.name, address: a.slack_id ?? a.telegram_id ?? '', channel: a.telegram_id ? 'telegram' : a.slack_id ? 'slack' : null, title: a.title, expertise: a.expertise, why: a.why, source: a.source });
       const note = { exists: 'Этот человек уже заведён, смотри team_roster.', pending: 'Этот человек уже предложен, владелец ещё не ответил.', declined: 'Владелец отклонил карточку этого человека: не предлагай его снова.', proposed: 'Предложение ушло владельцу. Когда он ответит, тебя разбудят.' }[r.state];
       return { state: r.state, name: r.name, note };
     },

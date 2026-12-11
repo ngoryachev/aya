@@ -114,7 +114,7 @@ export class Team {
    * The PM proposes a card for a person. A card is knowledge, not a permission, yet the owner approves each one:
    * otherwise everybody ever seen in a channel ends up in the list. One person is proposed once, whatever the answer was.
    */
-  proposePerson(agentId: string, input: { name: string; address: string; title: string; expertise: string; why: string; source: string }): { state: 'exists' | 'pending' | 'declined' | 'proposed'; name: string; proposal?: PersonProposal } {
+  proposePerson(agentId: string, input: { name: string; address: string; channel?: 'slack' | 'telegram' | null; title: string; expertise: string; why: string; source: string }): { state: 'exists' | 'pending' | 'declined' | 'proposed'; name: string; proposal?: PersonProposal } {
     const agent = this.agent(agentId);
     // the id in the messenger settles it when both sides have one; otherwise the name, written whichever way
     const same = (x: { name: string; address: string }) => (input.address && x.address ? x.address === input.address : compareNames(x.name, input.name) === 'same');
@@ -122,7 +122,7 @@ export class Team {
     const before = this.personProposals().filter((x) => x.status !== 'approved').find(same);
     if (before) return { state: before.status === 'declined' ? 'declined' : 'pending', name: before.name };
     const alike = [...this.personas(), ...this.personProposals('proposed')].filter((x) => compareNames(x.name, input.name) !== 'other').map((x) => x.name);
-    const p: PersonProposal = { id: newId('pp'), projectId: agent.projectId, agentId, name: input.name.trim(), address: input.address, title: input.title.trim(), expertise: input.expertise.trim(), why: input.why.trim(), source: input.source.trim(), status: 'proposed', personaId: null, createdAt: now(), decidedAt: null, similarTo: alike.length ? [...new Set(alike)].join(', ') : null };
+    const p: PersonProposal = { id: newId('pp'), projectId: agent.projectId, agentId, name: input.name.trim(), address: input.address, channel: input.address ? (input.channel ?? 'slack') : null, title: input.title.trim(), expertise: input.expertise.trim(), why: input.why.trim(), source: input.source.trim(), status: 'proposed', personaId: null, createdAt: now(), decidedAt: null, similarTo: alike.length ? [...new Set(alike)].join(', ') : null };
     this.db.insert('person_proposals', p);
     this.emit({ type: 'person.proposed', projectId: p.projectId, actor: { kind: 'agent', id: agentId }, summary: `${agent.alias} предлагает завести карточку: ${p.name}${p.title ? `, ${p.title}` : ''}. Зачем: ${p.why}`, payload: { proposalId: p.id } });
     return { state: 'proposed', name: p.name, proposal: p };

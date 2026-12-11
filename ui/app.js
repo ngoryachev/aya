@@ -921,7 +921,7 @@ function WaitingCard({ w, KIND, go }) {
   }
   if (w.kind === 'person') {
     return html`${head}<div style="margin-top:6px"><b>${w.title}</b></div>${w.expertise ? html`<div class="small" style="margin-top:4px">${w.expertise}</div>` : null}
-      <div class="small" style="margin-top:4px">Зачем: ${w.why}</div><div class="small muted" style="margin-top:4px">Откуда: ${w.source}${w.address ? ` · Slack ${w.address}` : ''}</div>
+      <div class="small" style="margin-top:4px">Зачем: ${w.why}</div><div class="small muted" style="margin-top:4px">Откуда: ${w.source}${w.address ? ` · ${w.channel === 'telegram' ? 'Telegram' : 'Slack'} ${w.address}` : ''}</div>
       ${w.similarTo ? html`<div class="small" style="margin-top:4px"><b>Похож на уже известных: </b>${w.similarTo}. Проверь, не тот ли это человек.</div>` : null}
       <div class="row" style="margin-top:8px"><${Act} cls="primary" path=${`/people/${w.id}/decide`} body=${{ approve: true }} ok="Карточка заведена">Завести карточку<//><${Act} path=${`/people/${w.id}/decide`} body=${{ approve: false }} ok="Не заводим">Не заводить<//></div>
       <p class="small muted">Карточка — это знание о человеке. Писать ему агент сможет только после отдельного одобрения контакта.</p>`;

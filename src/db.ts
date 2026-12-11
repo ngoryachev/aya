@@ -234,6 +234,10 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE messages ADD COLUMN attachment TEXT;
   `,
+  // a proposed person may live in the owner's Telegram, not in Slack: the card is made for that channel
+  `
+  ALTER TABLE person_proposals ADD COLUMN channel TEXT;
+  `,
 ];
 /** The migration that moved read results out of `messages`: the database is copied aside before it runs. */
 const CONSOLE_MIGRATION = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE read_bodies')) + 1;

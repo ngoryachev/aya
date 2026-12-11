@@ -5,7 +5,7 @@ import { whyFailed } from '../src/executor.js';
 import { pickReview, type OwnerMessage } from '../src/gateway.js';
 import { parseSearch } from '../src/connector.js';
 import { intoHours, nextRun } from '../src/schedules.js';
-import { createPersona, createProject } from '../src/seed.js';
+import { createPersona, createProject, personaFromProposal } from '../src/seed.js';
 import type { Project, Persona, Decision, Message } from '../src/types.js';
 
 type Ctx = ReturnType<typeof makeTeam>;
@@ -255,6 +255,30 @@ describe('schedules', () => {
     c.runner.scripts.developer = async (_w, call) => { await expect(call('person_propose', ask('Кто-то', 'U0SOMEONE01'))).rejects.toThrow(); };
     c.team.wake(dev.id, 'owner_note', { text: 'x' }); await c.runtime.settle();
     expect(c.team.personProposals().some((p) => p.address === 'U0SOMEONE01')).toBe(false);
+  });
+
+  it('proposes a person from the owner\'s Telegram: the approved card is written to there', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!; const out: any[] = [];
+    const ask = (x: Record<string, string>) => ({ name: 'Ольга Смирнова', title: 'Стоматолог', why: 'Записывает владельца на приём', source: 'личный чат, 10.12', ...x });
+    c.runner.scripts.pm = async (w, call) => {
+      if (w.reason !== 'owner_note') return;
+      out.push(await call('person_propose', ask({ slack_id: 'U0OLGA00001', telegram_id: '123456789' })));
+      out.push(await call('person_propose', ask({ telegram_id: '123456789' })));
+      out.push(await call('person_propose', ask({ name: 'Olga Smirnova', telegram_id: '123456789' })));   // the same id
+    };
+    c.team.wake(pm.id, 'owner_note', { text: 'x' }); await c.runtime.settle();
+    expect(String(out[0])).toContain('что-то одно');
+    expect(out.slice(1).map((r) => r.state)).toEqual(['proposed', 'pending']);
+    const [olga] = c.team.personProposals('proposed');
+    expect(olga).toMatchObject({ address: '123456789', channel: 'telegram' });
+    c.team.decidePerson(olga!.id, true, (p) => personaFromProposal(c.team, p));
+    expect(c.team.personas().find((p) => p.address === '123456789')).toMatchObject({ name: 'Ольга Смирнова', channel: 'telegram' });
+    // a Slack proposal stays a Slack card, one without an address a card with no channel
+    const slack = c.team.proposePerson(pm.id, { name: 'Пётр Новиков', address: 'U0PETR00001', title: '', expertise: '', why: 'решает вопросы оплаты', source: 'канал' }).proposal!;
+    expect(personaFromProposal(c.team, slack).channel).toBe('slack');
+    const bare = c.team.proposePerson(pm.id, { name: 'Анна Белова', address: '', title: '', expertise: '', why: 'ведёт расписание', source: 'чат' }).proposal!;
+    expect(personaFromProposal(c.team, bare).channel).toBe('mock');
   });
 
   it('reminds an agent once at the moment it asked for', async () => {
