@@ -105,6 +105,10 @@ async function seedGoal(projectId: string) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aya-demo-'));
   const file = path.join(dir, 'terminal-options.md'); fs.writeFileSync(file, '# Терминалы банка для стенда\n\n| Вариант | Плюсы | Минусы |\n|---|---|---|\n| Общий тестовый | сразу доступен | чужие платежи в логах |\n| Выделенный | чистые логи | заявка на неделю |\n');
   await team.gateway.submit({ agentId: dasha!.id, personaId: oleg.id, kind: 'question', taskId: acq.id, replyTo: q.id, attachment: file, text: 'Олег, сравнение двух вариантов в файле. Мне кажется, выделенный лучше, но он будет через неделю.' });
+  // ↩ a reply, from the owner's Telegram, to a message of the person that aya does not have
+  const tg = createPersona(team, { name: 'Тестовый Человек', title: 'Партнёр', channel: 'telegram', address: '555' });
+  team.gateway.setContact(pm.id, tg.id, 'approved');
+  await team.gateway.submit({ agentId: pm.id, personaId: tg.id, kind: 'question', replyToExternal: '1001', text: 'Да, в четверг в 11 удобно. Пришлю ссылку на встречу.' });
   // 🚧 blocked with a reason, 🧰 nothing to do it with, ⏸ the owner's pause
   team.setTaskStatus(receipts.id, 'blocked', asDasha, 'банк ещё не выдал тестовую кассу ОФД');
   team.reportGap(dima!.id, { taskId: monitor.id, what: 'Настроить алерты на ошибки оплаты', needed: 'доступ к проекту в Sentry и токен API' });

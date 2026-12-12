@@ -584,6 +584,7 @@ function ApprovalCard({ m }) {
   useEffect(() => { if (text.dirty && !scope && m.personaId) setScope('persona'); }, [text.dirty]);
   return html`<${MsgHead} m=${m} /><div class="small muted">Уйдёт от твоего имени с префиксом: ${prefix}</div>
     ${m.attachment ? html`<div class="small" style="margin:4px 0">📎 С этим текстом уйдёт файл <b>${fileLabel(m.attachment)}</b> <span class="muted">${m.attachment.path}</span></div>` : null}
+    ${m.replyToExternal ? html`<div class="small" style="margin:4px 0">↩ ответом на сообщение <b>${m.replyToExternal}</b></div>` : null}
     <${TextArea} draft=${text} sizeKey=${`approve:${m.id}`} />
     <div class="row" style="margin-top:8px"><select value=${scope} onChange=${(e) => setScope(e.currentTarget.value)}><option value="">не сохранять урок</option>${m.personaId ? html`<option value="persona">урок для адресата: ${persona(m.personaId)?.name}</option>` : null}<option value="role">урок для роли: ${role(a?.roleId)?.title}</option><option value="all">урок для всех сообщений</option></select>
       <div class="grow"><${TextInput} wide draft=${lesson} placeholder="Правило словами (необязательно): что агент должен делать иначе" /></div></div>

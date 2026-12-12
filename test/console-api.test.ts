@@ -211,6 +211,20 @@ describe('console api', () => {
     expect(team.gateway.lessons()).toHaveLength(0);
   });
 
+  it('tells the approval card which Telegram message a draft answers', async () => {
+    const { call, team, p, pm } = await seeded();
+    const person = createPersona(team, { name: 'Тестовый Человек', channel: 'telegram', address: '555' });
+    team.gateway.setContact(pm.id, person.id, 'approved');
+    const m = await team.gateway.submit({ agentId: pm.id, personaId: person.id, kind: 'question', text: 'Да, подходит.', replyToExternal: '1001' });
+    expect(m.status).toBe('pending_approval');
+    const listed = (await call('GET', `/messages?project=${p.id}&section=pending`)).json.items.find((x: any) => x.id === m.id);
+    expect(listed.replyToExternal).toBe('1001');
+    expect((await call('GET', `/messages/${m.id}`)).json.replyToExternal).toBe('1001');
+    // a draft that answers nothing in Telegram has no such line
+    const plain = (await call('GET', `/messages?project=${p.id}&section=pending`)).json.items.find((x: any) => x.id !== m.id);
+    expect(plain.replyToExternal ?? null).toBeNull();
+  });
+
   it('shows the beginning of a message in a list and the whole of it on request', async () => {
     const { call, team, p, pm } = await seeded();
     team.gateway.reader = { read: async () => ({ text: 'x'.repeat(9000), calls: [] }) } as any;

@@ -40,7 +40,7 @@ export function approvalCard(team: Team, e: TeamEvent, publicUrl: string): Card 
     const who = m.agentId ? team.agent(m.agentId).alias : 'команда';
     const title = m.kind === 'read' ? `Запрос на чтение Slack ждёт одобрения: ${who}` : `Сообщение ждёт одобрения: ${who} → ${whereTo(team, m)}`;
     return {
-      text: `${head}\n${title}\n\n${clip(m.draftText.trim(), DRAFT)}${m.attachment ? `\n\n📎 С этим текстом уйдёт файл: ${attachmentLabel(m.attachment)}\n${m.attachment.path}` : ''}\n\nОтветь на это сообщение текстом, чтобы отклонить его с этой причиной. Поправить текст можно в консоли: ${consoleLink(team, publicUrl, 'messages', m.projectId)}`,
+      text: `${head}\n${title}\n\n${clip(m.draftText.trim(), DRAFT)}${m.replyToExternal ? `\n\n↩ ответом на сообщение ${m.replyToExternal}` : ''}${m.attachment ? `\n\n📎 С этим текстом уйдёт файл: ${attachmentLabel(m.attachment)}\n${m.attachment.path}` : ''}\n\nОтветь на это сообщение текстом, чтобы отклонить его с этой причиной. Поправить текст можно в консоли: ${consoleLink(team, publicUrl, 'messages', m.projectId)}`,
       buttons: [[{ text: '✅ Одобрить', data: `m+:${m.id}` }, { text: '❌ Отклонить', data: `m-:${m.id}` }]],
     };
   }

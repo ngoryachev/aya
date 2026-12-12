@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { makeTeam, type Script } from './fakes.js';
 import { callTool, toolsFor } from '../src/tools.js';
@@ -628,6 +631,91 @@ describe('gateway', () => {
     answer = 'not json';
     await expect(c.team.gateway.approve(n.id)).rejects.toThrow(/не JSON/);
     expect(c.team.gateway.message(n.id).status).not.toBe('sent');
+  });
+
+  it('answers, from the owner\'s Telegram, a message of the person that aya does not have', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!;
+    const { CommandChannel } = await import('../src/command-channel.js');
+    const requests: any[] = []; let echo = true;
+    const replies: any[] = [];
+    c.team.gateway.channels.set('telegram', new CommandChannel('telegram', 'tg-fake', async (_cmd, input) => {
+      const req = JSON.parse(input); requests.push(req);
+      if (req.op === 'capabilities') return JSON.stringify({ replyTo: true });
+      if (req.op === 'send') return JSON.stringify({ externalId: 1002 + requests.filter((r) => r.op === 'send').length, threadId: 555, ...(echo && req.replyTo ? { replyTo: req.replyTo } : {}) });
+      if (req.op === 'replies') return JSON.stringify({ items: replies });
+      throw new Error(`tg-fake: unknown op ${req.op}`);
+    }));
+    const person = createPersona(c.team, { name: 'Тестовый Человек', title: 'Партнёр', channel: 'telegram', address: '555' });
+    c.team.gateway.setContact(pm.id, person.id, 'approved');
+    // the agent gives the Telegram id of the message through the tool; the owner sees it on both cards
+    const pmTool = (name: string, args: unknown) => callTool(toolsFor('pm', []).find((x) => x.name === name)!, { team: c.team, agent: pm }, args);
+    const r = JSON.parse((await pmTool('message_send', { persona: 'Тестовый Человек', kind: 'question', text: 'Да, в четверг удобно.', reply_to_external: '1001' })).text);
+    expect(r.status).toBe('pending_approval');
+    const m = c.team.gateway.message(r.message_id);
+    expect(m.replyToExternal).toBe('1001');
+    expect(requests).toEqual([]);
+    const { approvalCard } = await import('../src/approvals.js');
+    const e = c.team.events({ projectId: project.id }).filter((x) => x.type === 'gateway.approval_needed').at(-1)!;
+    expect(approvalCard(c.team, e, 'http://127.0.0.1:1')!.text).toContain('↩ ответом на сообщение 1001');
+    // approved, it goes as a reply, once the command said it can
+    await c.team.gateway.approve(m.id);
+    expect(requests).toEqual([{ op: 'capabilities' }, { op: 'send', to: '555', text: `[${pm.alias} · ПМ] Да, в четверг удобно.`, threadId: null, replyTo: '1001' }]);
+    expect(c.team.gateway.message(m.id)).toMatchObject({ status: 'sent', externalId: '1003', threadId: '555', replyToExternal: '1001' });
+    expect(c.team.events({ projectId: project.id }).filter((x) => x.type === 'gateway.error')).toEqual([]);
+    // the person's answer comes into the same conversation
+    replies.push({ threadId: '555', ts: '1004', author: 'Тестовый Человек', authorId: '555', text: 'Отлично, до четверга.' });
+    expect(await c.team.gateway.pollReplies()).toBe(1);
+    expect(requests.at(-1)).toEqual({ op: 'replies', threads: [{ threadId: '555', after: '1003' }] });
+    const got = c.team.gateway.messages(project.id).find((x) => x.direction === 'in' && x.threadId === '555')!;
+    expect(got).toMatchObject({ draftText: 'Отлично, до четверга.', personaId: person.id });
+
+    // a command that sent it but did not confirm the reply: the message is sent (approving again would send a copy), the owner is told
+    echo = false;
+    const n = await c.team.gateway.submit({ agentId: pm.id, personaId: person.id, kind: 'question', text: 'И ещё одно.', replyToExternal: '1005' });
+    await c.team.gateway.approve(n.id);
+    expect(requests.filter((x) => x.op === 'capabilities')).toHaveLength(1);   // asked once
+    expect(c.team.gateway.message(n.id)).toMatchObject({ status: 'sent', externalId: '1004', threadId: '555' });
+    const errors = c.team.events({ projectId: project.id }).filter((x) => x.type === 'gateway.error');
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ summary: expect.stringContaining('не подтвердил, что оно ушло ответом на сообщение 1005'), payload: { messageId: n.id } });
+  });
+
+  it('does not reply to a Telegram message from a command that cannot, and sends nothing', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!;
+    const { CommandChannel } = await import('../src/command-channel.js');
+    const ops: string[] = [];
+    c.team.gateway.channels.set('telegram', new CommandChannel('telegram', 'tg-old', async (_cmd, input) => {
+      const req = JSON.parse(input); ops.push(req.op);
+      if (req.op === 'send') return JSON.stringify({ externalId: 1002, threadId: 555 });
+      throw new Error(`tg-old: unknown op ${req.op}`);
+    }));
+    const person = createPersona(c.team, { name: 'Тестовый Человек', channel: 'telegram', address: '555' });
+    c.team.gateway.setContact(pm.id, person.id, 'approved');
+    const m = await c.team.gateway.submit({ agentId: pm.id, personaId: person.id, kind: 'question', text: 'Да.', replyToExternal: '1001' });
+    await expect(c.team.gateway.approve(m.id)).rejects.toThrow(/команда Telegram не поддерживает ответ на сообщение \(replyTo\), сообщение не отправлено/);
+    expect(ops).toEqual(['capabilities']);
+    expect(c.team.gateway.message(m.id).status).toBe('pending_approval');
+  });
+
+  it('refuses a reply to a Telegram message where it cannot go out as one', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!;
+    const person = createPersona(c.team, { name: 'Тестовый Человек', channel: 'telegram', address: '555' });
+    const other = createPersona(c.team, { name: 'Другой Человек' });
+    for (const p of [person, other]) c.team.gateway.setContact(pm.id, p.id, 'approved');
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'aya-reply-')), 'note.md'); fs.writeFileSync(file, 'выдуманные данные');
+    const before = c.team.gateway.messages(project.id).length;
+    const send = (extra: object, personaId = person.id) => c.team.gateway.submit({ agentId: pm.id, personaId, kind: 'question', text: 'Да.', replyToExternal: '1001', ...extra });
+    await expect(send({}, other.id)).rejects.toThrow('reply_to_external — только для Telegram: Другой Человек в канале «mock», там отвечай через reply_to');
+    await expect(send({ replyTo: 'm_1' })).rejects.toThrow(/reply_to_external и reply_to вместе не указывают/);
+    await expect(send({ replyToExternal: 'abc' })).rejects.toThrow('reply_to_external — номер сообщения в Telegram, только цифры (например 1001)');
+    await expect(send({ replyToExternal: '-1001' })).rejects.toThrow(/только цифры/);
+    await expect(send({ channelId: 'C0PODCHAN1' })).rejects.toThrow('reply_to_external нельзя с channel_id: посты в канал есть только в Slack');
+    await expect(send({ attachment: file })).rejects.toThrow('reply_to_external нельзя с attachment: файл в Telegram ответом на сообщение не отправить');
+    expect(c.team.gateway.messages(project.id).length).toBe(before);
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
   });
 
   it('passes what people write to the owner in Slack to the PM, only within the watch hours', async () => {

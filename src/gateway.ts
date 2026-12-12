@@ -11,7 +11,11 @@ import type { Reader } from './connector.js';
 /** A way to reach people. Real adapters (Slack, mail) implement this; the mock one only records. */
 export interface Channel {
   name: string;
-  send(msg: { to: string; text: string; threadId: string | null }): Promise<{ externalId: string; threadId: string }>;
+  /**
+   * Sends a message. With `replyTo` (a message of the channel, by its own id) the message goes out as an answer to it,
+   * and the channel echoes `replyTo` back in the result; a channel that cannot answer it throws instead of sending.
+   */
+  send(msg: { to: string; text: string; threadId: string | null; replyTo?: string }): Promise<{ externalId: string; threadId: string; replyTo?: string }>;
   /** What people wrote in these threads after the given message ids. A channel without it has no way to hear answers by itself. */
   replies?(threads: { threadId: string; after: string }[]): Promise<{ threadId: string; ts: string; author: string; authorId?: string; text: string; fromSender?: boolean }[]>;
   /** Messages written after `after` (unix seconds) in threads and direct conversations the account's owner takes part in, oldest first, and who the owner is. */
@@ -52,12 +56,12 @@ const MSG_DONE: Partial<Record<Message['status'], string>> = { sent: 'отпра
 const PR_URL = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)$/;
 
 export class MockChannel implements Channel {
-  sent: { to: string; text: string; threadId: string; externalId: string; attachment?: string }[] = [];
+  sent: { to: string; text: string; threadId: string; externalId: string; attachment?: string; replyTo?: string }[] = [];
   constructor(public name = 'mock') {}
-  async send(msg: { to: string; text: string; threadId: string | null }) {
+  async send(msg: { to: string; text: string; threadId: string | null; replyTo?: string }) {
     const externalId = newId('x'); const threadId = msg.threadId ?? newId('th');
-    this.sent.push({ to: msg.to, text: msg.text, threadId, externalId });
-    return { externalId, threadId };
+    this.sent.push({ to: msg.to, text: msg.text, threadId, externalId, ...(msg.replyTo ? { replyTo: msg.replyTo } : {}) });
+    return { externalId, threadId, ...(msg.replyTo ? { replyTo: msg.replyTo } : {}) };
   }
   async sendFile(msg: { threadId: string; text: string; file: string }) {
     const externalId = newId('x');
@@ -126,6 +130,11 @@ export interface SubmitInput {
   channelId?: string | null;
   /** An absolute path to a file that goes out with the text. Only into a thread that already exists; always waits for the owner. */
   attachment?: string | null;
+  /**
+   * A Telegram message that is not in aya (an incoming one the team never got): this one goes out as a reply to it.
+   * Its message_id in the owner's chat with the person, digits only. Only for a person in Telegram.
+   */
+  replyToExternal?: string | null;
 }
 
 /**
@@ -255,6 +264,15 @@ export class Gateway {
     const contact = this.contact(agent.id, persona.id);
     if (contact?.status === 'denied') throw new TeamError(`владелец не утвердил твой контакт с ${persona.name}`);
     const violations = this.checkPolicy(project, input.text);
+    // a reply to a Telegram message aya does not have: checked before anything looks up reply_to or the channel
+    const ext = input.replyToExternal?.trim() || null;
+    if (ext) {
+      if (persona.channel !== 'telegram') throw new TeamError(`reply_to_external — только для Telegram: ${persona.name} в канале «${persona.channel}», там отвечай через reply_to`);
+      if (input.replyTo) throw new TeamError('reply_to_external и reply_to вместе не указывают: reply_to — для сообщений aya (m_…), reply_to_external — для сообщения Telegram, которого в aya нет');
+      if (!/^\d+$/.test(ext)) throw new TeamError('reply_to_external — номер сообщения в Telegram, только цифры (например 1001)');
+      if (input.channelId?.trim()) throw new TeamError('reply_to_external нельзя с channel_id: посты в канал есть только в Slack');
+      if (input.attachment?.trim()) throw new TeamError('reply_to_external нельзя с attachment: файл в Telegram ответом на сообщение не отправить');
+    }
     const origin = input.replyTo ? this.message(input.replyTo) : null;
     if (origin && (origin.personaId !== persona.id || origin.projectId !== project.id)) throw new TeamError('reply_to — сообщение из переписки с этим же человеком в этом проекте');
     if (origin && !origin.threadId) throw new TeamError('у того сообщения ещё нет треда: оно не отправлено');
@@ -274,6 +292,7 @@ export class Gateway {
       draftText: input.text, finalText: null, status: violations.length ? 'blocked' : contact?.status === 'approved' ? 'pending_approval' : 'pending_contact',
       edited: false, violations, externalId: null, rejectReason: null, action: channelId && !origin ? { type: 'channel_post', conversation: channelId } : null, createdAt: now(), sentAt: null,
       ...(attachment ? { attachment } : {}),
+      ...(ext ? { replyToExternal: ext } : {}),
     };
     team.db.insert('messages', m);
     if (violations.length) { team.emit({ type: 'gateway.blocked', projectId: project.id, actor: { kind: 'agent', id: agent.id }, decisionId: m.decisionId, taskId: m.taskId, summary: `Сообщение ${agent.alias} → ${persona.name} остановлено политикой: ${violations.join('; ')}`, payload: { messageId: m.id, violations } }); return m; }
@@ -595,7 +614,7 @@ export class Gateway {
     const mode = m.projectId ? team.project(m.projectId).signature : 'full';
     const sign = (body: string) => (!agent || mode === 'none' ? body : `[${mode === 'role' ? '' : `${agent.alias} · `}${team.role(agent.roleId).title}] ${body}`);
     const signed = sign(text);
-    let externalId: string | null = null; let threadId = m.threadId;
+    let externalId: string | null = null; let threadId = m.threadId; let noEcho = false;
     if (m.action?.type === 'tracker_update') {
       await this.tracker.update(m.action.key, { status: m.action.status, comment: m.action.comment ? sign(m.action.comment) : undefined, author: agent?.alias, attachment: m.action.attachment });
     } else if (m.action?.type === 'thread_reply') {
@@ -633,13 +652,15 @@ export class Gateway {
       if (m.attachment) {
         externalId = (await this.sendFile(m, channel, mention + signed)).externalId;
       } else {
-        const r = await channel.send({ to: inChannel ? m.action!.conversation : persona.address || persona.name, text: mention + signed, threadId: m.threadId });
+        const r = await channel.send({ to: inChannel ? m.action!.conversation : persona.address || persona.name, text: mention + signed, threadId: m.threadId, ...(m.replyToExternal ? { replyTo: m.replyToExternal } : {}) });
         externalId = r.externalId; threadId = r.threadId;
+        noEcho = !!m.replyToExternal && r.replyTo !== m.replyToExternal;
       }
     }
     team.db.update('messages', m.id, { status: 'sent', finalText: signed, externalId, threadId, sentAt: now() });
     team.emit({ type: 'gateway.sent', projectId: m.projectId, actor: agent ? { kind: 'agent', id: agent.id } : SYSTEM, decisionId: m.decisionId, taskId: m.taskId, summary: m.action?.type === 'tracker_update' ? `В трекер ${m.action.key}: ${m.draftText.replace(/\n/g, '; ')}` : `Отправлено ${agent?.alias ?? ''} → ${m.action?.type === 'channel_post' ? `канал ${m.action.conversation}, ` : ''}${team.persona(m.personaId!).name}`, payload: { messageId: m.id, channel: m.channel } });
     if (m.attachment && !externalId) this.unheard(m);
+    if (noEcho) this.unreplied(m);
     const sent = this.message(m.id);
     void this.maybeSubstitute(sent).catch((e) => team.emit({ type: 'gateway.error', projectId: m.projectId, actor: SYSTEM, summary: `ИИ-подмена не ответила: ${e instanceof Error ? e.message : String(e)}` }));
     return sent;
@@ -666,6 +687,14 @@ export class Gateway {
   /** A file went out, but the channel could not tell which message it is: answers after it are not heard by themselves. */
   private unheard(m: Message) {
     this.team.emit({ type: 'gateway.error', projectId: m.projectId, actor: SYSTEM, decisionId: m.decisionId, taskId: m.taskId, summary: 'Файл отправлен в тред, но канал не сообщил метку сообщения: ответы в этом треде сами не подхватятся, проверь тред вручную', payload: { messageId: m.id } });
+  }
+
+  /**
+   * The message went out, but the channel did not confirm it answers the Telegram message it was meant to. It most likely
+   * reached the person, so it stays sent (approving it again would send a second copy); the owner is told to look.
+   */
+  private unreplied(m: Message) {
+    this.team.emit({ type: 'gateway.error', projectId: m.projectId, actor: SYSTEM, decisionId: m.decisionId, taskId: m.taskId, summary: `Сообщение отправлено, но канал не подтвердил, что оно ушло ответом на сообщение ${m.replyToExternal}: возможно, оно ушло без ответа, проверь переписку`, payload: { messageId: m.id } });
   }
 
   /** The persona's AI stand-in answers instead of the human, for the classes the owner allowed. */
