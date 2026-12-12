@@ -234,6 +234,8 @@ export interface Message {
   truncated?: boolean;
   /** a file that goes out with the text into an existing thread: its absolute path and its size in bytes when it was submitted */
   attachment?: { path: string; size: number } | null;
+  /** a Telegram message, not in aya, this one goes out as a reply to: its message_id in the owner's chat with the person */
+  replyToExternal?: string | null;
 }
 
 /** A rule learnt from the owner's feedback: for every agent, for a role, or — learnt in an isolated project — for that project only. */

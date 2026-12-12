@@ -111,6 +111,25 @@ describe('storage', () => {
     raw.close();
   });
 
+  it('gives messages a column for the Telegram message they answer, keeping the messages there are', () => {
+    const dir = tmp(); const file = path.join(dir, 'aya.db');
+    const raw = new DatabaseSync(file);
+    raw.exec('PRAGMA journal_mode = WAL; CREATE TABLE schema_version (v INTEGER NOT NULL)');
+    const before = SCHEMA_STEPS.length - 1;
+    SCHEMA_STEPS.slice(0, before).forEach((m, i) => { raw.exec(m); raw.prepare('INSERT INTO schema_version (v) VALUES (?)').run(i + 1); });
+    expect(raw.prepare("SELECT name FROM pragma_table_info('messages') WHERE name = 'reply_to_external'").all()).toEqual([]);
+    const at = new Date().toISOString();
+    raw.prepare("INSERT INTO messages (id, project_id, direction, channel, agent_id, kind, thread_id, draft_text, final_text, status, created_at) VALUES ('m_old', 'p1', 'out', 'telegram', 'a1', 'question', '555', 'Привет', NULL, 'pending_approval', ?)").run(at);
+    raw.close();
+    const db = new Db(file);
+    expect(db.opened).toMatchObject({ migrated: 1 });
+    expect(db.query("SELECT name FROM pragma_table_info('messages') WHERE name = 'reply_to_external'")).toHaveLength(1);
+    expect(db.get<any>('messages', 'm_old')).toMatchObject({ draftText: 'Привет', threadId: '555', status: 'pending_approval', replyToExternal: null });
+    db.update('messages', 'm_old', { replyToExternal: '1001' });
+    expect(db.get<any>('messages', 'm_old').replyToExternal).toBe('1001');
+    db.close();
+  });
+
   it('does not migrate when the copy cannot be taken', () => {
     const dir = tmp(); const file = oldDatabase(dir);
     fs.mkdirSync(`${file}.before-console`);   // something that is not a file stands where the copy goes

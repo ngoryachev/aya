@@ -183,6 +183,7 @@ export const TOOLS: ToolDef[] = [
       reply_to: z.string().optional().describe('Идентификатор сообщения из этой переписки (твоего отправленного или пришедшего ответа): твоё сообщение уйдёт в тот же тред. Всегда указывай, когда отвечаешь на вопрос человека. В самом тексте не пиши, что это ответ в треде'),
       channel_id: z.string().optional().describe('Канал Slack, который владелец открыл команде: сообщение уйдёт туда с упоминанием человека, а не в личку. Его увидят все, кто в канале, и ответ вернётся из треда так же, как из лички. Выбирай канал по теме; с reply_to не нужен'),
       attachment: z.string().optional().describe('Абсолютный путь к файлу (до 10 МБ), который уйдёт вместе с текстом одним сообщением. Только в существующий тред: с reply_to или по решению, по которому уже есть переписка с этим человеком. Первое сообщение человеку и новое сообщение в канале с файла не начинают. Сообщение с файлом всегда ждёт одобрения владельца'),
+      reply_to_external: z.string().optional().describe('Номер (message_id) входящего сообщения Telegram в чате владельца с этим человеком, которого нет в aya: твоё сообщение уйдёт ответом на него. Только для людей в Telegram; не вместе с reply_to, channel_id и attachment'),
     },
     handler: async ({ team, agent }, a) => {
       const p = team.personaByName(a.persona);
@@ -196,7 +197,7 @@ export const TOOLS: ToolDef[] = [
         const d = team.decisions.get(a.decision_id);
         if (d.status !== 'awaiting' || d.decider?.kind !== 'persona' || d.decider.id !== p.id) throw new TeamError(`решение ${d.id} не направлено персоне ${p.name}`);
       }
-      const m = await team.gateway.submit({ replyTo: a.reply_to ?? null, agentId: agent.id, personaId: p.id, kind: a.kind, text: a.text, decisionId: a.decision_id ?? null, taskId: a.task_id ?? null, channelId: a.channel_id ?? null, attachment: a.attachment ?? null });
+      const m = await team.gateway.submit({ replyTo: a.reply_to ?? null, agentId: agent.id, personaId: p.id, kind: a.kind, text: a.text, decisionId: a.decision_id ?? null, taskId: a.task_id ?? null, channelId: a.channel_id ?? null, attachment: a.attachment ?? null, replyToExternal: a.reply_to_external ?? null });
       if (m.status === 'blocked') return { not_sent: true, blocked_by_policy: m.violations, next: 'Убери нарушения и отправь заново.' };
       return { message_id: m.id, status: m.status, next: m.status === 'sent' ? 'Отправлено. Заверши ход, ответ придёт отдельно.' : m.status === 'pending_contact' ? 'Владелец ещё не утвердил твой контакт с этим человеком. Сообщение ждёт. Заверши ход.' : m.attachment ? 'Сообщение с файлом ждёт одобрения владельца: файл уйдёт только после того, как он его увидит. Не меняй файл до отправки. Заверши ход.' : 'Сообщение ждёт одобрения владельца. Заверши ход.' };
     },
