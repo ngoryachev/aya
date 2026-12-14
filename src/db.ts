@@ -252,6 +252,13 @@ const MIGRATIONS: string[] = [
   ALTER TABLE tasks ADD COLUMN review_pr INTEGER;
   ALTER TABLE tasks ADD COLUMN review_outcome TEXT;
   `,
+  // an alarm: at its minute a sound plays on the owner's computer, with no turn of the agent
+  `
+  CREATE TABLE alarms (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, agent_id TEXT NOT NULL, at TEXT NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL DEFAULT '',
+    sound TEXT NOT NULL, seconds INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, rang_at TEXT);
+  CREATE INDEX alarms_due ON alarms(status, at);
+  `,
 ];
 /** The migration that moved read results out of `messages`: the database is copied aside before it runs. */
 const CONSOLE_MIGRATION = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE read_bodies')) + 1;

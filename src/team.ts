@@ -8,6 +8,7 @@ import { Decisions } from './decisions.js';
 import { Gateway } from './gateway.js';
 import { ExecutorSync, type Executor } from './executor.js';
 import { Schedules } from './schedules.js';
+import { Alarms } from './alarms.js';
 import { KnowledgeBase } from './knowledge.js';
 import { Goals } from './goals.js';
 
@@ -46,6 +47,7 @@ export class Team {
   readonly gateway: Gateway;
   readonly exec: ExecutorSync;
   readonly schedules: Schedules;
+  readonly alarms: Alarms;
   readonly knowledge: KnowledgeBase;
   readonly goals: Goals;
   readonly auditRate: number;
@@ -61,6 +63,7 @@ export class Team {
     this.gateway = new Gateway(this);
     this.exec = new ExecutorSync(this, opts.executors ?? {});
     this.schedules = new Schedules(this);
+    this.alarms = new Alarms(this);
     this.knowledge = new KnowledgeBase(this);
     this.goals = new Goals(this);
   }

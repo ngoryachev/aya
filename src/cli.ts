@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import os from 'node:os';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
 import { serve } from '@hono/node-server';
 import { Db } from './db.js';
 import { Team } from './team.js';
@@ -79,6 +80,18 @@ async function main() {
   const ownerTimer = setInterval(() => { void team.gateway.pollOwner().catch((e) => console.warn(`[aya] owner slack poll failed: ${e instanceof Error ? e.message : String(e)}`)); }, Number(process.env.AYA_REPLY_POLL_MS ?? 120_000));
   ownerTimer.unref();
   team.schedules.start();
+  // alarms: a sound on the owner's computer at a minute, played by an outside command (AYA_ALARM_COMMAND) that gets
+  // {"op":"ring","sound","seconds","title","text"} on stdin; the sounds are files in AYA_SOUNDS_DIR (<home>/sounds)
+  const alarmCmd = process.env.AYA_ALARM_COMMAND?.trim();
+  if (alarmCmd) {
+    team.alarms.dir = process.env.AYA_SOUNDS_DIR?.trim() || path.join(home, 'sounds');
+    team.alarms.ringer = (r) => new Promise<void>((resolve, reject) => {
+      const child = execFile(alarmCmd, [], { timeout: (r.seconds + 30) * 1000 }, (err, _out, stderr) => (err ? reject(new Error((stderr || err.message).trim().slice(0, 300))) : resolve()));
+      child.stdin?.end(JSON.stringify({ op: 'ring', ...r }));
+    });
+    team.alarms.start();
+    console.log(`[aya] alarms: on (${team.alarms.sounds().length} sounds)`);
+  }
   // what the owner taught one team is taken out for every team
   team.knowledge.start(Number(process.env.AYA_LEARN_MS ?? 3_600_000));
   // old rows go to archive.db next to the database: now, in portions, and then once a day

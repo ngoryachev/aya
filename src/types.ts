@@ -313,6 +313,20 @@ export interface TrackerIssue {
 }
 
 /** An assignment an agent gets by the clock: every N minutes, or at a time of day on the given days of the week (1 Monday … 7 Sunday). */
+/** A sound on the owner's computer at a minute: for a call that starts, say. It rings by itself, with no turn of the agent. */
+export interface Alarm {
+  id: string; projectId: string; agentId: string;
+  /** ISO time it rings at. */
+  at: string;
+  title: string; text: string;
+  /** The file name in the sounds folder. */
+  sound: string;
+  seconds: number;
+  /** set: waits; rang: played; missed: its minute passed while the service was down; cancelled; failed: the sound could not be played. */
+  status: 'set' | 'rang' | 'missed' | 'cancelled' | 'failed';
+  createdAt: string; rangAt: string | null;
+}
+
 export interface Schedule {
   id: string; projectId: string; agentId: string; title: string; text: string;
   at: string | null; days: number[] | null; everyMinutes: number | null;
