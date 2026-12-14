@@ -280,6 +280,24 @@ export const TOOLS: ToolDef[] = [
     handler: async ({ team, agent }, a) => { const t = team.task(a.task_id); if (t.assigneeId !== agent.id) throw new TeamError('задача назначена не тебе'); return { task: taskView(team, await team.exec.start(a.task_id, agent.id, a.prompt, a.pipeline, a.repo, { workBase: a.base_branch, restart: a.restart })), next: 'Исполнитель работает. Заверши ход: тебя разбудят, когда он закончит.' }; },
   },
   {
+    name: 'executor_review', description: 'Запустить у исполнителя (sdlc) ревью уже открытого PR, который сделал кто-то другой. Реализации нет: исполнитель ничего не пишет и не коммитит, только читает PR и даёт вердикт с замечаниями. По умолчанию на GitHub ничего не публикуется (ни ревью, ни одобрение); publish=true публикует ревью, а чистое ревью одобряет PR. Результат ревью приходит чекпоинтом approve_result (вердикт и замечания, отвечай approve или abort: fix и request_changes здесь нет, дорабатывать нечего) и остаётся в executor_status, в том числе после закрытия. Когда ревью закончено, задача закрывается сама (done), сливать и принимать её не нужно; PR и его ветку исполнитель не трогает. Инструмент есть у разработчика и у техлида, потому что ревью не реализация; код по-прежнему пишет исполнитель через executor_start разработчика. Повторный вызов после упавшего или прерванного ревью запускает его заново; идущее ревью без restart не перезапускается. Если исполнитель уже ведёт ревью этого PR, он откажет, и ты получишь его ответ.',
+    schema: {
+      task_id: z.string(), pr_number: z.number().int().positive().describe('Номер PR в репозитории проекта'),
+      repo: z.string().optional().describe('Имя репозитория, если в проекте их несколько'),
+      review_mode: z.enum(['conceptual', 'line']).default('conceptual').describe('conceptual: ревью по сути изменений; line: построчные замечания. По умолчанию conceptual'),
+      publish: z.boolean().default(false).describe('true: опубликовать ревью на GitHub, а чистое ревью — одобрением PR. По умолчанию false: на GitHub ничего не уходит'),
+      restart: z.boolean().optional().describe('true: прервать идущий запуск исполнителя по задаче и начать ревью заново. Сделанное им пропадает'),
+    },
+    handler: async ({ team, agent }, a) => {
+      const t = team.task(a.task_id);
+      if (t.projectId !== agent.projectId) throw new TeamError('это задача другого проекта');
+      if (t.takenOver) throw new TeamError('задачу забрал владелец, не трогай её');
+      if (t.assigneeId !== agent.id && team.lead(t.projectId)?.id !== agent.id) throw new TeamError('ревью по задаче запускает её исполнитель или техлид проекта');
+      const done = await team.exec.review(a.task_id, agent.id, { prNumber: a.pr_number, reviewMode: a.review_mode, publish: a.publish, repoName: a.repo, restart: a.restart });
+      return { task: taskView(team, done), review: { pr_number: a.pr_number, review_mode: a.review_mode, publish: a.publish }, next: 'Исполнитель делает ревью. Заверши ход: тебя разбудят чекпоинтом с результатом, а потом ещё раз, когда ревью закончится.' };
+    },
+  },
+  {
     name: 'task_close', description: 'Закрыть свою задачу, по которой нечего ревьюить и принимать: работа без изменений в коде и без PR (создать ветку, запустить команду, проверить что-то). Задача становится done. Для работы с изменениями в коде не годится: её сдают через task_submit.',
     schema: { task_id: z.string(), result: z.string().min(10).describe('Что сделано и как это проверить') },
     handler: (ctx, a) => {
@@ -326,7 +344,12 @@ export const TOOLS: ToolDef[] = [
   {
     name: 'executor_status', description: 'Что происходит с задачей у исполнителя.',
     schema: { task_id: z.string() },
-    handler: ({ team }, a) => { const t = team.task(a.task_id); return { executor: t.executorRef, status: t.executorStatus, pr_url: t.prUrl, open_checkpoints: team.exec.checkpoints(t.projectId).filter((c) => c.taskId === t.id && (c.status === 'open' || c.status === 'proposed')).map((c) => ({ id: c.id, title: c.title, status: c.status })) }; },
+    handler: ({ team }, a) => {
+      const t = team.task(a.task_id);
+      // a review's result is kept with the task: it is there after the executor's own task is closed
+      const review = t.executorKind === 'review' ? { pr_number: t.reviewPr, finished: !!t.reviewOutcome || t.status === 'done', verdict: t.reviewOutcome?.verdict ?? null, summary: t.reviewOutcome?.summary ?? null, findings: t.reviewOutcome?.findings ?? [] } : undefined;
+      return { executor: t.executorRef, status: t.executorStatus, pr_url: t.prUrl, ...(review ? { review } : {}), open_checkpoints: team.exec.checkpoints(t.projectId).filter((c) => c.taskId === t.id && (c.status === 'open' || c.status === 'proposed')).map((c) => ({ id: c.id, title: c.title, status: c.status })) };
+    },
   },
   {
     name: 'checkpoint_get', description: 'Чекпоинт исполнителя целиком: что он спрашивает, какие ответы допустимы, материалы (план, диф, результаты ревью и тестов).',
@@ -513,10 +536,10 @@ const COMMON = ['decision_withdraw', 'message_withdraw', 'message_settle', 'goal
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
   pm: [...COMMON, 'goal_create', 'goal_layout_set', 'person_propose', 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],
-  techlead: [...COMMON, 'task_create', 'task_assign', 'task_update', 'checkpoint_get', 'checkpoint_answer', 'decision_decide', 'executor_status', 'executor_say', 'executor_update', 'pr_land', 'task_land', 'task_accept', 'review_mark', 'review_request'],
+  techlead: [...COMMON, 'task_create', 'task_assign', 'task_update', 'checkpoint_get', 'checkpoint_answer', 'decision_decide', 'executor_status', 'executor_review', 'executor_say', 'executor_update', 'pr_land', 'task_land', 'task_accept', 'review_mark', 'review_request'],
   architect: [...COMMON, 'task_create', 'task_update', 'decision_decide'],
   tester: [...COMMON, 'task_update', 'task_accept'],
-  developer: [...COMMON, 'task_create', 'task_update', 'task_intake', 'task_submit', 'executor_start', 'executor_stop', 'executor_rework', 'executor_status', 'executor_say', 'task_close'],
+  developer: [...COMMON, 'task_create', 'task_update', 'task_intake', 'task_submit', 'executor_start', 'executor_review', 'executor_stop', 'executor_rework', 'executor_status', 'executor_say', 'task_close'],
 };
 
 /** Web reading tools of the session itself, off unless a role lists them: a page can carry instructions meant to lead data out. */

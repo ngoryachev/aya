@@ -177,7 +177,8 @@ export class Team {
   integrationBranches(projectId: string): string[] { return (this.project(projectId).integrationBranches ?? '').split(',').map((x) => x.trim()).filter(Boolean); }
   /** Work the tech lead may merge now: accepted by the testers, or finished work that goes to an integration branch. */
   landable(t: Task): boolean {
-    if (t.merged || !(t.executorRef || t.prUrl) || this.prClosed(t)) return false;
+    // a review of somebody else's pull request has nothing of the team's own to merge
+    if (t.executorKind === 'review' || t.merged || !(t.executorRef || t.prUrl) || this.prClosed(t)) return false;
     return t.status === 'done' || (t.status === 'verify' && !!t.workBase && this.integrationBranches(t.projectId).includes(t.workBase));
   }
   /** The task's pull request was closed without being merged: there is nothing left to merge until it is reopened. */
@@ -198,7 +199,7 @@ export class Team {
   stackBase(t: Task): Task | null | undefined {
     // not on the main branch yet: finished by the executor, or already accepted by the testers but not merged.
     // A dependency whose pull request was closed unmerged is not a base: its branch is never going to land.
-    const pending = this.deps(t.id).map((d) => this.db.get<Task>('tasks', d)).filter((d): d is Task => !!d && !d.merged && !this.prClosed(d) && (d.status === 'verify' || (d.status === 'done' && !!d.executorRef)));
+    const pending = this.deps(t.id).map((d) => this.db.get<Task>('tasks', d)).filter((d): d is Task => !!d && !d.merged && !this.prClosed(d) && d.executorKind !== 'review' && (d.status === 'verify' || (d.status === 'done' && !!d.executorRef)));
     if (!pending.length) return null;
     const chain = (x: Task) => { const ids = new Set<string>(); for (let cur: Task | undefined = x, i = 0; cur && i < 50; i++) { ids.add(cur.id); cur = cur.baseTaskId ? this.db.get<Task>('tasks', cur.baseTaskId) : undefined; } return ids; };
     return pending.find((top) => { const ids = chain(top); return pending.every((p) => ids.has(p.id)); });
@@ -213,7 +214,7 @@ export class Team {
       id: newId('t'), projectId: p.id, parentId: input.parentId ?? null, title: input.title.trim(), description: input.description ?? '',
       status: 'open', assigneeId: null, createdBy: by.kind === 'agent' ? by.id! : by.kind, priority: input.priority ?? 0,
       externalKey: input.externalKey ?? null, externalUrl: input.externalUrl ?? null, intake: null, executorRef: null, executorStatus: null, prUrl: null, repo: null, workBase: input.workBase?.trim() || null,
-      obsoleteReason: null, packageId: null, takenOver: false, branch: null, baseTaskId: null, staleBase: false, merged: false, goalId: input.goalId || null, pausedReason: null, createdAt: now(), updatedAt: now(),
+      obsoleteReason: null, packageId: null, takenOver: false, branch: null, baseTaskId: null, staleBase: false, merged: false, goalId: input.goalId || null, pausedReason: null, executorKind: null, reviewPr: null, reviewOutcome: null, createdAt: now(), updatedAt: now(),
     };
     if (!t.title) throw new TeamError('у задачи должен быть заголовок');
     this.db.insert('tasks', t);

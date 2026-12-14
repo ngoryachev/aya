@@ -246,6 +246,12 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE personas ADD COLUMN handoff INTEGER NOT NULL DEFAULT 0;
   `,
+  // a task may be a review of somebody else's pull request: no work of the team's own, nothing to land; what the review found is kept
+  `
+  ALTER TABLE tasks ADD COLUMN executor_kind TEXT;
+  ALTER TABLE tasks ADD COLUMN review_pr INTEGER;
+  ALTER TABLE tasks ADD COLUMN review_outcome TEXT;
+  `,
 ];
 /** The migration that moved read results out of `messages`: the database is copied aside before it runs. */
 const CONSOLE_MIGRATION = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE read_bodies')) + 1;
@@ -255,7 +261,7 @@ export const SCHEMA_STEPS: readonly string[] = MIGRATIONS;
 /** Columns stored as JSON text / as 0-1 integers, per table. Everything else is passed through. */
 const JSON_COLS: Record<string, string[]> = {
   personas: ['classes_required', 'classes_advisory', 'substitute_classes'],
-  roles: ['tools', 'can_decide', 'mcp'], agents: ['mcp'], projects: ['policy', 'repos', 'telegram'], tasks: ['intake'],
+  roles: ['tools', 'can_decide', 'mcp'], agents: ['mcp'], projects: ['policy', 'repos', 'telegram'], tasks: ['intake', 'review_outcome'],
   decisions: ['options', 'proposed_decider', 'decider', 'reinforcement'],
   messages: ['violations', 'action', 'attachment'], checkpoints: ['payload', 'allowed', 'response'],
   packages: ['task_ids'], wakeups: ['payload'], tracker_issues: ['comments'], events: ['payload'], schedules: ['days'], goals: ['layout'],
