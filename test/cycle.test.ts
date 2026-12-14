@@ -9,7 +9,7 @@ import { pickReview, type OwnerMessage } from '../src/gateway.js';
 import { parseSearch } from '../src/connector.js';
 import { intoHours, nextRun } from '../src/schedules.js';
 import { createPersona, createProject, personaFromProposal } from '../src/seed.js';
-import type { Project, Persona, Decision, Message } from '../src/types.js';
+import type { Project, Persona, Decision, Message, Wakeup } from '../src/types.js';
 
 type Ctx = ReturnType<typeof makeTeam>;
 let c: Ctx; let project: Project; let expert: Persona; let qa: Persona;
@@ -783,6 +783,46 @@ describe('gateway', () => {
     expect(got).toMatchObject({ kind: 'thread_reply', personaId: kris.id, author: 'Кристина', draftText: 'Так, сливайте', agentId: pm.id });
     expect(woken).toContain('message_reply');
     expect(await c.team.gateway.pollReplies()).toBe(0);   // answered: not asked about again until the team writes there
+  });
+
+  it('a person doing handed-over work is heard to the end, and the agent is woken once they fall quiet', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!; const woken: { reason: string; payload: Record<string, unknown> }[] = [];
+    c.runner.scripts.pm = async (w) => { woken.push({ reason: w.reason, payload: w.payload }); };
+    let chat: { threadId: string; ts: string; author: string; authorId?: string; text: string; fromSender?: boolean }[] = [];
+    c.team.gateway.channels.set('telegram', { name: 'telegram', asOwner: true, send: async () => ({ externalId: '10', threadId: '7000001' }),
+      replies: async (threads) => chat.filter((r) => threads.some((t) => t.threadId === r.threadId && Number(r.ts) > Number(t.after))) });
+    const bot = createPersona(c.team, { name: 'Робокоп', title: 'Агент на Маке', channel: 'telegram', address: '7000001', handoff: true });
+    c.team.gateway.setContact(pm.id, bot.id, 'approved');
+    const m = await c.team.gateway.submit({ agentId: pm.id, personaId: bot.id, kind: 'question', text: 'Проверь APP-1 на Маке и почини, что найдёшь.' });
+    await c.team.gateway.approve(m.id);
+    const say = (ts: string, text: string) => { chat = [...chat, { threadId: '7000001', ts, author: 'Robocop', authorId: '7000001', text }]; };
+
+    say('11', 'Начал, собираю.');
+    expect(await c.team.gateway.pollReplies()).toBe(1);
+    say('12', 'Тесты прошли, открыл PR.');
+    expect(await c.team.gateway.pollReplies()).toBe(1);   // still heard after the first answer
+    await c.runtime.settle();
+    expect(woken.filter((w) => w.reason === 'message_reply' || w.reason === 'handoff_pause')).toEqual([]);   // not woken at every message
+
+    const later = Date.now() + c.team.gateway.handoffQuietMs + 1000;
+    expect(c.team.gateway.handoffPauses(later)).toBe(1);
+    expect(c.team.gateway.handoffPauses(later)).toBe(0);   // passed on once
+    await c.runtime.settle();
+    const got = woken.filter((w) => w.reason === 'handoff_pause');
+    expect(got).toHaveLength(1);
+    expect((got[0]!.payload.messageIds as string[]).map((id) => c.team.gateway.message(id).draftText)).toEqual(['Начал, собираю.', 'Тесты прошли, открыл PR.']);
+    const text = c.runtime.wakePrompt(c.db.all<Wakeup>('wakeups', "reason = 'handoff_pause'")[0]!);
+    expect(text).toMatch(/Робокоп — внешний исполнитель/);
+    expect(text).toMatch(/Начал, собираю\.[\s\S]*Тесты прошли, открыл PR\./);
+
+    say('13', 'Вопрос: сливать в develop?');
+    expect(await c.team.gateway.pollReplies()).toBe(1);
+    expect(c.team.gateway.handoffPauses(Date.now() + 1000)).toBe(0);   // not quiet long enough yet
+    expect(c.team.gateway.handoffPauses(Date.now() + c.team.gateway.handoffQuietMs + 1000)).toBe(1);
+    await c.runtime.settle();
+    const second = woken.filter((w) => w.reason === 'handoff_pause')[1]!;
+    expect((second.payload.messageIds as string[]).map((id) => c.team.gateway.message(id).draftText)).toEqual(['Вопрос: сливать в develop?']);
   });
 
   it('reads the messages of a Slack thread as the connector prints them', async () => {

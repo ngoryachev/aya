@@ -59,6 +59,7 @@ export const TOOLS: ToolDef[] = [
       personas: team.personas().map((p) => ({
         name: p.name, title: p.title, expertise: p.expertise, is_owner: p.isOwner || undefined, answer_binding_for: p.classesRequired, advice_for: p.classesAdvisory,
         expected_reply_hours: p.responseHours, contact_with_you: p.isOwner ? 'через решения' : team.gateway.contact(agent.id, p.id)?.status ?? 'не запрошен', ai_stand_in: p.substituteOn || undefined,
+        handoff: p.handoff ? 'внешний исполнитель: переданную задачу делает сам целиком; ты её не дублируешь, а следишь по трекеру и PR. Его сообщения приходят тебе пачкой, когда он затихает' : undefined,
       })),
     }),
   },

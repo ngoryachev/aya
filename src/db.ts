@@ -242,6 +242,10 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE messages ADD COLUMN reply_to_external TEXT;
   `,
+  // a person the team hands whole work to: their messages are passed on together once they fall quiet
+  `
+  ALTER TABLE personas ADD COLUMN handoff INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 /** The migration that moved read results out of `messages`: the database is copied aside before it runs. */
 const CONSOLE_MIGRATION = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE read_bodies')) + 1;
@@ -257,7 +261,7 @@ const JSON_COLS: Record<string, string[]> = {
   packages: ['task_ids'], wakeups: ['payload'], tracker_issues: ['comments'], events: ['payload'], schedules: ['days'], goals: ['layout'],
 };
 const BOOL_COLS: Record<string, string[]> = {
-  personas: ['substitute_on', 'is_owner'], projects: ['isolated', 'watch_owner_slack'], tasks: ['taken_over', 'stale_base', 'merged'],
+  personas: ['substitute_on', 'is_owner', 'handoff'], projects: ['isolated', 'watch_owner_slack'], tasks: ['taken_over', 'stale_base', 'merged'],
   decisions: ['reversible', 'proposed_pivotal', 'pivotal', 'by_substitute', 'needs_review', 'reviewed'],
   messages: ['edited', 'truncated'], style_lessons: ['active'], approval_rules: ['require_approval'], schedules: ['enabled'],
 };
