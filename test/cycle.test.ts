@@ -541,6 +541,14 @@ describe('gateway', () => {
     expect(back).toMatchObject({ direction: 'in', personaId: olya.id });
     const again = await c.team.gateway.submit({ agentId: pm.id, personaId: olya.id, kind: 'question', text: 'Спасибо!', replyTo: back.id, channelId: 'C0PODCHAN1' });
     expect(again).toMatchObject({ threadId: 'C0PODCHAN1:400.000001', action: null });
+    // someone else writing under it is not her: the word is theirs, and the agent is told so
+    const other = c.team.gateway.receive({ threadId: 'C0PODCHAN1:400.000001', text: 'Это не приоритет, позже.', externalId: '400.000009', author: 'Дима', authorId: 'U0DIMA0001' });
+    expect(other).toMatchObject({ personaId: null, author: 'Дима' });
+    const own = c.team.gateway.receive({ threadId: 'C0PODCHAN1:400.000001', text: 'Это я, Оля.', externalId: '400.000010', author: 'Olha', authorId: 'U0OLYA0001' });
+    expect(own).toMatchObject({ personaId: olya.id });
+    const w = c.db.all<Wakeup>('wakeups', "reason = 'message_reply'").find((x) => (x.payload as { messageId: string }).messageId === other.id)!;
+    const text = c.runtime.wakePrompt(w);
+    expect(text).toContain('написал не Оля, а Дима'); expect(text).toContain('Не приписывай эти слова Оля');
   });
 
   it('stops secrets and code at the border', async () => {

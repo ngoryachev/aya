@@ -762,7 +762,9 @@ export class Gateway {
     const origin = input.replyTo ? this.message(input.replyTo) : team.db.one<Message>('messages', "thread_id = ? AND direction = 'out' ORDER BY created_at DESC", input.threadId ?? '');
     // a person's own conversation, or a thread of a channel the team answered in, where anyone may write back
     if (!origin || (!origin.personaId && origin.kind !== 'thread_reply')) throw new TeamError('не нашёл, на какое сообщение это ответ', 404);
-    const persona = origin.personaId ? team.persona(origin.personaId)
+    const addressee = origin.personaId ? team.persona(origin.personaId) : null;
+    // under a message in a channel anyone may answer: the word is the writer's, not the addressee's
+    const persona = addressee && (!input.authorId || addressee.address === input.authorId) ? addressee
       : input.authorId ? team.db.one<Persona>('personas', 'channel = ? AND address = ?', origin.channel, input.authorId) ?? null : null;
     const author = persona?.name ?? (input.author?.trim() || 'участник треда');
     const m: Message = {

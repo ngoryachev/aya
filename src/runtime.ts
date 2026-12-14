@@ -260,6 +260,13 @@ export class Runtime {
           const who = m.author ?? (m.personaId ? team.persona(m.personaId).name : 'участник треда');
           return `В треде канала ${channel}, где ты отвечал, написал ${who}${m.taskId ? ` (задача ${m.taskId})` : ''}. Ответить в этом же треде можно через thread_reply: channel_id ${channel}, thread_ts ${ts}.\n\n${external(who, m.draftText)}`;
         }
+        if (!m.personaId) {
+          // someone else answered under a message to a person in a channel: not the addressee's word
+          const origin = team.db.one<Message>('messages', "thread_id = ? AND direction = 'out' AND persona_id IS NOT NULL ORDER BY created_at DESC", m.threadId ?? '');
+          const to = origin?.personaId ? team.persona(origin.personaId).name : 'адресат';
+          const [channel, ts] = (m.threadId ?? '').split(':');
+          return `В треде твоего сообщения для ${to} в канале ${channel} написал не ${to}, а ${m.author ?? 'другой участник'}${m.taskId ? ` (задача ${m.taskId})` : ''}. Не приписывай эти слова ${to}. Идентификатор сообщения: ${m.id}. Ответить в этом треде можно через thread_reply: channel_id ${channel}, thread_ts ${ts}.\n\n${external(m.author ?? 'участник треда', m.draftText)}`;
+        }
         const per = team.persona(m.personaId!);
         return `Пришёл ответ от ${per.name}${m.decisionId ? ` по решению ${m.decisionId}` : ''}${m.taskId ? ` (задача ${m.taskId})` : ''}. Идентификатор сообщения: ${m.id} (чтобы ответить в том же треде, укажи его в reply_to).\n\n${external(per.name, m.draftText)}${m.decisionId && team.decisions.get(m.decisionId).status === 'awaiting' ? '\n\nОднозначного выбора варианта в ответе нет. Задай уточняющий вопрос (message_send) или дождись владельца.' : ''}${waitingTo(team, m.agentId!, m.personaId!)}`;
       }
