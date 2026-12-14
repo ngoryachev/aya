@@ -10,6 +10,7 @@ import { parseSearch } from '../src/connector.js';
 import { intoHours, nextRun } from '../src/schedules.js';
 import { createPersona, createProject, personaFromProposal } from '../src/seed.js';
 import type { Project, Persona, Decision, Message, Wakeup } from '../src/types.js';
+import { newId, now } from '../src/db.js';
 
 type Ctx = ReturnType<typeof makeTeam>;
 let c: Ctx; let project: Project; let expert: Persona; let qa: Persona;
@@ -498,6 +499,26 @@ describe('gateway', () => {
     const [one, two] = await Promise.allSettled([c.team.gateway.approve(m.id, { text: 'Да, клиент работает как задумано.' }), c.team.gateway.approve(m.id, { text: 'Да, клиент работает как задумано.' })]);
     expect(one.status).toBe('fulfilled'); expect(two).toMatchObject({ status: 'rejected' });
     expect(sent).toEqual([{ to: 'C0PODCHAN1', text: 'Да, клиент работает как задумано.', threadId: 'C0PODCHAN1:300.000001' }]);   // the owner's edit goes out, once
+  });
+
+  it('puts a reaction on a Slack message it knows, or on one in an open channel, after the owner lets it', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!; const reactions: unknown[][] = [];
+    c.team.gateway.channels.set('slack', { name: 'slack', send: async (m) => ({ externalId: '1', threadId: m.threadId ?? '' }), replies: async () => [], react: async (...a) => { reactions.push(a); } });
+    const incoming = { id: newId('m'), projectId: project.id, direction: 'in' as const, channel: 'slack', agentId: pm.id, personaId: null, kind: 'question' as const, threadId: 'C0POD00001:700.000001', decisionId: null, taskId: null, draftText: 'не приоритет, возьму после', finalText: null, status: 'received' as const, edited: false, violations: [], externalId: '700.000005', rejectReason: null, action: null, createdAt: now(), sentAt: null };
+    c.db.insert('messages', incoming);
+    const tool = (args: object) => callTool(toolsFor('pm', []).find((t) => t.name === 'slack_react')!, { team: c.team, agent: pm }, args);
+    const r = JSON.parse((await tool({ message_id: incoming.id, emoji: ':ok_hand:' })).text);
+    expect(r.status).toBe('pending_approval');
+    expect(reactions).toEqual([]);
+    await c.team.gateway.approve(r.message_id);
+    expect(reactions).toEqual([['C0POD00001', '700.000005', 'ok_hand']]);
+    expect(c.team.gateway.message(r.message_id).status).toBe('sent');
+    // by channel and ts only in a channel the owner opened
+    expect((await tool({ channel_id: 'C0OTHER999', ts: '700.000006', emoji: 'eyes' })).text).toMatch(/не открыл|не отвечает/);
+    c.db.update('projects', project.id, { writeChannels: 'C0POD00001' });
+    expect(JSON.parse((await tool({ channel_id: 'C0POD00001', ts: '700.000006', emoji: 'eyes' })).text).status).toBe('pending_approval');
+    expect((await tool({ message_id: incoming.id, emoji: 'not an emoji!' })).isError).toBe(true);
   });
 
   it('writes to a person in a channel the owner opened, mentioning them, and hears the answer from that thread', async () => {

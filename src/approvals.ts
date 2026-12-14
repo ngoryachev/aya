@@ -22,6 +22,7 @@ function whereTo(team: Team, m: Message): string {
   if (a?.type === 'tracker_update') return `трекер ${a.key}`;
   if (a?.type === 'review_mark' || a?.type === 'review_request') return 'канал ревью';
   if (a?.type === 'thread_reply') return `${who ?? 'тред'} (ответ в треде канала)`;
+  if (a?.type === 'reaction') return `реакция в Slack на сообщение (канал ${a.conversation})`;
   if (a?.type === 'channel_post') return `${who ?? 'канал'} (в канале, с упоминанием)`;
   return who ? `${who}${m.channel ? ` (${m.channel})` : ''}` : m.channel;
 }

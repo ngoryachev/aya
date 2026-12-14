@@ -225,7 +225,7 @@ export interface Decision {
 }
 
 /** `read` is a request to read the outside world (the owner's Slack): the same door as writing, its own approval rule. */
-export type MessageKind = 'decision_package' | 'question' | 'status' | 'qa_handoff' | 'tracker' | 'tracker_status' | 'read' | 'review_mark' | 'review_request' | 'thread_reply';
+export type MessageKind = 'decision_package' | 'question' | 'status' | 'qa_handoff' | 'tracker' | 'tracker_status' | 'read' | 'review_mark' | 'review_request' | 'thread_reply' | 'reaction';
 export type MessageStatus = 'pending_contact' | 'pending_approval' | 'sent' | 'blocked' | 'rejected' | 'received';
 export interface Message {
   id: string; projectId: string; direction: 'out' | 'in'; channel: string;
@@ -241,6 +241,8 @@ export interface Message {
     | { type: 'review_request'; conversation: string; prUrl: string }
     /** an answer in a thread of one of the team's chat channels, in the owner's name */
     | { type: 'thread_reply'; conversation: string; ts: string }
+    /** an emoji reaction on a message in Slack, in the owner's name */
+    | { type: 'reaction'; conversation: string; ts: string; emoji: string }
     /** a message to a person in one of the team's chat channels, mentioning them, instead of a direct message */
     | { type: 'channel_post'; conversation: string } | null;
   createdAt: string; sentAt: string | null;
