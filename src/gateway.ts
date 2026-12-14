@@ -164,6 +164,8 @@ export class Gateway {
   substitute: ((persona: Persona, text: string, decision: Decision) => Promise<string>) | null = null;
   /** Reads the outside world on the agents' behalf. Set where the service is assembled; without it reading is refused. */
   reader: Reader | null = null;
+  /** How long a person the team handed work to must stay quiet before what they wrote goes to the agent. */
+  handoffQuietMs = Number(process.env.AYA_HANDOFF_QUIET_MS ?? 30 * 60_000);
 
   constructor(private team: Team) {
     this.channels.set('mock', new MockChannel());
@@ -731,8 +733,38 @@ export class Gateway {
         team.emit({ type: 'decision.reply_unparsed', projectId: m.projectId, actor: SYSTEM, decisionId: d.id, summary: `Ответ ${persona.name} не содержит однозначного выбора варианта`, payload: { messageId: m.id } });
       }
     }
-    if (m.agentId) team.wake(m.agentId, 'message_reply', { messageId: m.id });
+    if (m.agentId && persona?.handoff && !input.bySubstitute) {
+      // someone doing handed-over work writes as they go: it is passed on together once they fall quiet (handoffPauses).
+      // What came from them before the card was marked so was passed on already, one message at a time.
+      const key = `handoff.${m.threadId}`;
+      if (team.db.setting(key) == null) {
+        const before = team.db.query<{ at: string | null }>("SELECT MAX(created_at) at FROM messages WHERE thread_id = ? AND direction = 'in' AND id != ?", m.threadId, m.id)[0]?.at;
+        team.db.setSetting(key, before ?? '');
+      }
+    } else if (m.agentId) team.wake(m.agentId, 'message_reply', { messageId: m.id });
     return m;
+  }
+
+  /**
+   * The people the team handed work to who have been quiet long enough since their last message: what they wrote since
+   * it was last passed on goes to the agent in one wake. Returns how many such wakes there were.
+   */
+  handoffPauses(nowMs = Date.now()): number {
+    const { team } = this; let woken = 0;
+    const since = new Date(nowMs - 14 * 86_400_000).toISOString();
+    const got = team.db.query<{ id: string }>("SELECT m.id FROM messages m JOIN personas p ON p.id = m.persona_id WHERE m.direction = 'in' AND p.handoff = 1 AND m.agent_id IS NOT NULL AND m.created_at > ? ORDER BY m.created_at", since)
+      .map((r) => this.message(r.id));
+    const byThread = new Map<string, Message[]>();
+    for (const m of got) byThread.set(m.threadId!, [...(byThread.get(m.threadId!) ?? []), m]);
+    for (const [threadId, list] of byThread) {
+      const key = `handoff.${threadId}`; const passed = team.db.setting(key) ?? '';
+      const fresh = list.filter((m) => m.createdAt > passed);
+      const last = fresh.at(-1);
+      if (!last || nowMs - Date.parse(last.createdAt) < this.handoffQuietMs) continue;
+      team.wake(last.agentId!, 'handoff_pause', { personaId: last.personaId, messageIds: fresh.map((m) => m.id) });
+      team.db.setSetting(key, last.createdAt); woken++;
+    }
+    return woken;
   }
 
   private polling = false;
@@ -794,7 +826,9 @@ export class Gateway {
         const threads = new Map<string, { after: string; known: Set<string> }>();
         for (const threadId of new Set(sent.map((m) => m.threadId!))) {
           const all = this.team.db.all<Message>('messages', 'thread_id = ? AND channel = ? ORDER BY created_at', threadId, name);
-          if (all[all.length - 1]!.direction !== 'out') continue;   // answered, and the team has not written since
+          // answered, and the team has not written since; someone doing handed-over work goes on writing, so they are still heard
+          const handoff = all.some((m) => m.personaId && this.team.db.get<Persona>('personas', m.personaId)?.handoff);
+          if (all[all.length - 1]!.direction !== 'out' && !handoff) continue;
           // the channel could not say which message the team's last sent one is (a file whose ts is unknown): nothing to
           // count answers from. Messages still waiting, turned down or blocked never had an id and do not count here.
           const lastSent = all.filter((m) => m.direction === 'out' && m.status === 'sent').at(-1);
@@ -814,6 +848,7 @@ export class Gateway {
           t.known.add(r.ts); this.receive({ threadId: r.threadId, text: r.text, externalId: r.ts, author: r.author, authorId: r.authorId }); got++;
         }
       }
+      this.handoffPauses();
     } finally { this.polling = false; }
     return got;
   }

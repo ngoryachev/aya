@@ -19,6 +19,11 @@ export interface Persona {
   classesRequired: DecisionClass[]; classesAdvisory: DecisionClass[];
   /** AI stand-in, switched on by the owner by hand, allowed for the listed classes only. */
   substituteOn: boolean; substituteClasses: DecisionClass[];
+  /**
+   * Someone the team hands whole work to, an outside bot say: what they write is collected, and the agent is woken
+   * once they fall quiet, with all of it, instead of at every message.
+   */
+  handoff: boolean;
   notes: string; isOwner: boolean; createdAt: string;
 }
 

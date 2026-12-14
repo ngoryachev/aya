@@ -26,7 +26,7 @@ export function createPersona(team: Team, input: Partial<Persona> & { name: stri
     id: newId('per'), name: input.name.trim(), title: input.title ?? '', expertise: input.expertise ?? '', channel: input.channel ?? 'mock', address: input.address ?? '',
     timezone: input.timezone ?? null, responseHours: input.responseHours ?? 24, contactLimitPerWeek: input.contactLimitPerWeek ?? null,
     classesRequired: (input.classesRequired ?? []) as DecisionClass[], classesAdvisory: (input.classesAdvisory ?? []) as DecisionClass[],
-    substituteOn: input.substituteOn ?? false, substituteClasses: (input.substituteClasses ?? []) as DecisionClass[], notes: input.notes ?? '', isOwner: input.isOwner ?? false, createdAt: now(),
+    substituteOn: input.substituteOn ?? false, substituteClasses: (input.substituteClasses ?? []) as DecisionClass[], handoff: input.handoff ?? false, notes: input.notes ?? '', isOwner: input.isOwner ?? false, createdAt: now(),
   };
   if (!p.name) throw new TeamError('у персоны должно быть имя');
   team.db.insert('personas', p);

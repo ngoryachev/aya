@@ -77,7 +77,7 @@ const roleBody = z.object({
 const personaBody = z.object({
   name: z.string().min(1), title: z.string().optional(), expertise: z.string().optional(), channel: z.string().optional(), address: z.string().optional(), timezone: z.string().nullable().optional(),
   responseHours: z.number().positive().optional(), contactLimitPerWeek: z.number().int().positive().nullable().optional(), classesRequired: z.array(klass).optional(), classesAdvisory: z.array(klass).optional(),
-  substituteOn: z.boolean().optional(), substituteClasses: z.array(klass).optional(), notes: z.string().optional(),
+  substituteOn: z.boolean().optional(), substituteClasses: z.array(klass).optional(), handoff: z.boolean().optional(), notes: z.string().optional(),
 });
 
 /** What a read brought back is raw Slack output, often tens of thousands of characters: the console shows its beginning, the full text stays with the agent. */

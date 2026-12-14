@@ -784,8 +784,8 @@ function ClassPicker({ value, onChange }) {
 }
 function PersonaForm({ p }) {
   const f = { name: useDraft(p?.name ?? ''), title: useDraft(p?.title ?? ''), expertise: useDraft(p?.expertise ?? ''), address: useDraft(p?.address ?? ''), hours: useDraft(String(p?.responseHours ?? 24)), limit: useDraft(p?.contactLimitPerWeek != null ? String(p.contactLimitPerWeek) : ''), notes: useDraft(p?.notes ?? '') };
-  const [req, setReq] = useState(p?.classesRequired ?? []); const [adv, setAdv] = useState(p?.classesAdvisory ?? []); const [subOn, setSubOn] = useState(!!p?.substituteOn); const [sub, setSub] = useState(p?.substituteClasses ?? []);
-  const body = () => ({ name: f.name.value, title: f.title.value, expertise: f.expertise.value, address: f.address.value, responseHours: Number(f.hours.value) || 24, contactLimitPerWeek: f.limit.value ? Number(f.limit.value) : null, notes: f.notes.value, classesRequired: req, classesAdvisory: adv, substituteOn: subOn, substituteClasses: sub });
+  const [req, setReq] = useState(p?.classesRequired ?? []); const [adv, setAdv] = useState(p?.classesAdvisory ?? []); const [subOn, setSubOn] = useState(!!p?.substituteOn); const [sub, setSub] = useState(p?.substituteClasses ?? []); const [handoff, setHandoff] = useState(!!p?.handoff);
+  const body = () => ({ name: f.name.value, title: f.title.value, expertise: f.expertise.value, address: f.address.value, responseHours: Number(f.hours.value) || 24, contactLimitPerWeek: f.limit.value ? Number(f.limit.value) : null, notes: f.notes.value, classesRequired: req, classesAdvisory: adv, substituteOn: subOn, substituteClasses: sub, handoff });
   return html`<div class="card"><div class="row"><div class="grow"><${Field} label="Имя"><${TextInput} wide draft=${f.name} /><//></div><div class="grow"><${Field} label="Должность"><${TextInput} wide draft=${f.title} /><//></div></div>
     <${Field} label="Экспертиза"><${TextArea} draft=${f.expertise} /><//>
     <div class="row"><${Field} label="Адрес в канале"><${TextInput} draft=${f.address} placeholder="@имя или #канал" /><//><${Field} label="Ждём ответа, часов"><${TextInput} draft=${f.hours} inputmode="numeric" /><//><${Field} label="Обращений в неделю"><${TextInput} draft=${f.limit} placeholder="без лимита" inputmode="numeric" /><//></div>
@@ -793,12 +793,13 @@ function PersonaForm({ p }) {
     <${Field} label="Заметки"><${TextArea} draft=${f.notes} placeholder="Как человек предпочитает общаться, что ему важно" /><//>
     <div style="margin-top:10px"><label class="inline"><input type="checkbox" checked=${subOn} onChange=${(e) => setSubOn(e.currentTarget.checked)} />ИИ-подмена включена (отвечает вместо человека, решения помечаются на пересмотр)</label></div>
     <${Field} label="Подмена вправе решать классы (только обратимые решения)"><${ClassPicker} value=${sub} onChange=${setSub} /><//>
+    <div style="margin-top:10px"><label class="inline"><input type="checkbox" checked=${handoff} onChange=${(e) => setHandoff(e.currentTarget.checked)} />Внешний исполнитель (бот): работу делает сам, его сообщения агент получает пачкой, когда он затих</label></div>
     <div class="row" style="margin-top:10px"><${Act} cls="primary" method=${p ? 'PATCH' : 'POST'} path=${p ? `/personas/${p.id}` : '/personas'} body=${body} ok=${p ? 'Сохранено' : 'Добавлено'}>${p ? 'Сохранить' : 'Добавить'}<//></div></div>`;
 }
 function PersonaCard({ p }) {
   const [open, setOpen] = useState(false);
   if (p.isOwner) return html`<b>${p.name}</b> <${Chip} cls="acc">владелец<//><div class="small muted">Вершина иерархии: классифицирует решения, утверждает контакты и сообщения, может вмешаться на любом шаге.</div>`;
-  return html`<details onToggle=${(e) => setOpen(e.currentTarget.open)} data-form=${open ? 'open' : null}><summary><b>${p.name}</b>${p.title ? ` · ${p.title}` : ''}${p.substituteOn ? html`<${Chip} cls="warn" style="margin-left:8px">ИИ-подмена<//>` : null}<span class="muted small">${p.expertise ? ` — ${p.expertise.slice(0, 90)}` : ''}</span></summary>${open ? html`<${PersonaForm} p=${p} />` : null}</details>`;
+  return html`<details onToggle=${(e) => setOpen(e.currentTarget.open)} data-form=${open ? 'open' : null}><summary><b>${p.name}</b>${p.title ? ` · ${p.title}` : ''}${p.substituteOn ? html`<${Chip} cls="warn" style="margin-left:8px">ИИ-подмена<//>` : null}${p.handoff ? html`<${Chip} style="margin-left:8px">исполнитель<//>` : null}<span class="muted small">${p.expertise ? ` — ${p.expertise.slice(0, 90)}` : ''}</span></summary>${open ? html`<${PersonaForm} p=${p} />` : null}</details>`;
 }
 
 // ------------------------------------------------------------------ style
