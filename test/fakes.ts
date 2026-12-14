@@ -2,21 +2,35 @@ import { Db } from '../src/db.js';
 import { Team } from '../src/team.js';
 import { Runtime, type AgentRunner, type RunResult, type RunSpec } from '../src/runtime.js';
 import { callTool } from '../src/tools.js';
-import type { CheckpointResponse, Executor, ExecutorCheckpoint, ExecutorState } from '../src/executor.js';
-import type { Wakeup } from '../src/types.js';
+import { ExecutorHttpError, type CheckpointResponse, type Executor, type ExecutorCheckpoint, type ExecutorState, type ReviewStart } from '../src/executor.js';
+import type { ReviewOutcome, Wakeup } from '../src/types.js';
 import { ensureBasics } from '../src/seed.js';
 
 /** An executor whose tasks stop at scripted checkpoints and finish when those are answered. */
 export class FakeExecutor implements Executor {
-  tasks = new Map<string, { prompt: string; title: string; baseBranch: string | null; reworks: string[]; status: string; prUrl: string | null; pending: ExecutorCheckpoint[]; answers: { ref: string; response: CheckpointResponse }[] }>();
+  tasks = new Map<string, { prompt: string; title: string; baseBranch: string | null; reworks: string[]; status: string; prUrl: string | null; pending: ExecutorCheckpoint[]; answers: { ref: string; response: CheckpointResponse }[];
+    /** A review of an existing pull request: its run status, its branch (the author's), what it found. */
+    review?: ReviewStart; runStatus?: string; branch?: string; outcome?: ReviewOutcome | null }>();
+  /** The repository a reviewed pull request lives in, and what every review finds. */
+  reviewRepo = 'https://github.com/acme/widgets';
+  reviewOutcome: ReviewOutcome = { verdict: 'request_changes', summary: 'Нужна проверка границ', findings: [{ severity: 'should_fix', file: 'src/widget.ts', line: 12, title: 'Нет проверки на пустой список', description: 'Пустой список падает с исключением' }] };
+  /** The next start is refused the way sdlc refuses a second review of the same pull request. */
+  refuseNextStart: { status: number; error: string } | null = null;
   /** Checkpoints every new task goes through, in order. */
   plan: Omit<ExecutorCheckpoint, 'ref'>[] = [{ kind: 'approve_plan', title: 'Утвердить план', summary: 'План готов', payload: { planMd: '1. сделать' }, allowed: ['approve', 'request_changes', 'abort'] }];
   private n = 0;
   /** The repository each run was started in. */
   repoPaths: string[] = [];
-  async start(input: { repoPath: string; title: string; prompt: string; baseBranch?: string | null; baseRemote?: string | null }) {
+  async start(input: { repoPath: string; title: string; prompt?: string; baseBranch?: string | null; baseRemote?: string | null; review?: ReviewStart }) {
+    if (this.refuseNextStart) { const r = this.refuseNextStart; this.refuseNextStart = null; throw new ExecutorHttpError(`sdlc POST /tasks: ${r.error}`, r.status, r.error); }
+    if (input.review) {
+      // the review runs, then stops at its checkpoint with the result; the pull request is the author's from the start
+      const ref = `x${++this.n}`; this.repoPaths.push(input.repoPath);
+      this.tasks.set(ref, { prompt: '', title: input.title, baseBranch: null, reworks: [], status: 'running', runStatus: 'running', prUrl: `${this.reviewRepo}/pull/${input.review.prNumber}`, branch: 'feature/author-branch', pending: [], answers: [], review: input.review, outcome: null });
+      return { ref };
+    }
     const ref = `x${++this.n}`; this.repoPaths.push(input.repoPath);
-    this.tasks.set(ref, { prompt: input.prompt, title: input.title, baseBranch: input.baseBranch ?? null, reworks: [], status: this.plan.length ? 'waiting_hil' : 'pr_open', prUrl: this.plan.length ? null : `https://example.test/pr/${this.n}`, pending: this.plan.map((c, i) => ({ ...c, ref: `${ref}-h${i}` })), answers: [] });
+    this.tasks.set(ref, { prompt: input.prompt ?? '', title: input.title, baseBranch: input.baseBranch ?? null, reworks: [], status: this.plan.length ? 'waiting_hil' : 'pr_open', prUrl: this.plan.length ? null : `https://example.test/pr/${this.n}`, pending: this.plan.map((c, i) => ({ ...c, ref: `${ref}-h${i}` })), answers: [] });
     return { ref };
   }
   aborted: string[] = [];
@@ -24,7 +38,20 @@ export class FakeExecutor implements Executor {
   async state(ref: string): Promise<ExecutorState> {
     const t = this.tasks.get(ref)!;
     const ok = t.status === 'pr_open'; const terminal = ok || t.status === 'failed' || t.status === 'aborted';
-    return { status: t.status, terminal, ok, prUrl: t.prUrl, url: null, branch: `aya/${ref}`, checkpoints: t.pending.slice(0, 1) };
+    return { status: t.status, terminal, ok, prUrl: t.prUrl, url: null, branch: t.branch ?? `aya/${ref}`, checkpoints: t.pending.slice(0, 1), ...(t.review ? { runStatus: t.runStatus ?? null, review: t.outcome ?? null } : {}) };
+  }
+  /** A review has run its review phase: the result waits at the approve_result checkpoint, as sdlc does with nothing published. */
+  reviewed(ref: string) {
+    const t = this.tasks.get(ref)!; t.outcome = this.reviewOutcome; t.status = 'pr_open'; t.runStatus = 'waiting_hil';
+    t.pending = [{ ref: `${ref}-r`, kind: 'approve_result', title: 'Результат ревью', summary: 'Ревью готово', payload: { review: this.reviewOutcome }, allowed: ['approve', 'request_changes', 'abort'] }];
+  }
+  closed: { ref: string; opts: { closePr: boolean; deleteBranch: boolean } }[] = [];
+  /** Closing fails with this, when set. */
+  closeFails: string | null = null;
+  async close(ref: string, opts: { closePr: boolean; deleteBranch: boolean }) {
+    this.closed.push({ ref, opts });
+    if (this.closeFails) throw new Error(this.closeFails);
+    this.tasks.get(ref)!.status = 'closed';
   }
   async rework(ref: string, text: string) { const t = this.tasks.get(ref)!; t.reworks.push(text); t.status = 'running'; t.prUrl = null; }
   /** The quota the executor reports; null: unknown. */
@@ -47,6 +74,7 @@ export class FakeExecutor implements Executor {
       if (response.decision === 'abort') { t.status = 'aborted'; t.pending = []; return; }
       if (response.decision === 'request_changes') return;   // the same checkpoint comes back
       t.pending.shift();
+      if (!t.pending.length && t.review) { t.status = 'pr_open'; t.runStatus = 'succeeded'; return; }
       if (!t.pending.length) { t.status = 'pr_open'; t.prUrl = `https://example.test/pr/${ref}`; }
       return;
     }

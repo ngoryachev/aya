@@ -5,11 +5,23 @@ import os from 'node:os';
 import path from 'node:path';
 import YAML from 'yaml';
 import { newId, now } from './db.js';
-import type { Checkpoint, Decider, Decision, DecisionClass, Task } from './types.js';
+import type { Checkpoint, Decider, Decision, DecisionClass, ReviewOutcome, Task } from './types.js';
 import { SYSTEM, TeamError, type Actor, type Team } from './team.js';
 
 export interface ExecutorCheckpoint { ref: string; kind: string; title: string; summary: string; payload: unknown; allowed: string[] }
-export interface ExecutorState { status: string; terminal: boolean; ok: boolean; prUrl: string | null; url: string | null; branch: string | null; checkpoints: ExecutorCheckpoint[] }
+export interface ExecutorState {
+  status: string; terminal: boolean; ok: boolean; prUrl: string | null; url: string | null; branch: string | null; checkpoints: ExecutorCheckpoint[];
+  /** The status of the executor's latest run, when it tells it: a task may already have its pull request while the run still goes on. */
+  runStatus?: string | null;
+  /** What the latest review phase found, when there was one. */
+  review?: ReviewOutcome | null;
+}
+/** A review of an existing pull request instead of work of the team's own: nothing is written, and with `publish` false nothing goes to GitHub. */
+export interface ReviewStart { prNumber: number; reviewMode: 'conceptual' | 'line'; publish: boolean }
+/** The executor refused a request: `status` is the HTTP status, `detail` the executor's own words. */
+export class ExecutorHttpError extends Error {
+  constructor(message: string, public status: number, public detail: string | null) { super(message); this.name = 'ExecutorHttpError'; }
+}
 export interface CheckpointResponse { decision: string; comment?: string; answers?: Record<string, string>; edited?: { prompt?: string; planMd?: string; title?: string } }
 
 /** Whatever actually does the coding work. sdlc today; the team layer only knows this interface. */
@@ -18,8 +30,10 @@ export interface Executor {
    * `baseBranch`: start the work from this branch instead of the repository's main one. `baseRemote` tells where it
    * lives: null for another task's local branch (stacked work), a remote name for the project's own long-running branch.
    */
-  start(input: { repoPath: string; title: string; prompt: string; pipeline?: string | null; baseBranch?: string | null; baseRemote?: string | null }): Promise<{ ref: string }>;
+  start(input: { repoPath: string; title: string; prompt?: string; pipeline?: string | null; baseBranch?: string | null; baseRemote?: string | null; review?: ReviewStart }): Promise<{ ref: string }>;
   state(ref: string): Promise<ExecutorState>;
+  /** Close the executor's task for good. `closePr` / `deleteBranch`: whether the pull request and the branch go with it. */
+  close?(ref: string, opts: { closePr: boolean; deleteBranch: boolean }): Promise<void>;
   answer(checkpointRef: string, response: CheckpointResponse): Promise<void>;
   /** Send finished work back to be changed, keeping what is already done. */
   rework(ref: string, text: string): Promise<void>;
@@ -42,6 +56,8 @@ export interface Executor {
 }
 
 interface SdlcTask { id: string; status: string; prUrl: string | null; branch: string | null }
+interface SdlcRun { status: string }
+interface SdlcPhaseRun { phaseName: string; structuredOutput: unknown | null }
 interface SdlcHil { id: string; kind: string; title: string; summary: string; payload: unknown; allowedDecisions: string[]; status: string }
 
 export class SdlcExecutor implements Executor {
@@ -62,11 +78,18 @@ export class SdlcExecutor implements Executor {
   private async call<T>(method: string, p: string, body?: unknown): Promise<T> {
     const r = await fetch(`${this.base}/api${p}`, { method, headers: { authorization: `Bearer ${this.token}`, 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(60_000) });
     const j = await r.json().catch(() => ({})) as { error?: string };
-    if (!r.ok) throw new Error(`sdlc ${method} ${p}: ${j.error ?? r.status}`);
+    if (!r.ok) throw new ExecutorHttpError(`sdlc ${method} ${p}: ${j.error ?? r.status}`, r.status, j.error ?? null);
     return j as T;
   }
 
-  async start(input: { repoPath: string; title: string; prompt: string; pipeline?: string | null; baseBranch?: string | null; baseRemote?: string | null }) {
+  async start(input: { repoPath: string; title: string; prompt?: string; pipeline?: string | null; baseBranch?: string | null; baseRemote?: string | null; review?: ReviewStart }) {
+    if (input.review) {
+      // a review of a pull request that is already there: no statement and no base. Without `publish` the run stops at the
+      // review's checkpoint and a clean review does not approve the pull request on its own
+      const { prNumber, reviewMode, publish } = input.review;
+      const t = await this.call<SdlcTask>('POST', '/tasks', { repoPath: input.repoPath, title: input.title, pipeline: 'review-pr', prNumber, reviewMode, postReview: publish, approveOnClean: publish, ...(publish ? {} : { stopAfter: 'approve_result' }), modelOverrides: this.model ? { '*': { model: this.model } } : undefined });
+      return { ref: t.id };
+    }
     // another task's branch is local: no remote in front of it; the project's own branch is on the remote
     const base = input.baseBranch ? { baseBranch: input.baseBranch, baseRemote: input.baseRemote ?? null } : {};
     const t = await this.call<SdlcTask>('POST', '/tasks', { repoPath: input.repoPath, prompt: input.prompt, title: input.title, pipeline: input.pipeline ?? undefined, ...base, modelOverrides: this.model ? { '*': { model: this.model } } : undefined });
@@ -74,12 +97,15 @@ export class SdlcExecutor implements Executor {
   }
 
   async state(ref: string): Promise<ExecutorState> {
-    const r = await this.call<{ task: SdlcTask; openHil: SdlcHil[] }>('GET', `/tasks/${ref}`);
+    const r = await this.call<{ task: SdlcTask; openHil: SdlcHil[]; run?: SdlcRun | null; phaseRuns?: SdlcPhaseRun[] }>('GET', `/tasks/${ref}`);
     const s = r.task.status;
     const ok = ['pr_open', 'succeeded', 'merged'].includes(s);
     const terminal = ok || ['failed', 'aborted', 'closed'].includes(s);
-    return { status: s, terminal, ok, prUrl: r.task.prUrl, branch: r.task.branch ?? null, url: `${this.base}/tasks/${ref}`, checkpoints: r.openHil.map((h) => ({ ref: h.id, kind: h.kind, title: h.title, summary: h.summary, payload: h.payload, allowed: h.allowedDecisions })) };
+    const review = [...(r.phaseRuns ?? [])].reverse().find((x) => x.phaseName === 'review' && x.structuredOutput)?.structuredOutput as ReviewOutcome | undefined;
+    return { status: s, terminal, ok, prUrl: r.task.prUrl, branch: r.task.branch ?? null, url: `${this.base}/tasks/${ref}`, checkpoints: r.openHil.map((h) => ({ ref: h.id, kind: h.kind, title: h.title, summary: h.summary, payload: h.payload, allowed: h.allowedDecisions })), runStatus: r.run?.status ?? null, review: review ?? null };
   }
+
+  async close(ref: string, opts: { closePr: boolean; deleteBranch: boolean }) { await this.call('POST', `/tasks/${ref}/close`, { closePr: opts.closePr, deleteBranch: opts.deleteBranch }); }
 
   /**
    * sdlc refuses a comment it has nowhere to deliver (skipping pull request comments, retrying a phase): the answer
@@ -119,6 +145,12 @@ const DECISION_LABELS: Record<string, string> = {
 const KIND_TITLES: Record<string, string> = {
   refine_prompt: 'уточнение постановки', approve_plan: 'план', approve_result: 'результат', question: 'вопрос исполнителя', escalation: 'сбой фазы', pr_feedback: 'замечания к PR',
 };
+
+/** Answers that send work back to be changed: a review of somebody else's pull request has none of its own. */
+const NO_REVIEW_FIX = ['fix', 'request_changes'];
+/** Executor states in which a review's run is over. Its pull request is open from the very start, so `pr_open` says nothing about the run. */
+const REVIEW_OVER = ['failed', 'aborted', 'closed', 'merged'];
+const REVIEW_NO_FIX = 'у ревью чужого PR нет реализации, fix не поддерживается';
 
 export interface AnswerProposal extends CheckpointResponse {
   rationale: string; confidence: number; klass: DecisionClass; reversible: boolean; importance: 'low' | 'medium' | 'high';
@@ -296,14 +328,14 @@ export class ExecutorSync {
   /** Work on a task that is no longer needed stops at the executor too: a run left waiting for an answer would go on once somebody answers it. */
   async release(taskId: string, why: string): Promise<void> {
     const t = this.team.task(taskId);
-    if (!t.executorRef || t.merged || ['failed', 'aborted', 'closed', 'merged', 'pr_open', 'succeeded'].includes(t.executorStatus ?? '')) return;
+    if (!t.executorRef || t.merged || (t.executorKind === 'review' ? REVIEW_OVER : ['failed', 'aborted', 'closed', 'merged', 'pr_open', 'succeeded']).includes(t.executorStatus ?? '')) return;
     try { await this.stop(taskId, SYSTEM, why); }
     catch (e) { this.team.emit({ type: 'executor.error', projectId: t.projectId, actor: SYSTEM, taskId: t.id, summary: `Не удалось остановить запуск исполнителя по «${t.title}»: ${e instanceof Error ? e.message : String(e)}` }); }
   }
 
   async stop(taskId: string, by: string | Actor, why: string): Promise<Task> {
     const { team } = this; const t = team.task(taskId); const p = team.project(t.projectId);
-    if (!t.executorRef || ['failed', 'aborted', 'closed', 'merged', 'pr_open'].includes(t.executorStatus ?? '')) throw new TeamError('у задачи нет идущего запуска исполнителя');
+    if (!t.executorRef || (t.executorKind === 'review' ? REVIEW_OVER : ['failed', 'aborted', 'closed', 'merged', 'pr_open']).includes(t.executorStatus ?? '')) throw new TeamError('у задачи нет идущего запуска исполнителя');
     const ex = this.forProject(p.id);
     if (!ex.abort) throw new TeamError('этот исполнитель не умеет прерывать запуск');
     const dropped = t.executorRef;
@@ -323,22 +355,8 @@ export class ExecutorSync {
     if (t.pausedReason) throw new TeamError(`задача на паузе у владельца: ${t.pausedReason}. Не запускай её, пока владелец не снимет паузу`);
     if (opts.workBase?.trim() && opts.workBase.trim() !== t.workBase) { team.updateTask(t.id, { workBase: opts.workBase.trim() }, { kind: 'agent', id: agentId }); t = team.task(t.id); }
     // the run went the wrong way (a wrong base, a wrong statement): it is dropped and the work starts over
-    let restarted = false;
-    if (opts.restart && t.executorRef && !['failed', 'aborted', 'closed', 'merged', 'pr_open'].includes(t.executorStatus ?? '')) {
-      const ex = this.forProject(p.id);
-      if (!ex.abort) throw new TeamError('этот исполнитель не умеет прерывать запуск');
-      const dropped = t.executorRef;
-      // the task lets go of the dropped run first: nothing must read its end as a failure of the task while it is being aborted and the new one started
-      team.db.update('tasks', t.id, { executorRef: null, executorStatus: null, updatedAt: now() });
-      try { await ex.abort(dropped); } catch (e) { team.db.update('tasks', t.id, { executorRef: dropped, executorStatus: t.executorStatus }); throw e; }
-      for (const cp of team.db.all<Checkpoint>('checkpoints', "task_id = ? AND status IN ('open','proposed')", t.id)) {
-        team.db.update('checkpoints', cp.id, { status: 'gone' });
-        if (cp.decisionId) { const d = team.decisions.get(cp.decisionId); if (d.status !== 'resolved' && d.status !== 'cancelled') team.decisions.cancel(d.id, SYSTEM, 'запуск исполнителя прерван и начат заново'); }
-      }
-      restarted = true;
-      team.emit({ type: 'executor.aborted', projectId: p.id, actor: { kind: 'agent', id: agentId }, taskId: t.id, summary: `Запуск исполнителя по «${t.title}» прерван, чтобы начать заново (${dropped})`, payload: { ref: dropped } });
-      t = team.task(t.id);
-    }
+    const restarted = opts.restart ? await this.dropRun(t, agentId) : false;
+    if (restarted) t = team.task(t.id);
     if (!t.intake?.ready) throw new TeamError('сначала входной контроль: вызови task_intake и закрой пробелы, потом запускай исполнителя');
     // a run that failed or was aborted may be started again; a live one may not
     const dead = restarted || ['failed', 'aborted', 'closed'].includes(t.executorStatus ?? '');
@@ -351,11 +369,83 @@ export class ExecutorSync {
     // work stacks on the branch of the task it depends on only inside one repository
     const stack = base && (!many || base.repo === repo.name) ? base : null;
     const { ref } = await this.forProject(p.id).start({ repoPath: repo.path, title: t.title, prompt, pipeline: pipeline ?? p.pipeline, baseBranch: stack?.branch ?? t.workBase ?? repo.baseBranch ?? null, baseRemote: stack ? null : t.workBase || repo.baseBranch ? 'origin' : null });
-    team.db.update('tasks', t.id, { executorRef: ref, executorStatus: 'created', repo: many ? repo.name : t.repo, baseTaskId: stack?.id ?? null, staleBase: false, branch: null, updatedAt: now() });
+    team.db.update('tasks', t.id, { executorRef: ref, executorStatus: 'created', repo: many ? repo.name : t.repo, baseTaskId: stack?.id ?? null, staleBase: false, branch: null, ...(t.executorKind ? { executorKind: null, reviewPr: null, reviewOutcome: null } : {}), updatedAt: now() });
     if (stack) team.emit({ type: 'executor.stacked', projectId: p.id, actor: SYSTEM, taskId: t.id, summary: `«${t.title}» стартует от ветки задачи «${stack.title}» (${stack.branch})`, payload: { baseTaskId: stack.id, baseBranch: stack.branch } });
     team.emit({ type: 'executor.started', projectId: p.id, actor: { kind: 'agent', id: agentId }, taskId: t.id, summary: `«${t.title}» ${dead ? 'заново ' : ''}передана исполнителю (${p.executor}: ${ref})`, payload: { ref, pipeline: pipeline ?? p.pipeline } });
     team.setTaskStatus(t.id, 'in_progress', { kind: 'agent', id: agentId });
     return team.task(t.id);
+  }
+
+  /**
+   * The run went the wrong way (a wrong base, a wrong statement): it is dropped so that a new one can start. Does
+   * nothing for a task without a live run. Returns whether a run was dropped.
+   */
+  private async dropRun(t: Task, agentId: string): Promise<boolean> {
+    const { team } = this;
+    if (!t.executorRef || (t.executorKind === 'review' ? REVIEW_OVER : ['failed', 'aborted', 'closed', 'merged', 'pr_open']).includes(t.executorStatus ?? '')) return false;
+    const ex = this.forProject(t.projectId);
+    if (!ex.abort) throw new TeamError('этот исполнитель не умеет прерывать запуск');
+    const dropped = t.executorRef;
+    // the task lets go of the dropped run first: nothing must read its end as a failure of the task while it is being aborted and the new one started
+    team.db.update('tasks', t.id, { executorRef: null, executorStatus: null, updatedAt: now() });
+    try { await ex.abort(dropped); } catch (e) { team.db.update('tasks', t.id, { executorRef: dropped, executorStatus: t.executorStatus }); throw e; }
+    for (const cp of team.db.all<Checkpoint>('checkpoints', "task_id = ? AND status IN ('open','proposed')", t.id)) {
+      team.db.update('checkpoints', cp.id, { status: 'gone' });
+      if (cp.decisionId) { const d = team.decisions.get(cp.decisionId); if (d.status !== 'resolved' && d.status !== 'cancelled') team.decisions.cancel(d.id, SYSTEM, 'запуск исполнителя прерван и начат заново'); }
+    }
+    team.emit({ type: 'executor.aborted', projectId: t.projectId, actor: { kind: 'agent', id: agentId }, taskId: t.id, summary: `Запуск исполнителя по «${t.title}» прерван, чтобы начать заново (${dropped})`, payload: { ref: dropped } });
+    return true;
+  }
+
+  /**
+   * Hand the executor a review of a pull request somebody else opened. Nothing is written and, unless `publish`, nothing
+   * goes to GitHub: the result comes back as the review's checkpoint and stays with the task. The task never has work of
+   * its own to land: the pull request and its branch are the author's.
+   */
+  async review(taskId: string, agentId: string, input: { prNumber: number; reviewMode?: 'conceptual' | 'line'; publish?: boolean; repoName?: string | null; restart?: boolean }): Promise<Task> {
+    const { team } = this; let t = team.task(taskId); const p = team.project(t.projectId);
+    if (t.pausedReason) throw new TeamError(`задача на паузе у владельца: ${t.pausedReason}. Не запускай её, пока владелец не снимет паузу`);
+    const restarted = input.restart ? await this.dropRun(t, agentId) : false;
+    if (restarted) t = team.task(t.id);
+    // a run that failed or was aborted may be started again; a live one may not
+    const dead = restarted || ['failed', 'aborted', 'closed'].includes(t.executorStatus ?? '');
+    if (t.executorRef && !dead) throw new TeamError(`задача уже у исполнителя (${t.executorRef})`);
+    if (!team.isReady(t) && !(dead && (t.status === 'blocked' || t.status === 'in_progress'))) throw new TeamError('задача заблокирована зависимостями или уже не открыта');
+    const repo = team.repoFor(p, input.repoName ?? t.repo); const many = team.repos(p).length > 1;
+    const review: ReviewStart = { prNumber: input.prNumber, reviewMode: input.reviewMode ?? 'conceptual', publish: input.publish ?? false };
+    let ref: string;
+    try { ({ ref } = await this.forProject(p.id).start({ repoPath: repo.path, title: t.title, review })); }
+    catch (e) {
+      // the executor already reviews this pull request (an open task of its own follows it): its words go to the agent as they are, and nothing is closed
+      if (e instanceof ExecutorHttpError && e.status === 409) throw new TeamError(`исполнитель не начал ревью PR #${review.prNumber}: ${e.detail ?? e.message}`, 409);
+      throw e;
+    }
+    team.db.update('tasks', t.id, { executorRef: ref, executorStatus: 'created', executorKind: 'review', reviewPr: review.prNumber, reviewOutcome: null, repo: many ? repo.name : t.repo, prUrl: null, branch: null, baseTaskId: null, staleBase: false, updatedAt: now() });
+    team.emit({ type: 'executor.started', projectId: p.id, actor: { kind: 'agent', id: agentId }, taskId: t.id, summary: `Ревью PR #${review.prNumber} по «${t.title}» ${dead ? 'заново ' : ''}передано исполнителю (${p.executor}: ${ref})${review.publish ? ', с публикацией на GitHub' : ', без публикации'}`, payload: { ref, pipeline: 'review-pr', prNumber: review.prNumber, reviewMode: review.reviewMode, publish: review.publish } });
+    team.setTaskStatus(t.id, 'in_progress', { kind: 'agent', id: agentId });
+    return team.task(t.id);
+  }
+
+  /**
+   * A review is finished: what it found is kept, the executor's task is closed without touching the pull request or its
+   * branch (they are the author's), and the task is done. There is nothing to verify or accept: no work was made.
+   */
+  private async finishReview(t: Task, st: ExecutorState): Promise<void> {
+    const { team } = this;
+    const outcome = st.review ?? null;
+    team.db.update('tasks', t.id, { reviewOutcome: outcome, updatedAt: now() });
+    try {
+      const ex = this.forProject(t.projectId);
+      if (!ex.close) throw new Error('этот исполнитель не умеет закрывать задачу');
+      await ex.close(t.executorRef!, { closePr: false, deleteBranch: false });
+      team.db.update('tasks', t.id, { executorStatus: 'closed', updatedAt: now() });
+    } catch (e) {
+      team.emit({ type: 'executor.error', projectId: t.projectId, actor: SYSTEM, taskId: t.id, summary: `Ревью PR #${t.reviewPr} закончено, но задачу исполнителя закрыть не удалось (${t.executorRef}): ${e instanceof Error ? e.message : String(e)}`, payload: { ref: t.executorRef } });
+    }
+    team.emit({ type: 'executor.review_finished', projectId: t.projectId, actor: SYSTEM, taskId: t.id, summary: `Ревью PR #${t.reviewPr} по «${t.title}» закончено: ${outcome ? `${outcome.verdict}, замечаний ${outcome.findings?.length ?? 0}` : 'итог ревью исполнитель не отдал'}`, payload: { prNumber: t.reviewPr, verdict: outcome?.verdict ?? null, findings: outcome?.findings?.length ?? 0 } });
+    team.setTaskStatus(t.id, 'done', SYSTEM, 'review finished');
+    const who = t.assigneeId ?? team.lead(t.projectId)?.id;
+    if (who) team.wake(who, 'executor_finished', { taskId: t.id, status: st.status, review: true, prNumber: t.reviewPr }, `fin:${t.id}`);
   }
 
   /** One pass: statuses, new checkpoints, finished work. */
@@ -364,7 +454,8 @@ export class ExecutorSync {
     try {
       const { team } = this;
       // a task is followed while the executor may still ask about it: at work, and after that until its pull request is merged (reviewers' comments come to the executor then)
-      for (const t of team.db.all<Task>('tasks', "executor_ref IS NOT NULL AND (status = 'in_progress' OR (status IN ('verify','done') AND merged = 0))")) {
+      // a finished review is not followed: its executor's task is closed, and new commits in the pull request are not the team's work
+      for (const t of team.db.all<Task>('tasks', "executor_ref IS NOT NULL AND (status = 'in_progress' OR (status IN ('verify','done') AND merged = 0)) AND NOT (executor_kind IS 'review' AND status = 'done')")) {
         if (team.project(t.projectId).status !== 'active') continue;
         let st: ExecutorState;
         try { st = await this.forProject(t.projectId).state(t.executorRef!); }
@@ -380,7 +471,14 @@ export class ExecutorSync {
           }
           continue;
         }
-        if (st.status !== t.executorStatus || (st.prUrl && st.prUrl !== t.prUrl) || (st.branch && st.branch !== t.branch)) {
+        const review = t.executorKind === 'review';
+        if (review) {
+          // the pull request and the branch under review are somebody else's: they never become the task's own
+          if (st.status !== t.executorStatus) {
+            team.db.update('tasks', t.id, { executorStatus: st.status, updatedAt: now() });
+            team.emit({ type: 'executor.status', projectId: t.projectId, actor: SYSTEM, taskId: t.id, summary: `Исполнитель: ревью PR #${t.reviewPr} по «${t.title}» — ${st.status}`, payload: { status: st.status, prNumber: t.reviewPr, url: st.url } });
+          }
+        } else if (st.status !== t.executorStatus || (st.prUrl && st.prUrl !== t.prUrl) || (st.branch && st.branch !== t.branch)) {
           team.db.update('tasks', t.id, { executorStatus: st.status, prUrl: st.prUrl ?? t.prUrl, branch: st.branch ?? t.branch, updatedAt: now() });
           team.emit({ type: 'executor.status', projectId: t.projectId, actor: SYSTEM, taskId: t.id, summary: `Исполнитель: «${t.title}» — ${st.status}`, payload: { status: st.status, prUrl: st.prUrl, url: st.url } });
         }
@@ -401,7 +499,14 @@ export class ExecutorSync {
           team.emit({ type: 'checkpoint.gone', projectId: t.projectId, actor: SYSTEM, taskId: t.id, summary: `Чекпоинт «${cp.title}» закрыт вне команды`, payload: { checkpointId: cp.id } });
         }
         // the executor went back to work on a task that was already handed in (comments on the pull request): it is in progress again
-        if (t.status !== 'in_progress' && st.status === 'running') team.setTaskStatus(t.id, 'in_progress', SYSTEM, 'исполнитель дорабатывает по замечаниям к PR');
+        if (!review && t.status !== 'in_progress' && st.status === 'running') team.setTaskStatus(t.id, 'in_progress', SYSTEM, 'исполнитель дорабатывает по замечаниям к PR');
+        // a review is finished when its run is over and nothing is asked: a review still going, or one waiting at its checkpoint, is not
+        if (review) {
+          if (t.status !== 'in_progress' || st.checkpoints.length) continue;
+          if (['pr_open', 'succeeded'].includes(st.status) && st.runStatus === 'succeeded') await this.finishReview(t, st);
+          else if (st.terminal && !st.ok) { team.setTaskStatus(t.id, 'blocked', SYSTEM, `исполнитель: ${st.status}`); if (t.assigneeId) team.wake(t.assigneeId, 'executor_failed', { taskId: t.id, status: st.status }, `fail:${t.id}`); }
+          continue;
+        }
         // a finished run that still asks something is not finished for the team
         if (t.status === 'in_progress' && st.terminal && !st.checkpoints.length) {
           // with no human testers in the project the executor's own test phase is the acceptance
@@ -447,6 +552,7 @@ export class ExecutorSync {
   async rework(taskId: string, agentId: string, text: string): Promise<Task> {
     const { team } = this; const t = team.task(taskId);
     if (!t.executorRef) throw new TeamError('задача ещё не была у исполнителя: используй executor_start');
+    if (t.executorKind === 'review') throw new TeamError(REVIEW_NO_FIX);
     if (t.status !== 'verify' && t.status !== 'blocked' && t.status !== 'in_progress') throw new TeamError(`задача в статусе ${t.status}: доработка невозможна`);
     const base = t.baseTaskId ? team.db.get<Task>('tasks', t.baseTaskId) : undefined;
     const full = t.staleBase && base?.branch ? `${text}\n\nБазовая ветка ${base.branch} изменилась после начала работы. Сначала подтяни её изменения в рабочую ветку (git merge ${base.branch}) и разреши конфликты.` : text;
@@ -464,6 +570,7 @@ export class ExecutorSync {
   /** `method`: how to merge this one task when the usual way does not fit its base branch; the usual way otherwise. */
   async land(taskId: string, by: Actor, method?: 'merge' | 'squash' | 'rebase'): Promise<Task> {
     const { team } = this; const t = team.task(taskId); const p = team.project(t.projectId);
+    if (t.executorKind === 'review') throw new TeamError(`это ревью чужого PR #${t.reviewPr}: своей работы у задачи нет, сливать нечего`);
     const direct = !t.executorRef && !!t.prUrl;   // a pull request the developer opened without the executor
     if (!t.executorRef && !direct) throw new TeamError('у задачи нет ни работы исполнителя, ни открытого PR: сливать нечего');
     if (t.merged) throw new TeamError('задача уже слита');
@@ -495,8 +602,11 @@ export class ExecutorSync {
   proposeAnswer(checkpointId: string, agentId: string, a: AnswerProposal): Decision {
     const { team } = this; const cp = this.checkpoint(checkpointId);
     if (cp.status !== 'open') throw new TeamError(`чекпоинт уже ${cp.status}`);
-    if (!cp.allowed.includes(a.decision)) throw new TeamError(`decision должен быть одним из: ${cp.allowed.join(', ')}`);
     const t = team.task(cp.taskId);
+    // a review of somebody else's pull request has no work to send back: the executor would refuse it anyway
+    const review = t.executorKind === 'review';
+    if (review && NO_REVIEW_FIX.includes(a.decision)) throw new TeamError(REVIEW_NO_FIX);
+    if (!cp.allowed.includes(a.decision)) throw new TeamError(`decision должен быть одним из: ${cp.allowed.join(', ')}`);
     const response: CheckpointResponse = { decision: a.decision, comment: a.comment, answers: a.answers, edited: a.edited };
     // the details are stored before the decision is proposed: with autonomy propose() resolves it at once and answers
     // the executor from what is stored here, and an answer sent before this would go without its comment and answers
@@ -504,7 +614,7 @@ export class ExecutorSync {
     const d = team.decisions.propose({
       projectId: cp.projectId, taskId: cp.taskId, agentId, title: `Чекпоинт исполнителя (${KIND_TITLES[cp.kind] ?? cp.kind}): «${t.title}»`,
       context: [cp.summary, a.comment ? `Комментарий к ответу: ${a.comment}` : '', a.answers ? `Ответы: ${JSON.stringify(a.answers)}` : ''].filter(Boolean).join('\n').slice(0, 4000),
-      options: cp.allowed.map((k) => ({ key: k, label: DECISION_LABELS[k] ?? k })), recommendation: a.decision, rationale: a.rationale,
+      options: cp.allowed.filter((k) => !review || !NO_REVIEW_FIX.includes(k)).map((k) => ({ key: k, label: DECISION_LABELS[k] ?? k })), recommendation: a.decision, rationale: a.rationale,
       klass: a.klass, reversible: a.reversible, importance: a.importance, confidence: a.confidence, proposedPivotal: a.proposedPivotal, proposedDecider: a.proposedDecider,
       source: 'checkpoint', sourceRef: cp.id,
     });

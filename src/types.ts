@@ -143,7 +143,20 @@ export interface Task {
   goalId: string | null;
   /** The owner's pause, with its reason: neither a status nor a blocker. Nobody nudges or starts the task while it is set. */
   pausedReason: string | null;
+  /** What the executor does on this task: 'review' is a review of somebody else's pull request, with no work of the team's own; null is ordinary work. */
+  executorKind: 'review' | null;
+  /** The number of the pull request under review, for a review task. */
+  reviewPr: number | null;
+  /** What the finished review found, kept after the executor's task is closed. */
+  reviewOutcome: ReviewOutcome | null;
   createdAt: string; updatedAt: string;
+}
+
+/** The result of a code review, as the executor gives it. */
+export interface ReviewOutcome {
+  verdict: 'approve' | 'request_changes';
+  summary: string;
+  findings: { severity: 'blocking' | 'should_fix' | 'nit'; file?: string; line?: number; title: string; description: string; suggestion?: string }[];
 }
 
 export type GoalStatus = 'active' | 'achieved' | 'dropped';
