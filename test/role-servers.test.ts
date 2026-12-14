@@ -16,6 +16,13 @@ describe('outside tool servers of a role', () => {
     expect(Object.values(env)).not.toContain('not-for-them');
     expect(r.servers.mail).toMatchObject({ type: 'stdio', command: 'mail-server', args: ['--stdio'] });
   });
+
+  it('reaches a remote server over HTTP with the key in a header, not in the database', () => {
+    process.env.TEST_BUILDER_TOKEN = 'secret-2';
+    const r = roleServers([{ name: 'builder', url: 'https://builder.example/mcp', headers: { Authorization: 'Bearer ${TEST_BUILDER_TOKEN}' }, tools: ['list_flows'] }]);
+    expect(r.servers.builder).toEqual({ type: 'http', url: 'https://builder.example/mcp', headers: { Authorization: 'Bearer secret-2' } });
+    expect(r.allowed).toEqual(['mcp__builder__list_flows']);
+  });
 });
 
 describe('web reading for a role', () => {

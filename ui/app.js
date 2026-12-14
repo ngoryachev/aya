@@ -729,7 +729,7 @@ function RoleCard({ r }) {
         extra=${d.customPrompt && d.builtin ? html`<${Act} method="PATCH" path=${`/roles/${r.id}`} body=${{ resetPrompt: true }} confirm=${`Вернуть роли «${r.title}» встроенный текст? Твой текст будет потерян.`} ok="Возвращён встроенный текст">Вернуть встроенный<//>` : null} />`}<//>`;
 }
 
-const MCP_EXAMPLE = '[{"name": "mail", "command": "…", "args": [], "env": {"TOKEN": "${MAIL_TOKEN}"}, "tools": ["search"]}]';
+const MCP_EXAMPLE = '[{"name": "mail", "command": "…", "args": [], "env": {"TOKEN": "${MAIL_TOKEN}"}, "tools": ["search"]}] или удалённый: [{"name": "docs", "url": "https://…/mcp", "headers": {"Authorization": "Bearer ${DOCS_TOKEN}"}, "tools": ["search"]}]';
 function RoleForm() {
   const f = { name: useDraft(''), title: useDraft(''), resp: useDraft(''), prompt: useDraft(''), tools: useDraft(''), mcp: useDraft('') };
   const body = () => {

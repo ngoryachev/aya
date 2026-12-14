@@ -1,5 +1,5 @@
 import { createSdkMcpServer, query, tool } from '@anthropic-ai/claude-agent-sdk';
-import type { McpStdioServerConfig, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import type { McpHttpServerConfig, McpStdioServerConfig, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { RoleMcpServer } from './types.js';
 import { callTool, WEB_TOOLS } from './tools.js';
 import type { AgentRunner, RunResult, RunSpec } from './runtime.js';
@@ -33,14 +33,17 @@ function cleanEnv(): Record<string, string | undefined> {
  * the session runs without asking, so the rest of a server is refused. A `${NAME}` in a variable is taken from the
  * owner's keys (or the service's environment), so a secret is not kept in the database.
  */
-export function roleServers(list: RoleMcpServer[], secret: (name: string) => string | undefined = (n) => process.env[n]): { servers: Record<string, McpStdioServerConfig>; allowed: string[] } {
-  const servers: Record<string, McpStdioServerConfig> = {}; const allowed: string[] = [];
+export function roleServers(list: RoleMcpServer[], secret: (name: string) => string | undefined = (n) => process.env[n]): { servers: Record<string, McpStdioServerConfig | McpHttpServerConfig>; allowed: string[] } {
+  const servers: Record<string, McpStdioServerConfig | McpHttpServerConfig> = {}; const allowed: string[] = [];
+  const fill = (o: Record<string, string> | undefined) => Object.fromEntries(Object.entries(o ?? {}).map(([k, v]) => [k, v.replace(/\$\{([A-Z0-9_]+)\}/gi, (_, n: string) => secret(n) ?? '')]));
   for (const m of list) {
     if (m.name === 'team') continue;
-    const env = Object.fromEntries(Object.entries(m.env ?? {}).map(([k, v]) => [k, v.replace(/\$\{([A-Z0-9_]+)\}/gi, (_, n: string) => secret(n) ?? '')]));
-    // a server written by somebody else gets what it needs to start and what the role gave it, not the service's secrets
-    const base = Object.fromEntries(['PATH', 'HOME', 'LANG', 'TZ'].filter((k) => process.env[k]).map((k) => [k, process.env[k]!]));
-    servers[m.name] = { type: 'stdio', command: m.command, args: m.args ?? [], env: { ...base, ...env } };
+    if (m.url) servers[m.name] = { type: 'http', url: m.url, headers: fill(m.headers) };
+    else if (m.command) {
+      // a server written by somebody else gets what it needs to start and what the role gave it, not the service's secrets
+      const base = Object.fromEntries(['PATH', 'HOME', 'LANG', 'TZ'].filter((k) => process.env[k]).map((k) => [k, process.env[k]!]));
+      servers[m.name] = { type: 'stdio', command: m.command, args: m.args ?? [], env: { ...base, ...fill(m.env) } };
+    } else continue;
     allowed.push(...m.tools.map((t) => `mcp__${m.name}__${t}`));
   }
   return { servers, allowed };

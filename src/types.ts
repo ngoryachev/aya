@@ -40,10 +40,11 @@ export interface Role {
 }
 
 /**
- * A tool server (MCP, stdio) attached to one role. Only the tools listed are allowed; the rest of the server stays
- * out of reach. In `env` a value may name a variable of the service as `${NAME}`, so secrets stay out of the database.
+ * A tool server (MCP) attached to one role: a local program (`command`, stdio) or a remote one (`url`, HTTP).
+ * Only the tools listed are allowed; the rest of the server stays out of reach. In `env` and `headers` a value may
+ * name a variable of the service as `${NAME}`, so secrets stay out of the database.
  */
-export interface RoleMcpServer { name: string; command: string; args: string[]; env: Record<string, string>; tools: string[] }
+export interface RoleMcpServer { name: string; command?: string; args?: string[]; env?: Record<string, string>; url?: string; headers?: Record<string, string>; tools: string[] }
 
 export type AgentStatus = 'idle' | 'working' | 'paused';
 export interface Agent {

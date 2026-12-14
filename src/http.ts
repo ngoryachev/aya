@@ -62,9 +62,12 @@ const projectTelegram = z.object({ tokenEnv: z.string().regex(/^[A-Z][A-Z0-9_]*$
 /** An outside tool server of a role. `team` is the name of aya's own server and cannot be taken. */
 const roleMcp = z.object({
   name: z.string().regex(/^[a-z][a-z0-9_-]{0,30}$/, 'латинские строчные буквы, цифры, «-» и «_»').refine((n) => n !== 'team', 'имя team занято инструментами команды'),
-  command: z.string().trim().min(1), args: z.array(z.string()).default([]), env: z.record(z.string(), z.string()).default({}),
+  command: z.string().trim().min(1).optional(), args: z.array(z.string()).optional(), env: z.record(z.string(), z.string()).optional(),
+  url: z.string().url().refine((u) => u.startsWith('https://') || /^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(u), 'только https или локальный адрес').optional(),
+  headers: z.record(z.string(), z.string()).optional(),
   tools: z.array(z.string().regex(/^[\w-]+$/)).min(1, 'перечисли инструменты, которые роли можно вызывать'),
-});
+}).refine((m) => !!m.command !== !!m.url, 'нужна либо команда (локальный сервер), либо url (удалённый)')
+  .transform((m) => (m.url ? { name: m.name, url: m.url, headers: m.headers ?? {}, tools: m.tools } : { name: m.name, command: m.command, args: m.args ?? [], env: m.env ?? {}, tools: m.tools }));
 /** What the owner may set on a role besides its memory and text. */
 /** Outside tool servers given to one agent: the same shape as a role's. */
 const agentMcp = z.array(roleMcp).refine((l) => new Set(l.map((m) => m.name)).size === l.length, 'имена серверов повторяются');
