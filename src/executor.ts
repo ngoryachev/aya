@@ -408,7 +408,7 @@ export class ExecutorSync {
     const restarted = input.restart ? await this.dropRun(t, agentId) : false;
     if (restarted) t = team.task(t.id);
     // a run that failed or was aborted may be started again; a live one may not
-    const dead = restarted || ['failed', 'aborted', 'closed'].includes(t.executorStatus ?? '');
+    const dead = restarted || (t.executorKind === 'review' ? REVIEW_OVER : ['failed', 'aborted', 'closed']).includes(t.executorStatus ?? '');
     if (t.executorRef && !dead) throw new TeamError(`задача уже у исполнителя (${t.executorRef})`);
     if (!team.isReady(t) && !(dead && (t.status === 'blocked' || t.status === 'in_progress'))) throw new TeamError('задача заблокирована зависимостями или уже не открыта');
     const repo = team.repoFor(p, input.repoName ?? t.repo); const many = team.repos(p).length > 1;
@@ -432,9 +432,10 @@ export class ExecutorSync {
    */
   private async finishReview(t: Task, st: ExecutorState): Promise<void> {
     const { team } = this;
-    const outcome = st.review ?? null;
+    const outcome = st.review ?? null; const merged = st.status === 'merged';
     team.db.update('tasks', t.id, { reviewOutcome: outcome, updatedAt: now() });
-    try {
+    // a merged task is already finished at sdlc, and sdlc does not close one
+    if (!merged) try {
       const ex = this.forProject(t.projectId);
       if (!ex.close) throw new Error('этот исполнитель не умеет закрывать задачу');
       await ex.close(t.executorRef!, { closePr: false, deleteBranch: false });
@@ -443,9 +444,9 @@ export class ExecutorSync {
       team.emit({ type: 'executor.error', projectId: t.projectId, actor: SYSTEM, taskId: t.id, summary: `Ревью PR #${t.reviewPr} закончено, но задачу исполнителя закрыть не удалось (${t.executorRef}): ${e instanceof Error ? e.message : String(e)}`, payload: { ref: t.executorRef } });
     }
     team.emit({ type: 'executor.review_finished', projectId: t.projectId, actor: SYSTEM, taskId: t.id, summary: `Ревью PR #${t.reviewPr} по «${t.title}» закончено: ${outcome ? `${outcome.verdict}, замечаний ${outcome.findings?.length ?? 0}` : 'итог ревью исполнитель не отдал'}`, payload: { prNumber: t.reviewPr, verdict: outcome?.verdict ?? null, findings: outcome?.findings?.length ?? 0 } });
-    team.setTaskStatus(t.id, 'done', SYSTEM, 'review finished');
+    team.setTaskStatus(t.id, 'done', SYSTEM, merged ? 'review finished: the PR was merged on GitHub' : 'review finished');
     const who = t.assigneeId ?? team.lead(t.projectId)?.id;
-    if (who) team.wake(who, 'executor_finished', { taskId: t.id, status: st.status, review: true, prNumber: t.reviewPr }, `fin:${t.id}`);
+    if (who) team.wake(who, 'executor_finished', { taskId: t.id, status: st.status, review: true, prNumber: t.reviewPr, ...(merged ? { prMerged: true } : {}) }, `fin:${t.id}`);
   }
 
   /** One pass: statuses, new checkpoints, finished work. */
@@ -503,7 +504,8 @@ export class ExecutorSync {
         // a review is finished when its run is over and nothing is asked: a review still going, or one waiting at its checkpoint, is not
         if (review) {
           if (t.status !== 'in_progress' || st.checkpoints.length) continue;
-          if (['pr_open', 'succeeded'].includes(st.status) && st.runStatus === 'succeeded') await this.finishReview(t, st);
+          // the author merged the pull request meanwhile: sdlc has finished its task on its own and follows the pull request no more
+          if ((['pr_open', 'succeeded'].includes(st.status) && st.runStatus === 'succeeded') || st.status === 'merged') await this.finishReview(t, st);
           else if (st.terminal && !st.ok) { team.setTaskStatus(t.id, 'blocked', SYSTEM, `исполнитель: ${st.status}`); if (t.assigneeId) team.wake(t.assigneeId, 'executor_failed', { taskId: t.id, status: st.status }, `fail:${t.id}`); }
           continue;
         }

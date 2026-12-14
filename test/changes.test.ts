@@ -159,6 +159,7 @@ describe('changed', () => {
     const tCheck = team.createTask({ projectId: P, title: 'На приёмку', assigneeId: dima.id }, OWNER); team.setTaskStatus(tCheck.id, 'verify', OWNER);
     const tClose = team.createTask({ projectId: P, title: 'Закрыть', assigneeId: dasha.id }, OWNER);
     const tExec = team.createTask({ projectId: P, title: 'Исполнителю', assigneeId: dasha.id }, OWNER);
+    const tReview = team.createTask({ projectId: P, title: 'Ревью PR #42', assigneeId: dasha.id }, OWNER);
     const tStop = team.createTask({ projectId: P, title: 'Остановить', assigneeId: dasha.id }, OWNER);
     const tRework = team.createTask({ projectId: P, title: 'Доработать', assigneeId: dasha.id }, OWNER);
     const tLand = team.createTask({ projectId: P, title: 'Слить', assigneeId: dasha.id }, OWNER);
@@ -205,6 +206,7 @@ describe('changed', () => {
       { tool: 'review_request', run: as(lead, 'review_request', { pr_url: 'https://github.com/acme/app/pull/9' }), want: [{ kind: 'message', projectId: P }] },
       { tool: 'review_mark', run: as(lead, 'review_mark', { pr_url: 'https://github.com/acme/app/pull/9', slack_ts: '500.000001' }), want: [{ kind: 'message', projectId: P }] },
       { tool: 'executor_start', run: as(dasha, 'executor_start', { task_id: tExec.id, prompt: 'сделай' }), want: [{ kind: 'task', id: tExec.id, projectId: P }] },
+      { tool: 'executor_review', run: as(dasha, 'executor_review', { task_id: tReview.id, pr_number: 42 }), want: [{ kind: 'task', id: tReview.id, projectId: P }] },
       { tool: 'executor_status', run: as(dasha, 'executor_status', { task_id: tExec.id }), want: 'none' },
       { tool: 'executor_say', run: async () => { db.quiet(() => db.update('tasks', tExec.id, { executorStatus: 'running' })); return as(dasha, 'executor_say', { task_id: tExec.id, text: 'учти новое правило владельца' })(); }, want: 'none', note: 'only an event: nothing the console shows changed' },
       { tool: 'checkpoint_get', run: async () => { await team.exec.sync(); created.cp = db.one<{ id: string }>('checkpoints', 'task_id = ?', tExec.id); return as(lead, 'checkpoint_get', { checkpoint_id: created.cp.id })(); }, want: [{ kind: 'checkpoint', projectId: P }], note: 'the sync before it writes the checkpoint; the read itself writes nothing' },
