@@ -558,7 +558,12 @@ export class Gateway {
     }
     this.team.db.update('messages', m.id, { edited });
     this.team.emit({ type: 'gateway.approved', projectId: m.projectId, actor: OWNER, decisionId: m.decisionId, taskId: m.taskId, summary: edited ? 'Владелец поправил и одобрил сообщение' : 'Владелец одобрил сообщение без правок', payload: { messageId: m.id, edited } });
-    const sent = await this.deliver(m.id, text);
+    let sent: Message;
+    try { sent = await this.deliver(m.id, text); } catch (e) {
+      // the owner's yes stands, the message stays waiting: the failure is told where everyone looks, not only to whoever pressed
+      if (!(e instanceof TeamError && e.status === 409)) this.team.emit({ type: 'gateway.error', projectId: m.projectId, actor: SYSTEM, decisionId: m.decisionId, taskId: m.taskId, summary: `Одобренное сообщение не ушло: ${e instanceof Error ? e.message : String(e)}`, payload: { messageId: m.id } });
+      throw e;
+    }
     // it left after the agent's turn was over: the agent goes on from here (a read wakes it with what was read)
     if (m.agentId && m.kind !== 'read' && sent.status === 'sent') this.team.wake(m.agentId, 'message_sent', { messageId: m.id });
     return sent;

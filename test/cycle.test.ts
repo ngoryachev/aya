@@ -825,6 +825,18 @@ describe('gateway', () => {
     expect((second.payload.messageIds as string[]).map((id) => c.team.gateway.message(id).draftText)).toEqual(['Вопрос: сливать в develop?']);
   });
 
+  it('an approved message that could not go out stays waiting, and the failure is in the feed', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!;
+    c.team.gateway.channels.set('telegram', { name: 'telegram', asOwner: true, send: async () => { throw new Error('Could not find the input entity'); } });
+    const bot = createPersona(c.team, { name: 'Бот', channel: 'telegram', address: '7000002' });
+    c.team.gateway.setContact(pm.id, bot.id, 'approved');
+    const m = await c.team.gateway.submit({ agentId: pm.id, personaId: bot.id, kind: 'question', text: 'Привет' });
+    await expect(c.team.gateway.approve(m.id)).rejects.toThrow(/input entity/);
+    expect(c.team.gateway.message(m.id).status).toBe('pending_approval');
+    expect(c.team.events({ projectId: project.id }).some((e) => e.type === 'gateway.error' && /Одобренное сообщение не ушло: Could not find/.test(e.summary))).toBe(true);
+  });
+
   it('reads the messages of a Slack thread as the connector prints them', async () => {
     const { parseThread } = await import('../src/connector.js');
     const out = '=== THREAD PARENT MESSAGE ===\nFrom: Owner Name <o@example.com> (U1)\nTime: 2026-12-01 01:17:28 +04\nMessage TS: 100.000001\n> [Майя · ПМ] Вопрос\n> вторая строка\n> *Sent using* <@UAPP|Claude>\n\n=== THREAD REPLIES (1 total) ===\n\n--- Reply 1 of 1 ---\nFrom: Anna (U2)\nTime: 2026-12-01 01:18:33 +04\nMessage TS: 101.000000\n> Ответ\n';
