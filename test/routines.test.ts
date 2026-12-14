@@ -25,6 +25,12 @@ describe('an agent\'s own routines', () => {
     expect((await callTool(tool('routine_off'), { team: c.team, agent: dima }, { id })).isError).toBe(true);   // not his
     expect((await callTool(tool('routine_off'), { team: c.team, agent: rita }, { id })).isError).toBe(false);
     expect(c.team.schedules.list(p.id).find((x) => x.id === id)!.enabled).toBeFalsy();
+
+    // one interval within working hours instead of the same thing at every hour
+    const hourly = JSON.parse((await callTool(tool('routine_set'), { team: c.team, agent: rita }, { title: 'Сверка звонков', text: 'Сверить календарь и будильники', every_minutes: 60, hours: '09:00-21:00', days: [1, 2, 3, 4, 5] })).text);
+    const hs = c.team.schedules.list(p.id).find((x) => x.id === hourly.routine)!;
+    expect(hs).toMatchObject({ everyMinutes: 60, hours: '09:00-21:00', at: null, days: [1, 2, 3, 4, 5] });
+    expect((await callTool(tool('routine_set'), { team: c.team, agent: rita }, { title: 'Ни то ни другое', text: 'нет ни времени, ни интервала' })).isError).toBe(true);
   });
 });
 

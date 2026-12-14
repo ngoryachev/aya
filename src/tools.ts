@@ -5,6 +5,9 @@ import { TeamError, type Actor, type Team } from './team.js';
 import { layoutSchema } from './goals.js';
 import { readArtifact } from './artifact.js';
 
+/** A moment as the server's local time, the way agents give times: 2026-12-03T09:00. */
+const localTime = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}T${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+
 export interface ToolCtx { team: Team; agent: Agent }
 export interface ToolDef {
   name: string; description: string;
@@ -228,12 +231,12 @@ export const TOOLS: ToolDef[] = [
   {
     name: 'alarm_set', description: 'Поставить будильник: в указанную минуту на компьютере владельца сам заиграет звук и появится уведомление с названием и кнопкой «Остановить». Твой ход для этого не нужен. Для того, что владелец должен заметить ровно в этот момент, например начало звонка. Будильник с тем же временем и названием второй раз не ставится.',
     schema: { when: z.string().describe('Дата и время по местному времени сервера, например 2026-12-03T09:00'), title: z.string().min(3).max(80).describe('Что показать в уведомлении, например «Звонок: Daily»'), text: z.string().max(300).optional().describe('Строка под названием: с кем, ссылка'), sound: z.string().optional().describe('Имя звука из alarm_list; по умолчанию сирена'), seconds: z.number().int().min(3).max(60).optional().describe('Сколько секунд звучит, по умолчанию 15') },
-    handler: ({ team, agent }, a) => { const r = team.alarms.set(agent.id, { at: new Date(a.when), title: a.title, text: a.text, sound: a.sound ?? null, seconds: a.seconds ?? null }); return { alarm_id: r.alarm.id, at: r.alarm.at, sound: r.alarm.sound, ...(r.added ? {} : { note: 'такой будильник уже стоит' }) }; },
+    handler: ({ team, agent }, a) => { const r = team.alarms.set(agent.id, { at: new Date(a.when), title: a.title, text: a.text, sound: a.sound ?? null, seconds: a.seconds ?? null }); return { alarm_id: r.alarm.id, rings_at_local: localTime(new Date(r.alarm.at)), now_local: localTime(new Date()), sound: r.alarm.sound, ...(r.added ? {} : { note: 'такой будильник уже стоит' }) }; },
   },
   {
     name: 'alarm_list', description: 'Твои будильники, которые ещё не прозвенели, и звуки, которые можно выбрать.',
     schema: {},
-    handler: ({ team, agent }) => ({ alarms: team.alarms.list(agent.id).map((x) => ({ id: x.id, at: x.at, title: x.title, sound: x.sound, seconds: x.seconds })), sounds: team.alarms.sounds() }),
+    handler: ({ team, agent }) => ({ now_local: localTime(new Date()), alarms: team.alarms.list(agent.id).map((x) => ({ id: x.id, at_local: localTime(new Date(x.at)), title: x.title, sound: x.sound, seconds: x.seconds })), sounds: team.alarms.sounds() }),
   },
   {
     name: 'alarm_cancel', description: 'Снять свой будильник, например если звонок отменили или перенесли (тогда поставь новый на новое время).',
@@ -432,9 +435,9 @@ export const TOOLS: ToolDef[] = [
     handler: ({ team, agent }, a) => { const s = team.schedules.remind(agent.id, new Date(a.when), a.title, a.text); return { reminder: s.id, at: s.nextRunAt }; },
   },
   {
-    name: 'routine_set', description: 'Завести себе регулярное дело: тебя будут будить в это время каждый день (или в указанные дни недели) с этим текстом, пока ты его не отключишь. Для того, что владелец просит делать постоянно («каждое утро присылай…»). Разовое дело ставь через remind_me. Посмотреть свои напоминания и регулярные дела — routine_list.',
-    schema: { title: z.string().min(3).max(80), text: z.string().min(10).max(1500).describe('Что делать каждый раз: так, чтобы было понятно без контекста'), at: z.string().describe('Время суток по местному времени сервера, «ЧЧ:ММ», например 09:00'), days: z.array(z.number().int().min(1).max(7)).optional().describe('Дни недели: 1 понедельник … 7 воскресенье; без них каждый день') },
-    handler: ({ team, agent }, a) => { const s = team.schedules.create({ agentId: agent.id, title: a.title, text: a.text, at: a.at, days: a.days ?? null }, new Date(), { kind: 'agent', id: agent.id }); return { routine: s.id, when: team.schedules.describe(s), next: s.nextRunAt }; },
+    name: 'routine_set', description: 'Завести себе регулярное дело: тебя будут будить в это время каждый день (или в указанные дни недели) с этим текстом, пока ты его не отключишь. Вместо времени можно задать интервал (every_minutes, например 60) и рабочие часы (hours, «09:00-21:00»): одно дело вместо нескольких одинаковых на разное время. Для того, что владелец просит делать постоянно («каждое утро присылай…»). Разовое дело ставь через remind_me. Посмотреть свои напоминания и регулярные дела — routine_list.',
+    schema: { title: z.string().min(3).max(80), text: z.string().min(10).max(1500).describe('Что делать каждый раз: так, чтобы было понятно без контекста'), at: z.string().optional().describe('Время суток по местному времени сервера, «ЧЧ:ММ», например 09:00. Либо это, либо every_minutes'), every_minutes: z.number().int().min(5).optional().describe('Интервал в минутах вместо времени суток'), hours: z.string().optional().describe('Для интервала: часы, в которые он идёт, «ЧЧ:ММ-ЧЧ:ММ», например 09:00-21:00'), days: z.array(z.number().int().min(1).max(7)).optional().describe('Дни недели: 1 понедельник … 7 воскресенье; без них каждый день') },
+    handler: ({ team, agent }, a) => { const s = team.schedules.create({ agentId: agent.id, title: a.title, text: a.text, at: a.at ?? null, everyMinutes: a.every_minutes ?? null, hours: a.hours ?? null, days: a.days ?? null }, new Date(), { kind: 'agent', id: agent.id }); return { routine: s.id, when: team.schedules.describe(s), next: s.nextRunAt }; },
   },
   {
     name: 'routine_list', description: 'Твои напоминания и регулярные дела, которые ещё в силе: номер, название, когда сработают.',

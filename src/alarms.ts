@@ -40,7 +40,7 @@ export class Alarms {
   set(agentId: string, input: { at: Date; title: string; text?: string; sound?: string | null; seconds?: number | null }): { alarm: Alarm; added: boolean } {
     const a = this.team.agent(agentId);
     if (Number.isNaN(input.at.getTime())) throw new TeamError('время будильника не разобрано: нужно вида 2026-12-03T09:00');
-    if (input.at.getTime() < Date.now() - 60_000) throw new TeamError('это время уже прошло');
+    if (input.at.getTime() < Date.now() - 60_000) { const n = new Date(); throw new TeamError(`это время уже прошло: сейчас ${String(n.getHours()).padStart(2, '0')}:${String(n.getMinutes()).padStart(2, '0')} по местному времени сервера`); }
     const sound = this.sound(input.sound); const seconds = Math.max(3, Math.min(Math.round(input.seconds ?? 15), 60));
     const at = input.at.toISOString(); const title = input.title.trim();
     const same = this.team.db.one<Alarm>('alarms', "agent_id = ? AND at = ? AND title = ? AND status = 'set'", a.id, at, title);
