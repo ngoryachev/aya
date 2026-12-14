@@ -468,6 +468,11 @@ export const TOOLS: ToolDef[] = [
     },
   },
   {
+    name: 'slack_react', description: 'Поставить реакцию (эмодзи) на сообщение в Slack от имени владельца, например 👌 в ответ на «не приоритет, возьму позже». Уходит после одобрения владельца. Сообщение — то, что есть в aya (message_id входящего или отправленного), или сообщение в канале, который владелец открыл команде (channel_id и ts).',
+    schema: { message_id: z.string().optional().describe('Идентификатор сообщения в aya, вида m_h2zo08icz5'), channel_id: z.string().optional(), ts: z.string().optional().describe('Метка времени сообщения в Slack, вида 1797249071.522279'), emoji: z.string().min(1).describe('Имя реакции Slack без двоеточий: ok_hand, white_check_mark, eyes, +1'), task_id: z.string().optional() },
+    handler: async ({ team, agent }, a) => { const m = await team.gateway.submitReaction({ agentId: agent.id, messageId: a.message_id ?? null, channelId: a.channel_id ?? null, ts: a.ts ?? null, emoji: a.emoji, taskId: a.task_id ?? null }); return { status: m.status, message_id: m.id }; },
+  },
+  {
     name: 'thread_reply', description: 'Ответить в треде канала, который владелец открыл для команды. Уходит от имени владельца после его одобрения, поэтому пиши так, как написал бы он сам: от первого лица, коротко, только проверенное. Только ответ в существующий тред: новых тем в канале команда не заводит. В тексте не пиши, куда и на что это ответ.',
     schema: { channel_id: z.string().describe('Идентификатор канала, вида C0BE6GMPWDN'), thread_ts: z.string().describe('Метка времени первого сообщения треда (Message TS), вида 1796133144.738129'), text: z.string().min(2), task_id: z.string().optional(), attachment: z.string().optional().describe('Абсолютный путь к файлу (до 10 МБ), который уйдёт в тред вместе с текстом одним сообщением. Всегда ждёт одобрения владельца') },
     handler: async ({ team, agent }, a) => { const m = await team.gateway.submitThreadReply({ agentId: agent.id, channelId: a.channel_id, threadTs: a.thread_ts, text: a.text, taskId: a.task_id ?? null, attachment: a.attachment ?? null }); return m.status === 'blocked' ? { not_sent: true, blocked_by_policy: m.violations } : { status: m.status, message_id: m.id, ...(m.attachment && m.status === 'pending_approval' ? { next: 'Ответ с файлом ждёт одобрения владельца. Не меняй файл до отправки.' } : {}) }; },
@@ -556,7 +561,7 @@ function ownOpenDecision(team: Team, agent: Agent, id: string) {
   return d;
 }
 
-const COMMON = ['artifact_read', 'decision_withdraw', 'message_withdraw', 'message_settle', 'goal_list', 'goal_widget_get', 'escalate', 'escalation_close', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
+const COMMON = ['artifact_read', 'slack_react', 'decision_withdraw', 'message_withdraw', 'message_settle', 'goal_list', 'goal_widget_get', 'escalate', 'escalation_close', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
   pm: [...COMMON, 'goal_create', 'goal_layout_set', 'person_propose', 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],

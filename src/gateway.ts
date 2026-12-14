@@ -359,6 +359,41 @@ export class Gateway {
     return this.message(m.id);
   }
 
+  /**
+   * An emoji reaction on a Slack message, in the owner's name, after his approval as any word of his. The message is
+   * one aya knows (it came in or went out in this project), or one in a channel the owner opened for the team.
+   */
+  async submitReaction(input: { agentId: string; messageId?: string | null; channelId?: string | null; ts?: string | null; emoji: string; taskId?: string | null }): Promise<Message> {
+    const { team } = this; const agent = team.agent(input.agentId); const project = team.project(agent.projectId);
+    const emoji = input.emoji.trim().replace(/^:|:$/g, '');
+    if (!/^[a-z0-9_+'-]+$/.test(emoji)) throw new TeamError('emoji — имя реакции Slack без двоеточий, например ok_hand, white_check_mark, eyes');
+    let conversation: string; let ts: string;
+    if (input.messageId) {
+      const m = team.db.get<Message>('messages', input.messageId);
+      if (!m || m.projectId !== project.id) throw new TeamError(`сообщения ${input.messageId} в проекте нет`);
+      if (m.channel !== 'slack') throw new TeamError('реакции ставятся только на сообщения Slack');
+      const conv = (m.action && 'conversation' in m.action ? m.action.conversation : null) ?? m.threadId?.split(':')[0] ?? null;
+      if (!conv || !m.externalId) throw new TeamError('у этого сообщения нет метки в Slack: укажи channel_id и ts');
+      conversation = conv; ts = m.externalId;
+    } else {
+      if (!input.channelId || !input.ts) throw new TeamError('укажи message_id сообщения из aya или channel_id и ts');
+      if (!/^\d+\.\d+$/.test(input.ts)) throw new TeamError('ts — метка времени сообщения, вида 1796133144.738129');
+      const open = this.openChannels(project);
+      if (!open.includes(input.channelId)) throw new TeamError(open.length ? `в канале ${input.channelId} команда не отвечает. Открыты: ${open.join(', ')}. Для другого сообщения укажи его message_id из aya` : 'владелец не открыл команде каналы Slack: укажи message_id сообщения из aya');
+      conversation = input.channelId; ts = input.ts;
+    }
+    if (!this.channels.get('slack')?.react) throw new TeamError('канал Slack не подключён или не умеет ставить реакции');
+    const m: Message = {
+      id: newId('m'), projectId: project.id, direction: 'out', channel: 'slack', agentId: agent.id, personaId: null, kind: 'reaction', threadId: null, decisionId: null, taskId: input.taskId ?? null,
+      draftText: `:${emoji}:`, finalText: null, status: 'pending_approval', edited: false, violations: [], externalId: null, rejectReason: null,
+      action: { type: 'reaction', conversation, ts, emoji }, createdAt: now(), sentAt: null,
+    };
+    team.db.insert('messages', m);
+    team.emit({ type: 'gateway.drafted', projectId: project.id, actor: { kind: 'agent', id: agent.id }, taskId: m.taskId, summary: `${agent.alias}: реакция :${emoji}: на сообщение в канале ${conversation}`, payload: { messageId: m.id, kind: 'reaction' } });
+    await this.advance(m.id);
+    return this.message(m.id);
+  }
+
   /** What GitHub says about a pull request. Replaced in tests. */
   pullOf: (prUrl: string, ghUser: string) => Promise<PullInfo> = async (prUrl, ghUser) => {
     const m = PR_URL.exec(prUrl); if (!m) throw new TeamError(`не похоже на ссылку на PR: ${prUrl}`);
@@ -631,6 +666,13 @@ export class Gateway {
       team.db.update('messages', m.id, { status: 'sent', finalText: signed, externalId: r.externalId, sentAt: now() });
       team.emit({ type: 'gateway.sent', projectId: m.projectId, actor: agent ? { kind: 'agent', id: agent.id } : SYSTEM, taskId: m.taskId, summary: `Ответ в тред канала ${m.action.conversation} отправлен${m.attachment ? ` с файлом ${path.basename(m.attachment.path)}` : ''}`, payload: { messageId: m.id, kind: m.kind } });
       if (m.attachment && !r.externalId) this.unheard(m);
+      return this.message(m.id);
+    } else if (m.action?.type === 'reaction') {
+      const channel = this.channels.get('slack');
+      if (!channel?.react) throw new TeamError('канал Slack не подключён');
+      await channel.react(m.action.conversation, m.action.ts, m.action.emoji);
+      team.db.update('messages', m.id, { status: 'sent', finalText: m.draftText, sentAt: now() });
+      team.emit({ type: 'gateway.sent', projectId: m.projectId, actor: agent ? { kind: 'agent', id: agent.id } : SYSTEM, taskId: m.taskId, summary: `Реакция ${m.draftText} поставлена в канале ${m.action.conversation}`, payload: { messageId: m.id, kind: m.kind } });
       return this.message(m.id);
     } else if (m.action?.type === 'review_request') {
       const channel = this.channels.get('slack');

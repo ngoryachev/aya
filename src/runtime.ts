@@ -310,7 +310,7 @@ function waitingTo(team: Team, agentId: string, personaId: string): string {
   return `\n\nТвои сообщения этому человеку ещё ждут одобрения владельца:\n${rows.map((r) => `- ${r.id}: ${r.draftText.replace(/\s+/g, ' ').slice(0, 200)}`).join('\n')}\nЕсли ответ сделал какое-то из них ненужным, сними его (message_withdraw).`;
 }
 
-const ACTIVE_TOOLS = ['owner_report', 'message_send', 'thread_reply', 'agent_message', 'memory_append', 'task_create', 'task_update', 'decision_propose', 'tracker_update', 'review_mark', 'review_request', 'escalate', 'package_result', 'task_accept'];
+const ACTIVE_TOOLS = ['owner_report', 'message_send', 'thread_reply', 'slack_react', 'agent_message', 'memory_append', 'task_create', 'task_update', 'decision_propose', 'tracker_update', 'review_mark', 'review_request', 'escalate', 'package_result', 'task_accept'];
 
 export const REASON_TITLES: Record<string, string> = {
   goal_changed: 'изменения по цели',
