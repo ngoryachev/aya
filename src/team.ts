@@ -34,11 +34,10 @@ export interface TeamOptions {
 export class Team {
   readonly db: Db;
   /**
-   * The project whose team maintains aya itself: a gap reported anywhere goes first to its techlead, who answers it
-   * with a tool that already exists, turns it into work on aya or, for an access or a decision, brings it to the owner.
-   * Null: gaps go to the owner as before.
+   * Sends an escalation to the owner's assistant, who mends aya itself; null: the owner sees it in his inbox.
    */
-  gapTriage: string | null = null;
+  escalation: ((text: string) => Promise<void>) | null = null;
+  escalationsPerHour = 10;
   /** The owner's keys (bot tokens, secrets of role tool servers); set by the service. */
   secrets: Secrets | null = null;
   /** A key by name: from the owner's keys, else from the service's environment. */
@@ -452,31 +451,34 @@ export class Team {
   reportGap(agentId: string, input: { what: string; needed: string; taskId?: string | null }): { gap: Gap; added: boolean } {
     const a = this.agent(agentId); if (input.taskId) this.task(input.taskId);
     const same = input.taskId ? this.db.one<Gap>('gaps', "task_id = ? AND status = 'open'", input.taskId) : undefined;
-    if (same) return { gap: same, added: false };
+    if (same) {
+      // what a second word adds (an answer to the assistant's question, a detail) goes to him as an addition
+      if (this.escalation) this.sendEscalation(same, `[aya] дополнение к эскалации ${same.id}\nОт: ${a.alias} (${this.role(a.roleId).title}), проект «${this.project(a.projectId).name}»\n${input.what.trim()}\n${input.needed.trim()}`);
+      return { gap: same, added: false };
+    }
     const g: Gap = { id: newId('g'), projectId: a.projectId, agentId: a.id, taskId: input.taskId ?? null, what: input.what.trim(), needed: input.needed.trim(), status: 'open', note: null, createdAt: now(), closedAt: null };
     this.db.insert('gaps', g);
-    const triage = this.triager();
-    this.emit({ type: 'gap.reported', projectId: g.projectId, actor: { kind: 'agent', id: a.id }, taskId: g.taskId, summary: `${a.alias}: команде нечем сделать — ${g.what.slice(0, 140)}. Не хватает: ${g.needed.slice(0, 140)}`, payload: { gapId: g.id, ...(triage && triage.id !== a.id ? { triagedBy: triage.id } : {}) } });
-    if (triage && triage.id !== a.id) this.wake(triage.id, 'gap_triage', { gapId: g.id }, `triage:${g.id}`);
+    const author = `${a.alias} (${this.role(a.roleId).title})`;
+    const t = g.taskId ? this.db.get<Task>('tasks', g.taskId) : undefined;
+    // a looping agent must not flood the assistant: past the hourly cap of a project the record stays, unsent
+    const hourAgo = new Date(Date.now() - 3_600_000).toISOString();
+    const recent = this.db.query<{ n: number }>('SELECT COUNT(*) n FROM gaps WHERE project_id = ? AND created_at > ?', g.projectId, hourAgo)[0]!.n;
+    const escalated = !!this.escalation && recent <= this.escalationsPerHour;
+    this.emit({ type: 'gap.reported', projectId: g.projectId, actor: { kind: 'agent', id: a.id }, taskId: g.taskId, summary: `${a.alias}: команде нечем сделать — ${g.what.slice(0, 140)}. Не хватает: ${g.needed.slice(0, 140)}`, payload: { gapId: g.id, ...(escalated ? { escalated: true } : {}) } });
+    if (escalated) {
+      const text = `[aya] эскалация ${g.id}\nПроект «${this.project(g.projectId).name}», ${author}${t ? `, задача ${t.id} «${t.title}»` : ''}\nЧто нужно было сделать: ${g.what}\nЧего не хватило: ${g.needed}`;
+      this.sendEscalation(g, text);
+    }
     return { gap: g, added: true };
   }
-  /**
-   * The service started on a new version of aya: what it brought may answer an open gap. Each author of an open gap
-   * is told once, with the changes, to check its gaps and close the ones that are no longer gaps; the owner should
-   * not have to sort out the stale ones. The first start only remembers the version.
-   */
-  afterUpdate(version: string, changes: string[]) {
-    const before = this.db.setting('aya.version');
-    this.db.setSetting('aya.version', version);
-    if (!before || before === version) return;
-    const byAgent = new Map<string, string[]>();
-    for (const g of this.gaps(undefined, 'open')) byAgent.set(g.agentId, [...(byAgent.get(g.agentId) ?? []), g.id]);
-    for (const [agentId, gapIds] of byAgent) if (this.db.get('agents', agentId)) this.wake(agentId, 'aya_updated', { gapIds, changes: changes.slice(0, 40) }, `upd:${version}:${agentId}`);
+  private sendEscalation(g: Gap, text: string) {
+    void this.escalation!(text).catch((e) => this.emit({ type: 'gateway.error', projectId: g.projectId, actor: SYSTEM, taskId: g.taskId, summary: `Эскалация ${g.id} не ушла ассистенту: ${e instanceof Error ? e.message : String(e)}`, payload: { gapId: g.id } }));
   }
-  /** Who sorts out the gaps: the techlead (or else the PM) of the project that maintains aya. */
-  triager(): Agent | undefined {
-    if (!this.gapTriage || !this.db.get('projects', this.gapTriage)) return undefined;
-    return this.lead(this.gapTriage) ?? this.pm(this.gapTriage);
+  /** The assistant answers an agent about its escalation, or asks it something: this is not the owner's word. */
+  assistantNote(agentId: string, text: string): Wakeup | null {
+    const a = this.agent(agentId);
+    this.emit({ type: 'assistant.note', projectId: a.projectId, actor: SYSTEM, summary: `Ассистент → ${a.alias}: ${text.replace(/\s+/g, ' ').slice(0, 200)}`, payload: { agentId: a.id, text } });
+    return this.wake(a.id, 'assistant_note', { text });
   }
   closeGap(id: string, note?: string, by: Actor = OWNER): Gap {
     const g = this.db.get<Gap>('gaps', id); if (!g) throw new TeamError(`запись ${id} не найдена`, 404);

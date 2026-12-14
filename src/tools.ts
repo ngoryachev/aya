@@ -449,16 +449,16 @@ export const TOOLS: ToolDef[] = [
     handler: async ({ team, agent }, a) => { const m = await team.gateway.submitThreadReply({ agentId: agent.id, channelId: a.channel_id, threadTs: a.thread_ts, text: a.text, taskId: a.task_id ?? null, attachment: a.attachment ?? null }); return m.status === 'blocked' ? { not_sent: true, blocked_by_policy: m.violations } : { status: m.status, message_id: m.id, ...(m.attachment && m.status === 'pending_approval' ? { next: 'Ответ с файлом ждёт одобрения владельца. Не меняй файл до отправки.' } : {}) }; },
   },
   {
-    name: 'gap_report', description: 'Записать, что работу нечем сделать: у команды нет нужного инструмента, параметра или доступа. Это не выбор для владельца, а то, что нужно добавить команде. Вызывай вместо decision_propose, когда любой вариант сводится к «владелец делает это руками». По одной задаче хватает одной записи.',
+    name: 'escalate', description: 'Эскалация: работу нечем сделать, потому что у команды нет нужного инструмента, параметра или доступа, исполнитель не запускается или инструмент сломан. Эскалация сразу уходит ассистенту владельца. Он чинит саму aya: подскажет, как сделать тем, что уже есть, допишет недостающее или передаст владельцу то, что требует его доступа или решения. Это не выбор для владельца. Вызывай вместо decision_propose, когда любой вариант сводится к «владелец делает это руками». Одной эскалации на задачу хватает.',
     schema: { what: z.string().min(10).describe('Что нужно было сделать'), needed: z.string().min(10).describe('Чего для этого не хватило: какого инструмента, параметра, доступа'), task_id: z.string().optional() },
-    handler: ({ team, agent }, a) => { const r = team.reportGap(agent.id, { what: a.what, needed: a.needed, taskId: a.task_id ?? null }); return r.added ? { gap_id: r.gap.id, next: 'Записано, владелец это увидит. Если задача из-за этого стоит, переведи её в blocked с короткой причиной и заверши ход. Когда пробел закроют, тебя разбудят.' } : { gap_id: r.gap.id, next: `По этой задаче пробел уже записан: «${r.gap.what}». Вторую запись не делай.` }; },
+    handler: ({ team, agent }, a) => { const r = team.reportGap(agent.id, { what: a.what, needed: a.needed, taskId: a.task_id ?? null }); return r.added ? { escalation_id: r.gap.id, next: 'Эскалация ушла. Если задача из-за неё стоит, переведи задачу в blocked с короткой причиной и заверши ход. Когда ассистент ответит или закроет эскалацию, тебя разбудят.' } : { escalation_id: r.gap.id, next: `По этой задаче эскалация уже есть: «${r.gap.what}». То, что ты написал, ушло ассистенту дополнением к ней.` }; },
   },
   {
-    name: 'gap_close', description: 'Закрыть свой пробел «нечем сделать» (или пробел своего проекта, если ты ПМ), когда он больше не нужен: нашёлся способ, появился инструмент, работа сделана иначе или стала не нужна. Владелец не должен разбирать устаревшие пробелы.',
-    schema: { gap_id: z.string(), note: z.string().min(10).describe('Почему закрыт: чем сделано или почему больше не нужно') },
+    name: 'escalation_close', description: 'Закрыть свою эскалацию (или эскалацию своего проекта, если ты ПМ), когда она больше не нужна: нашёлся способ, работа сделана иначе или стала не нужна.',
+    schema: { escalation_id: z.string(), note: z.string().min(10).describe('Почему закрыта: чем сделано или почему больше не нужно') },
     handler: ({ team, agent }, a) => {
-      const g = team.gaps().find((x) => x.id === a.gap_id); if (!g) throw new TeamError(`пробел ${a.gap_id} не найден`);
-      if (g.agentId !== agent.id && team.pm(g.projectId)?.id !== agent.id && team.triager()?.id !== agent.id) throw new TeamError('это не твой пробел: закрыть его может автор, ПМ проекта или тот, кто разбирает пробелы');
+      const g = team.gaps().find((x) => x.id === a.escalation_id); if (!g) throw new TeamError(`эскалация ${a.escalation_id} не найдена`);
+      if (g.agentId !== agent.id && team.pm(g.projectId)?.id !== agent.id) throw new TeamError('это не твоя эскалация: закрыть её может автор или ПМ проекта');
       return { closed: team.closeGap(g.id, a.note, { kind: 'agent', id: agent.id }).id };
     },
   },
@@ -532,7 +532,7 @@ function ownOpenDecision(team: Team, agent: Agent, id: string) {
   return d;
 }
 
-const COMMON = ['decision_withdraw', 'message_withdraw', 'message_settle', 'goal_list', 'goal_widget_get', 'gap_report', 'gap_close', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
+const COMMON = ['decision_withdraw', 'message_withdraw', 'message_settle', 'goal_list', 'goal_widget_get', 'escalate', 'escalation_close', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
   pm: [...COMMON, 'goal_create', 'goal_layout_set', 'person_propose', 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],

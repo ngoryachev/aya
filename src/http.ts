@@ -343,6 +343,8 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
   app.post('/api/knowledge/:id/restore', (c) => c.json(team.knowledge.restore(c.req.param('id'))));
   app.get('/api/setup/export', (c) => c.json(team.knowledge.exportSetup()));
   app.post('/api/setup/import', async (c) => c.json(team.knowledge.importSetup(await c.req.json() as Setup)));
+  // the owner's assistant answers an agent about its escalation: not the owner's word, and the agent is told so
+  app.post('/api/agents/:id/assistant', async (c) => { const b = z.object({ text: z.string().min(1) }).parse(await c.req.json()); return c.json({ wakeup: team.assistantNote(c.req.param('id'), b.text) }); });
   app.post('/api/gaps/:id/close', async (c) => { const b = z.object({ note: z.string().optional() }).parse(await c.req.json().catch(() => ({}))); return c.json(team.closeGap(c.req.param('id'), b.note)); });
   app.put('/api/memory', async (c) => { const b = z.object({ memory: z.string() }).parse(await c.req.json()); team.setGlobalMemory(b.memory); return c.json({ ok: true }); });
   app.post('/api/roles', async (c) => {
