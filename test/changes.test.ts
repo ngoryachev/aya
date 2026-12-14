@@ -198,6 +198,13 @@ describe('changed', () => {
       { tool: 'message_withdraw', run: () => as(pm, 'message_withdraw', { message_id: created.message.message_id, why: 'уже ответили' })(), want: [{ kind: 'message', projectId: P }] },
       { tool: 'message_settle', run: as(pm, 'message_settle', { message_id: sent.id, why: 'ответили устно' }), want: [{ kind: 'message', id: sent.id, projectId: P }] },
       { tool: 'task_submit', run: as(dasha, 'task_submit', { task_id: tOwn.id, branch: 'feature/x', pr_url: 'https://github.com/acme/app/pull/7', summary: 'сделано и проверено локально' }), want: [{ kind: 'task', id: tOwn.id, projectId: P }] },
+      { tool: 'alarm_set', run: async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aya-sounds-')); fs.writeFileSync(path.join(dir, 'siren.wav'), 'x');
+        team.alarms.dir = dir; team.alarms.ringer = async () => {};
+        created.alarm = await as(pm, 'alarm_set', { when: '2099-01-01T09:00', title: 'Звонок: Daily' })();
+      }, want: 'none' },
+      { tool: 'alarm_list', run: as(pm, 'alarm_list', {}), want: 'none' },
+      { tool: 'alarm_cancel', run: () => as(pm, 'alarm_cancel', { alarm_id: created.alarm.alarm_id })(), want: 'none' },
       { tool: 'artifact_read', run: async () => {
         const real = globalThis.fetch;
         globalThis.fetch = (async (u: string) => new Response(String(u).startsWith('https://claude.ai/') ? '<html data-frame-uchost="ab-1.frame.claudeusercontent.com"></html>' : '<p>Описание фикса</p>')) as typeof fetch;
