@@ -198,6 +198,11 @@ describe('changed', () => {
       { tool: 'message_withdraw', run: () => as(pm, 'message_withdraw', { message_id: created.message.message_id, why: 'уже ответили' })(), want: [{ kind: 'message', projectId: P }] },
       { tool: 'message_settle', run: as(pm, 'message_settle', { message_id: sent.id, why: 'ответили устно' }), want: [{ kind: 'message', id: sent.id, projectId: P }] },
       { tool: 'task_submit', run: as(dasha, 'task_submit', { task_id: tOwn.id, branch: 'feature/x', pr_url: 'https://github.com/acme/app/pull/7', summary: 'сделано и проверено локально' }), want: [{ kind: 'task', id: tOwn.id, projectId: P }] },
+      { tool: 'artifact_read', run: async () => {
+        const real = globalThis.fetch;
+        globalThis.fetch = (async (u: string) => new Response(String(u).startsWith('https://claude.ai/') ? '<html data-frame-uchost="ab-1.frame.claudeusercontent.com"></html>' : '<p>Описание фикса</p>')) as typeof fetch;
+        try { return await as(pm, 'artifact_read', { url: 'https://claude.ai/artifact/Fix1' })(); } finally { globalThis.fetch = real; }
+      }, want: 'none' },
       { tool: 'outside_read', run: as(pm, 'outside_read', { request: 'прочитай канал', reason: 'нужно для задачи' }), want: [{ kind: 'message', projectId: P }] },
       { tool: 'agent_message', run: as(pm, 'agent_message', { to: 'Тимур', text: 'посмотри задачу' }), want: [{ kind: 'agent', id: lead.id, projectId: P }] },
       { tool: 'memory_append', run: async () => { await as(pm, 'memory_append', { scope: 'agent', text: 'своё' })(); await as(pm, 'memory_append', { scope: 'project', text: 'общее' })(); await as(pm, 'memory_append', { scope: 'role', text: 'роли' })(); }, want: [{ kind: 'agent', id: pm.id, projectId: P }, { kind: 'project', id: P }, { kind: 'meta', id: pm.roleId }] },
