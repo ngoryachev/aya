@@ -54,7 +54,7 @@ export class Runtime {
 
   constructor(private team: Team, private runner: AgentRunner, private opts: RuntimeOptions = {}) {
     this.maxConcurrent = opts.maxConcurrent ?? 3;
-    this.maxRunsPerHour = opts.maxRunsPerHour ?? 40;
+    this.maxRunsPerHour = opts.maxRunsPerHour ?? (Number(process.env.AYA_MAX_RUNS_PER_HOUR) || 60);
     team.onWake(() => this.pump());
     if (runner.brief) team.knowledge.think = (system, prompt) => runner.brief!(system, prompt, 300_000);
     if (runner.brief) team.gateway.substitute = (persona, text, decision) => runner.brief!(
