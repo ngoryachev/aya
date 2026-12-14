@@ -97,6 +97,7 @@ describe('changed', () => {
       { route: 'PATCH /api/agents/:id', run: () => call('PATCH', `/agents/${dasha.id}`, { alias: 'Дарья' }), want: [{ kind: 'agent', id: dasha.id, projectId: P }] },
       { route: 'POST /api/agents', run: () => call('POST', '/agents', { projectId: P, alias: 'Новенький', role: 'developer' }), want: [{ kind: 'agent', projectId: P }] },
       { route: 'POST /api/agents/:id/interrupt', run: () => call('POST', `/agents/${pm.id}/interrupt`, {}), want: 'none', note: 'only an event; the end of the interrupted turn writes the agent' },
+      { route: 'POST /api/agents/:id/assistant', run: () => call('POST', `/agents/${pm.id}/assistant`, { text: 'вызови executor_review с номером PR' }), want: [{ kind: 'agent', id: pm.id, projectId: P }] },
       { route: 'POST /api/agents/:id/note', run: () => call('POST', `/agents/${pm.id}/note`, { text: 'ещё поручение' }), want: [{ kind: 'assignment', projectId: P }, { kind: 'agent', id: pm.id, projectId: P }] },
       { route: 'PATCH /api/agents/:id/memory', run: () => call('PATCH', `/agents/${pm.id}/memory`, { memory: 'm' }), want: [{ kind: 'agent', id: pm.id, projectId: P }] },
       { route: 'PUT /api/secrets/:name', run: () => call('PUT', '/secrets/X_KEY', { value: 'v' }), want: 'none', note: 'keys live in a file, not in the database' },
@@ -228,14 +229,14 @@ describe('changed', () => {
       { tool: 'owner_report', run: as(pm, 'owner_report', { text: 'Заказчик перенёс срок на неделю' }), want: [{ kind: 'meta', id: 'reports', projectId: P }] },
       { tool: 'report_settle', run: async () => { const open = await as(pm, 'report_settle', {})(); return as(pm, 'report_settle', { report_id: open.open[0].report_id, why: 'владелец уже знает' })(); }, want: [{ kind: 'meta', projectId: P }] },
       { tool: 'thread_reply', run: as(pm, 'thread_reply', { channel_id: 'C0PODCHAN1', thread_ts: '300.000001', text: 'Да, работает' }), want: [{ kind: 'message', projectId: P }] },
-      { tool: 'gap_report', run: as(dasha, 'gap_report', { what: 'Настроить мониторинг ошибок', needed: 'токен доступа к мониторингу' }), want: [{ kind: 'meta', projectId: P }] },
+      { tool: 'escalate', run: as(dasha, 'escalate', { what: 'Настроить мониторинг ошибок', needed: 'токен доступа к мониторингу' }), want: [{ kind: 'meta', projectId: P }] },
       { tool: 'task_accept', run: as(vera, 'task_accept', { task_id: tCheck.id, passed: true, notes: 'собрал и прошёл сценарий целиком' }), want: [{ kind: 'task', id: tCheck.id, projectId: P }] },
       { tool: 'goal_list', run: as(pm, 'goal_list', {}), want: 'none' },
       { tool: 'goal_create', run: as(pm, 'goal_create', { title: 'Вторая цель', done_criterion: 'в проде' }), want: [{ kind: 'goal', projectId: P }] },
       { tool: 'goal_layout_set', run: as(pm, 'goal_layout_set', { goal_id: goal.id, layout: { tracks: [{ title: 'Бэкенд', items: [] }], assembly: [] } }), want: [{ kind: 'goal', id: goal.id, projectId: P }] },
       { tool: 'goal_widget_get', run: as(pm, 'goal_widget_get', { goal_id: goal.id }), want: 'none' },
       // an agent closes a gap itself (main after 13ad59c): the gap changes, its author is woken
-      ...(TOOLS.some((t) => t.name === 'gap_close') ? [{ tool: 'gap_close', run: as(pm, 'gap_close', { gap_id: gapToClose.id, note: 'стенд нашёлся у соседней команды' }), want: [{ kind: 'meta' as const, id: gapToClose.id, projectId: P }, { kind: 'agent' as const, id: dasha.id, projectId: P }] }] : []),
+      ...(TOOLS.some((t) => t.name === 'escalation_close') ? [{ tool: 'escalation_close', run: as(pm, 'escalation_close', { escalation_id: gapToClose.id, note: 'стенд нашёлся у соседней команды' }), want: [{ kind: 'meta' as const, id: gapToClose.id, projectId: P }, { kind: 'agent' as const, id: dasha.id, projectId: P }] }] : []),
     ];
     expect(cases.map((c) => c.tool).sort()).toEqual(TOOLS.map((t) => t.name).sort());
     for (const k of cases) {

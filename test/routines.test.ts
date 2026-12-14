@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { makeTeam } from './fakes.js';
 import { callTool, toolsFor } from '../src/tools.js';
+import { OWNER } from '../src/team.js';
 import { createProject } from '../src/seed.js';
 import { newId, now } from '../src/db.js';
 import type { Message } from '../src/types.js';
@@ -107,59 +108,64 @@ describe('work without code', () => {
   });
 });
 
-describe('gaps the team had nothing to do with', () => {
-  it('are closed by their author or the PM, and rechecked by their authors after an update of the system', async () => {
+describe('escalations', () => {
+  it('are closed by their author or the PM, and the one who closed it is not woken', async () => {
     const c = makeTeam();
     const p = createProject(c.team, { name: 'Своё', goal: 'x', executor: 'fake', start: false, team: [{ alias: 'Майя', role: 'pm' }, { alias: 'Тимур', role: 'techlead', boss: 'Майя' }, { alias: 'Дима', role: 'developer', boss: 'Тимур' }] });
     const maya = c.team.agentByAlias(p.id, 'Майя'); const timur = c.team.agentByAlias(p.id, 'Тимур'); const dima = c.team.agentByAlias(p.id, 'Дима');
     const g1 = c.team.reportGap(timur.id, { what: 'Закрыть служебную задачу', needed: 'перехода в done без PR' }).gap;
     const g2 = c.team.reportGap(timur.id, { what: 'Приложить файл к тикету', needed: 'вложений в tracker_update' }).gap;
-    const close = (agent: typeof maya, gap_id: string) => callTool(toolsFor(c.team.role(agent.roleId).name, []).find((t) => t.name === 'gap_close')!, { team: c.team, agent }, { gap_id, note: 'теперь есть инструмент, сделано' });
-
-    // the first start only remembers the version; a new one sends the authors to check their gaps
-    c.team.afterUpdate('v1', []);
-    expect(c.team.db.all('wakeups', "reason = 'aya_updated'")).toHaveLength(0);
-    c.team.afterUpdate('v2', ['Agents close work without code themselves']);
-    const w = c.team.db.all<{ agentId: string; payload: { gapIds: string[]; changes: string[] } }>('wakeups', "reason = 'aya_updated'");
-    expect(w).toHaveLength(1);
-    expect(w[0]).toMatchObject({ agentId: timur.id, payload: { gapIds: [g1.id, g2.id], changes: ['Agents close work without code themselves'] } });
-    c.team.afterUpdate('v2', []);
-    expect(c.team.db.all('wakeups', "reason = 'aya_updated'")).toHaveLength(1);
-
-    expect((await close(dima, g1.id)).text).toContain('не твой пробел');
+    const close = (agent: typeof maya, escalation_id: string) => callTool(toolsFor(c.team.role(agent.roleId).name, []).find((t) => t.name === 'escalation_close')!, { team: c.team, agent }, { escalation_id, note: 'теперь есть инструмент, сделано' });
+    expect((await close(dima, g1.id)).text).toContain('не твоя эскалация');
     expect((await close(timur, g1.id)).isError).toBe(false);
     expect((await close(maya, g2.id)).isError).toBe(false);
     expect(c.team.gaps(p.id, 'open')).toHaveLength(0);
-    // the one who closed it is not woken about it
     expect(c.team.db.all<{ agentId: string }>('wakeups', "reason = 'gap_closed'").map((x) => x.agentId)).toEqual([timur.id]);
   });
-});
 
-describe('gap triage', () => {
-  it('sends a new gap to the techlead of the team that maintains aya, not to the owner, and lets it close the gap with the way to do it', async () => {
-    const c = makeTeam(); const sent: string[] = [];
+  it('go to the owner\'s assistant at once, not to the owner, with additions and a cap, and his answer wakes the agent as not the owner\'s word', async () => {
+    const c = makeTeam(); const sent: string[] = []; const toAssistant: string[] = [];
     const { OwnerNotifier } = await import('../src/notify.js');
     const n = new OwnerNotifier(c.team, { send: async (t) => { sent.push(t); } }, 'http://aya.test', 60_000);
-    const work = createProject(c.team, { name: 'Работа', goal: 'x', executor: 'fake', start: false, team: [{ alias: 'Майя', role: 'pm' }] });
-    const ayaTeam = createProject(c.team, { name: 'Своё', goal: 'x', executor: 'fake', start: false, team: [{ alias: 'Маша', role: 'pm' }, { alias: 'Тимур', role: 'techlead', boss: 'Маша' }] });
-    const maya = c.team.agentByAlias(work.id, 'Майя'); const timur = c.team.agentByAlias(ayaTeam.id, 'Тимур');
+    const work = createProject(c.team, { name: 'Работа', goal: 'x', executor: 'fake', start: false, team: [{ alias: 'Майя', role: 'pm' }, { alias: 'Тимур', role: 'techlead', boss: 'Майя' }] });
+    const maya = c.team.agentByAlias(work.id, 'Майя'); const timur = c.team.agentByAlias(work.id, 'Тимур');
 
-    // without triage the owner hears of it as before
+    // with no assistant the owner hears of it as before
     c.team.reportGap(maya.id, { what: 'Ответить в чужой тред', needed: 'инструмента ответа в тред' });
     await n.flush(); expect(sent.join('\n')).toContain('команде нечем сделать');
 
-    c.team.gapTriage = ayaTeam.id; sent.length = 0;
-    const g = c.team.reportGap(maya.id, { what: 'Снять ожидание ответа', needed: 'способа закрыть ожидание' }).gap;
-    await n.flush(); expect(sent.join('\n')).not.toContain('команде нечем сделать');
-    const w = c.team.db.all<{ agentId: string; payload: { gapId: string } }>('wakeups', "reason = 'gap_triage'");
-    expect(w.map((x) => [x.agentId, x.payload.gapId])).toEqual([[timur.id, g.id]]);
-
-    const r = await callTool(toolsFor('techlead', []).find((t) => t.name === 'gap_close')!, { team: c.team, agent: timur }, { gap_id: g.id, note: 'есть message_settle: закрой им ожидание' });
+    c.team.escalation = async (t) => { toAssistant.push(t); }; sent.length = 0;
+    const task = c.team.createTask({ projectId: work.id, title: 'Ревью чужого PR' }, OWNER);
+    const r = await callTool(toolsFor('techlead', []).find((t) => t.name === 'escalate')!, { team: c.team, agent: timur }, { what: 'Запустить ревью PR без публикации', needed: 'инструмента запуска ревью', task_id: task.id });
     expect(r.isError).toBe(false);
-    expect(c.team.db.all<{ agentId: string }>('wakeups', "reason = 'gap_closed'").map((x) => x.agentId)).toEqual([maya.id]);
-    // the triager's own gap is not sent to itself
-    c.team.reportGap(timur.id, { what: 'Своё дело без инструмента', needed: 'инструмента для дела' });
-    expect(c.team.db.all('wakeups', "reason = 'gap_triage'")).toHaveLength(1);
+    await n.flush(); expect(sent.join('\n')).not.toContain('команде нечем сделать');
+    expect(toAssistant).toHaveLength(1);
+    expect(toAssistant[0]).toMatch(/^\[aya\] эскалация g_/);
+    expect(toAssistant[0]).toContain('Проект «Работа», Тимур'); expect(toAssistant[0]).toContain(task.id); expect(toAssistant[0]).toContain('инструмента запуска ревью');
+    expect(c.team.db.all('wakeups', "reason = 'gap_triage'")).toHaveLength(0);
+
+    // a second word on the same task is no new record: it goes to the assistant as an addition
+    const again = c.team.reportGap(maya.id, { what: 'Ответ ассистенту: PR #12', needed: 'репозиторий app, ветка v2', taskId: task.id });
+    expect(again.added).toBe(false); expect(c.team.gaps(work.id, 'open')).toHaveLength(2);
+    expect(toAssistant[1]).toContain(`дополнение к эскалации ${again.gap.id}`); expect(toAssistant[1]).toContain('PR #12');
+
+    // his answer wakes the agent, and the agent is told whose word it is
+    const w = c.team.assistantNote(timur.id, 'Инструмент executor_review, вызови его с номером PR');
+    expect(w?.reason).toBe('assistant_note');
+    const prompt = c.runtime.wakePrompt(w!);
+    expect(prompt).toContain('Ассистент владельца'); expect(prompt).toContain('это не слово владельца'); expect(prompt).toContain('executor_review');
+
+    // a looping agent does not flood him: past the hourly cap the records stay, unsent
+    c.team.escalationsPerHour = 2; toAssistant.length = 0;
+    for (let i = 0; i < 3; i++) c.team.reportGap(maya.id, { what: `Дело без инструмента номер ${i}`, needed: 'инструмента для этого дела' });
+    expect(toAssistant).toHaveLength(0);
+    expect(c.team.gaps(work.id, 'open')).toHaveLength(5);
+
+    // a send that failed is told in the feed
+    c.team.escalationsPerHour = 100; c.team.escalation = async () => { throw new Error('бот недоступен'); };
+    c.team.reportGap(timur.id, { what: 'Ещё одно дело без инструмента', needed: 'инструмента для дела' });
+    await new Promise((res) => setTimeout(res, 0));
+    expect(c.team.events({ limit: 5 }).some((e) => e.type === 'gateway.error' && e.summary.includes('не ушла ассистенту'))).toBe(true);
     n.close();
   });
 });
