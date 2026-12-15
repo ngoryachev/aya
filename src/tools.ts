@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { newId, now } from './db.js';
-import { CLASS_TITLES, DECISION_CLASSES, TASK_STATUSES, type Agent, type Decider, type Decision, type Package, type Task, type WidgetBlocker, type WidgetItem, type WidgetTask } from './types.js';
+import { CLASS_TITLES, DECISION_CLASSES, TASK_STATUSES, type Agent, type Message, type Decider, type Decision, type Package, type Task, type WidgetBlocker, type WidgetItem, type WidgetTask } from './types.js';
 import { TeamError, type Actor, type Team } from './team.js';
 import { layoutSchema } from './goals.js';
 import { readArtifact } from './artifact.js';
@@ -163,6 +163,27 @@ export const TOOLS: ToolDef[] = [
     name: 'message_settle', description: 'Больше не ждать ответа на отправленное сообщение: человек ответил по-другому (в другом треде, в разговоре), или вопрос отпал. Пока ответа ждут, оно держит задачу на доске цели как блокер «ждём ответа»; после этого не держит. Само сообщение не меняется. Может автор сообщения или ПМ проекта.',
     schema: { message_id: z.string(), why: z.string().min(3).describe('Почему ответа больше не ждём, одной фразой') },
     handler: ({ team, agent }, a) => { team.gateway.settle(a.message_id, agent.id, a.why); return 'Ответа больше не ждём.'; },
+  },
+  {
+    name: 'correspondence', description: 'Переписка проекта с человеком или внешним исполнителем: что ему писали и что он отвечал, с id сообщений, временем и статусом, старые сверху. Сообщения, которые пришли тебе в прошлых ходах, в памяти хода не остаются: перечитывай их здесь. Можно сузить до задачи и до времени.',
+    schema: {
+      persona: z.string().describe('Имя человека, как в team_roster или в сообщениях'),
+      task_id: z.string().optional().describe('Только сообщения по этой задаче'),
+      since: z.string().optional().describe('Только сообщения не раньше этого момента, например 2026-12-14 или 2026-12-14T15:00'),
+      limit: z.number().int().min(1).max(100).optional().describe('Сколько последних сообщений вернуть, по умолчанию 30'),
+    },
+    handler: ({ team, agent }, a) => {
+      const per = team.personaByName(a.persona);
+      const where = ["project_id = ?", "persona_id = ?", "status NOT IN ('withdrawn')"]; const args: string[] = [agent.projectId, per.id];
+      if (a.task_id) { where.push('task_id = ?'); args.push(a.task_id); }
+      if (a.since) { const d = new Date(a.since); if (Number.isNaN(d.getTime())) throw new TeamError(`since: не понимаю момент «${a.since}»`); where.push('created_at >= ?'); args.push(d.toISOString()); }
+      const rows = team.db.all<Message>('messages', `${where.join(' AND ')} ORDER BY created_at DESC LIMIT ${a.limit ?? 30}`, ...args).reverse();
+      if (!rows.length) return `С ${per.name} в этом проекте${a.task_id ? ` по задаче ${a.task_id}` : ''} переписки нет.`;
+      return rows.map((m) => ({
+        id: m.id, at: m.createdAt, from: m.direction === 'in' ? (m.author ?? per.name) : (m.agentId ? team.db.get<Agent>('agents', m.agentId)?.alias ?? 'команда' : 'владелец'),
+        to: m.direction === 'in' ? 'команда' : per.name, status: m.status, task: m.taskId ?? undefined, text: (m.finalText ?? m.draftText ?? '').slice(0, 4000),
+      }));
+    },
   },
   {
     name: 'decision_get', description: 'Состояние решения: варианты, кто решает, что выбрано.',
@@ -561,7 +582,7 @@ function ownOpenDecision(team: Team, agent: Agent, id: string) {
   return d;
 }
 
-const COMMON = ['artifact_read', 'slack_react', 'decision_withdraw', 'message_withdraw', 'message_settle', 'goal_list', 'goal_widget_get', 'escalate', 'escalation_close', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
+const COMMON = ['correspondence', 'artifact_read', 'slack_react', 'decision_withdraw', 'message_withdraw', 'message_settle', 'goal_list', 'goal_widget_get', 'escalate', 'escalation_close', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
   pm: [...COMMON, 'goal_create', 'goal_layout_set', 'person_propose', 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],
