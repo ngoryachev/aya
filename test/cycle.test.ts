@@ -852,6 +852,13 @@ describe('gateway', () => {
     await c.runtime.settle();
     const second = woken.filter((w) => w.reason === 'handoff_pause')[1]!;
     expect((second.payload.messageIds as string[]).map((id) => c.team.gateway.message(id).draftText)).toEqual(['Вопрос: сливать в develop?']);
+    // a later turn has not got the journal in its context: it reads it back
+    expect(text).toMatch(/correspondence/);
+    const { toolsFor } = await import('../src/tools.js');
+    const read = toolsFor('pm', []).find((t) => t.name === 'correspondence')!;
+    const log = await read.handler({ team: c.team, agent: pm }, { persona: 'Робокоп' }) as { from: string; text: string }[];
+    expect(log.map((x) => x.text)).toEqual([`[${pm.alias} · ПМ] Проверь APP-1 на Маке и почини, что найдёшь.`, 'Начал, собираю.', 'Тесты прошли, открыл PR.', 'Вопрос: сливать в develop?']);
+    expect(log[0]!.from).toBe(pm.alias); expect(log[1]!.from).toBe('Робокоп');
   });
 
   it('an approved message that could not go out stays waiting, and the failure is in the feed', async () => {

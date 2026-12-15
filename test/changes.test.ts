@@ -191,6 +191,7 @@ describe('changed', () => {
       { tool: 'precedent_search', run: as(dasha, 'precedent_search', { query: 'кэш' }), want: 'none' },
       { tool: 'decision_propose', run: async () => { created.decision = await as(dasha, 'decision_propose', { title: 'Формат дат', context: 'нужен формат', options: [{ key: 'A', label: 'ISO' }, { key: 'B', label: 'unix' }], recommendation: 'A', rationale: 'стандарт', ...sameAs, proposed_decider: { kind: 'owner' } })(); }, want: [{ kind: 'decision', projectId: P }] },
       { tool: 'decision_withdraw', run: () => as(dasha, 'decision_withdraw', { decision_id: created.decision.decision.id, why: 'вопрос отпал' })(), want: [{ kind: 'decision', projectId: P }] },
+      { tool: 'correspondence', run: as(pm, 'correspondence', { persona: 'Ира' }), want: 'none' },
       { tool: 'decision_get', run: as(lead, 'decision_get', { decision_id: awaitLead.id }), want: 'none' },
       { tool: 'decision_decide', run: as(lead, 'decision_decide', { decision_id: awaitLead.id, chosen: 'A', comment: 'так проще' }), want: [{ kind: 'decision', id: awaitLead.id, projectId: P }] },
       { tool: 'style_guide', run: as(pm, 'style_guide', { persona: 'Ира' }), want: 'none' },
