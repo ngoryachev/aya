@@ -177,7 +177,7 @@ export const TOOLS: ToolDef[] = [
       const where = ["project_id = ?", "persona_id = ?", "status NOT IN ('withdrawn')"]; const args: string[] = [agent.projectId, per.id];
       if (a.task_id) { where.push('task_id = ?'); args.push(a.task_id); }
       if (a.since) { const d = new Date(a.since); if (Number.isNaN(d.getTime())) throw new TeamError(`since: не понимаю момент «${a.since}»`); where.push('created_at >= ?'); args.push(d.toISOString()); }
-      const rows = team.db.all<Message>('messages', `${where.join(' AND ')} ORDER BY created_at DESC LIMIT ${a.limit ?? 30}`, ...args).reverse();
+      const rows = team.db.all<Message>('messages', `${where.join(' AND ')} ORDER BY created_at DESC, rowid DESC LIMIT ${a.limit ?? 30}`, ...args).reverse();
       if (!rows.length) return `С ${per.name} в этом проекте${a.task_id ? ` по задаче ${a.task_id}` : ''} переписки нет.`;
       return rows.map((m) => ({
         id: m.id, at: m.createdAt, from: m.direction === 'in' ? (m.author ?? per.name) : (m.agentId ? team.db.get<Agent>('agents', m.agentId)?.alias ?? 'команда' : 'владелец'),
@@ -339,7 +339,7 @@ export const TOOLS: ToolDef[] = [
     schema: {
       task_id: z.string(), pr_number: z.number().int().positive().describe('Номер PR в репозитории проекта'),
       repo: z.string().optional().describe('Имя репозитория, если в проекте их несколько'),
-      review_mode: z.enum(['conceptual', 'line']).default('conceptual').describe('conceptual: ревью по сути изменений; line: построчные замечания. По умолчанию conceptual'),
+      review_mode: z.enum(['conceptual', 'line']).default('line').describe('line: построчные замечания; conceptual: ревью по сути изменений. По умолчанию line'),
       publish: z.boolean().default(false).describe('true: опубликовать ревью на GitHub, а чистое ревью — одобрением PR. По умолчанию false: на GitHub ничего не уходит'),
       restart: z.boolean().optional().describe('true: прервать идущий запуск исполнителя по задаче и начать ревью заново. Сделанное им пропадает'),
     },

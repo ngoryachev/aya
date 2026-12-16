@@ -54,10 +54,10 @@ describe('executor_review', () => {
     expect(ROLE_TOOLS.techlead).not.toContain('executor_start');
   });
 
-  it('starts a review with nothing published by default and marks the task as a review', async () => {
+  it('starts a line-level review with nothing published by default and marks the task as a review', async () => {
     const t = await startReview(reviewTask());
     const run = c.executor.tasks.get(t.executorRef!)!;
-    expect(run.review).toEqual({ prNumber: 42, reviewMode: 'conceptual', publish: false });
+    expect(run.review).toEqual({ prNumber: 42, reviewMode: 'line', publish: false });
     expect(t).toMatchObject({ status: 'in_progress', executorKind: 'review', reviewPr: 42, reviewOutcome: null, prUrl: null, branch: null, executorStatus: 'created' });
     expect(events('executor.started').at(-1)!.summary).toContain('PR #42');
   });
