@@ -236,6 +236,8 @@ export interface Message {
   violations: string[]; externalId: string | null; rejectReason: string | null;
   /** tracker writes: what to do on the outside when the message is sent */
   action: { type: 'tracker_update'; key: string; status?: string; comment?: string; attachment?: string }
+    /** a new issue in the tracker; people read it, so it waits for the owner like a comment */
+    | { type: 'tracker_create'; project: string; issueType: string; title: string; description: string; labels: string[] }
     /** the owner's review of a pull request, shown in the team's review channel: a line in the thread and a reaction on the message */
     | { type: 'review_mark'; conversation: string; ts: string; emoji: string; prUrl: string; reviewUrl: string }
     /** the owner's own pull request, announced in the review channel for the reviewers */

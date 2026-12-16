@@ -76,6 +76,8 @@ export interface Tracker {
   list(project?: string): Promise<TrackerIssue[]>;
   /** `attachment`: a file to attach to the issue, by its path. */
   update(key: string, patch: { status?: string; comment?: string; author?: string; attachment?: string }): Promise<TrackerIssue>;
+  /** A new issue in a tracker project; returns it with the key the tracker gave it. */
+  open(input: { project: string; type: string; title: string; description: string; labels: string[] }): Promise<TrackerIssue>;
 }
 /** What a file attached to a tracker issue or to a message may weigh. */
 export const MAX_ATTACHMENT = 10 * 1024 * 1024;
@@ -101,6 +103,10 @@ export class MockTracker implements Tracker {
     const i: TrackerIssue = { key: input.key, project: input.project, title: input.title, description: input.description ?? '', status: input.status ?? 'To Do', comments: [], createdAt: now(), updatedAt: now() };
     this.team.db.insert('tracker_issues', i);
     return i;
+  }
+  async open(input: { project: string; type: string; title: string; description: string; labels: string[] }) {
+    const n = Math.max(0, ...(await this.list(input.project)).map((i) => Number(i.key.split('-')[1]) || 0)) + 1;
+    return this.create({ key: `${input.project}-${n}`, project: input.project, title: input.title, description: input.description });
   }
   async update(key: string, patch: { status?: string; comment?: string; author?: string; attachment?: string }) {
     const i = await this.get(key); if (!i) throw new TeamError(`задача ${key} не найдена в трекере`, 404);
@@ -499,6 +505,29 @@ export class Gateway {
     return this.message(m.id);
   }
 
+  /** A new issue in the tracker: people will read it, so it is a text like a comment, with the same approval and log. */
+  async submitTrackerCreate(input: { agentId: string; project?: string; type?: string; title: string; description: string; labels?: string[]; taskId?: string | null }): Promise<Message> {
+    const { team } = this; const agent = team.agent(input.agentId); const project = team.project(agent.projectId);
+    const key = (input.project ?? (/^[A-Z][A-Z0-9]*$/.test(project.trackerProject ?? '') ? project.trackerProject! : '')).trim();
+    if (!/^[A-Z][A-Z0-9]*$/.test(key)) throw new TeamError('укажи ключ проекта в трекере (project), например APP');
+    const title = input.title.trim(); const description = input.description.trim();
+    if (!title) throw new TeamError('нужен заголовок задачи');
+    const issueType = input.type?.trim() || 'Task'; const labels = (input.labels ?? []).map((l) => l.trim()).filter(Boolean);
+    if (labels.some((l) => /\s/.test(l))) throw new TeamError('метка в трекере не может содержать пробелов');
+    const text = [`Новая задача в ${key} (${issueType}${labels.length ? `, метки: ${labels.join(', ')}` : ''})`, `Заголовок: ${title}`, description ? `Описание:\n${description}` : ''].filter(Boolean).join('\n');
+    const violations = this.checkPolicy(project, `${title}\n${description}`);
+    const m: Message = {
+      id: newId('m'), projectId: project.id, direction: 'out', channel: 'tracker', agentId: agent.id, personaId: null, kind: 'tracker', threadId: null, decisionId: null, taskId: input.taskId ?? null,
+      draftText: text, finalText: null, status: violations.length ? 'blocked' : 'pending_approval', edited: false, violations, externalId: null, rejectReason: null,
+      action: { type: 'tracker_create', project: key, issueType, title, description, labels }, createdAt: now(), sentAt: null,
+    };
+    team.db.insert('messages', m);
+    if (violations.length) { team.emit({ type: 'gateway.blocked', projectId: project.id, actor: { kind: 'agent', id: agent.id }, summary: `Новая задача в трекере остановлена политикой: ${violations.join('; ')}`, payload: { messageId: m.id, violations } }); return m; }
+    team.emit({ type: 'gateway.drafted', projectId: project.id, actor: { kind: 'agent', id: agent.id }, taskId: m.taskId, summary: `Новая задача в трекере ${key}: ${title}`, payload: { messageId: m.id, kind: 'tracker' } });
+    await this.advance(m.id);
+    return this.message(m.id);
+  }
+
   /**
    * An agent asks to read something outside. Let through at once the result is returned; when the owner wants to see
    * such requests first, the agent is woken with the result after the approval.
@@ -659,6 +688,11 @@ export class Gateway {
     let externalId: string | null = null; let threadId = m.threadId; let noEcho = false;
     if (m.action?.type === 'tracker_update') {
       await this.tracker.update(m.action.key, { status: m.action.status, comment: m.action.comment ? sign(m.action.comment) : undefined, author: agent?.alias, attachment: m.action.attachment });
+    } else if (m.action?.type === 'tracker_create') {
+      // the owner may have corrected the title or the description in the card: his text is what goes out
+      const a = m.action; const title = /^Заголовок: (.+)$/m.exec(text)?.[1]?.trim() || a.title; const description = text.split(/^Описание:\n/m)[1]?.trim() ?? a.description;
+      const made = await this.tracker.open({ project: a.project, type: a.issueType, title, description: sign(description), labels: a.labels });
+      externalId = made.key; threadId = made.key;
     } else if (m.action?.type === 'thread_reply') {
       const channel = this.channels.get('slack');
       if (!channel) throw new TeamError('канал Slack не подключён');
@@ -707,7 +741,7 @@ export class Gateway {
       }
     }
     team.db.update('messages', m.id, { status: 'sent', finalText: signed, externalId, threadId, sentAt: now() });
-    team.emit({ type: 'gateway.sent', projectId: m.projectId, actor: agent ? { kind: 'agent', id: agent.id } : SYSTEM, decisionId: m.decisionId, taskId: m.taskId, summary: m.action?.type === 'tracker_update' ? `В трекер ${m.action.key}: ${m.draftText.replace(/\n/g, '; ')}` : `Отправлено ${agent?.alias ?? ''} → ${m.action?.type === 'channel_post' ? `канал ${m.action.conversation}, ` : ''}${team.persona(m.personaId!).name}`, payload: { messageId: m.id, channel: m.channel } });
+    team.emit({ type: 'gateway.sent', projectId: m.projectId, actor: agent ? { kind: 'agent', id: agent.id } : SYSTEM, decisionId: m.decisionId, taskId: m.taskId, summary: m.action?.type === 'tracker_update' ? `В трекер ${m.action.key}: ${m.draftText.replace(/\n/g, '; ')}` : m.action?.type === 'tracker_create' ? `В трекере создана задача ${externalId}: ${m.action.title}` : `Отправлено ${agent?.alias ?? ''} → ${m.action?.type === 'channel_post' ? `канал ${m.action.conversation}, ` : ''}${team.persona(m.personaId!).name}`, payload: { messageId: m.id, channel: m.channel } });
     if (m.attachment && !externalId) this.unheard(m);
     if (noEcho) this.unreplied(m);
     const sent = this.message(m.id);

@@ -20,6 +20,7 @@ function whereTo(team: Team, m: Message): string {
   const who = m.personaId ? team.persona(m.personaId).name : null;
   const a = m.action;
   if (a?.type === 'tracker_update') return `трекер ${a.key}`;
+  if (a?.type === 'tracker_create') return `трекер ${a.project}, новая задача`;
   if (a?.type === 'review_mark' || a?.type === 'review_request') return 'канал ревью';
   if (a?.type === 'thread_reply') return `${who ?? 'тред'} (ответ в треде канала)`;
   if (a?.type === 'reaction') return `реакция в Slack на сообщение (канал ${a.conversation})`;

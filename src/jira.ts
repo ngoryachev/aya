@@ -89,6 +89,13 @@ export class JiraTracker implements Tracker {
     return (r?.issues ?? []).map((i) => this.issue(i));
   }
 
+  async open(input: { project: string; type: string; title: string; description: string; labels: string[] }): Promise<TrackerIssue> {
+    if (!/^[A-Z][A-Z0-9]*$/.test(input.project)) throw new TeamError(`«${input.project}» не похоже на ключ проекта`);
+    const r = await this.call<{ key: string }>('POST', '/rest/api/3/issue', { fields: { project: { key: input.project }, issuetype: { name: input.type }, summary: input.title, ...(input.description ? { description: textToAdf(input.description) } : {}), ...(input.labels.length ? { labels: input.labels } : {}) } });
+    if (!r?.key) throw new TeamError(`Jira не создала задачу в ${input.project}`);
+    return (await this.get(r.key))!;
+  }
+
   async update(key: string, patch: { status?: string; comment?: string; author?: string; attachment?: string }): Promise<TrackerIssue> {
     if (!KEY.test(key)) throw new TeamError(`«${key}» не похоже на ключ задачи`);
     if (!(await this.get(key))) throw new TeamError(`задача ${key} не найдена в трекере`, 404);

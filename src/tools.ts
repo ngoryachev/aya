@@ -310,6 +310,15 @@ export const TOOLS: ToolDef[] = [
     handler: async ({ team, agent }, a) => { const m = await team.gateway.submitTracker({ agentId: agent.id, key: a.key, status: a.status, comment: a.comment, attachment: a.attachment, taskId: a.task_id ?? null }); return m.status === 'blocked' ? { not_sent: true, blocked_by_policy: m.violations } : { status: m.status }; },
   },
   {
+    name: 'tracker_create', description: 'Завести новую задачу в трекере компании. Идёт через шлюз и ждёт одобрения владельца, как комментарий: её прочитают люди. Перед этим проверь через tracker_list, что такой задачи ещё нет. Когда владелец одобрит, тебя разбудят с ключом новой задачи.',
+    schema: {
+      title: z.string().describe('Заголовок задачи'), description: z.string().describe('Описание задачи'),
+      project: z.string().optional().describe('Ключ проекта в трекере, например APP. Без него берётся область этого проекта, если это ключ'),
+      type: z.string().optional().describe('Тип задачи в трекере, по умолчанию Task'), labels: z.array(z.string()).optional().describe('Метки, без пробелов'), task_id: z.string().optional(),
+    },
+    handler: async ({ team, agent }, a) => { const m = await team.gateway.submitTrackerCreate({ agentId: agent.id, project: a.project, type: a.type, title: a.title, description: a.description, labels: a.labels, taskId: a.task_id ?? null }); return m.status === 'blocked' ? { not_sent: true, blocked_by_policy: m.violations } : { status: m.status }; },
+  },
+  {
     name: 'review_request', description: 'Объявить в канале ревью PR, который открыл сам владелец, чтобы ревьюеры его увидели: сообщение в принятом в канале виде с упоминанием ревьюеров. Ты указываешь только PR. Что он владельца, открыт, не черновик, создан после включения этой возможности и ещё не объявлен, шлюз проверяет сам; текст тоже его.',
     schema: { pr_url: z.string().describe('Ссылка на PR, вида https://github.com/<owner>/<repo>/pull/<номер>') },
     handler: async ({ team, agent }, a) => { const r = await team.gateway.submitReviewRequest({ agentId: agent.id, prUrl: a.pr_url }); return r.already ? { already_announced: true } : { status: r.message!.status, text: r.message!.draftText }; },
@@ -585,7 +594,7 @@ function ownOpenDecision(team: Team, agent: Agent, id: string) {
 const COMMON = ['correspondence', 'artifact_read', 'slack_react', 'decision_withdraw', 'message_withdraw', 'message_settle', 'goal_list', 'goal_widget_get', 'escalate', 'escalation_close', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
-  pm: [...COMMON, 'goal_create', 'goal_layout_set', 'person_propose', 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'package_create', 'package_mark_sent', 'package_result'],
+  pm: [...COMMON, 'goal_create', 'goal_layout_set', 'person_propose', 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'tracker_create', 'package_create', 'package_mark_sent', 'package_result'],
   techlead: [...COMMON, 'task_create', 'task_assign', 'task_update', 'checkpoint_get', 'checkpoint_answer', 'decision_decide', 'executor_status', 'executor_review', 'executor_say', 'executor_update', 'pr_land', 'task_land', 'task_accept', 'review_mark', 'review_request'],
   architect: [...COMMON, 'task_create', 'task_update', 'decision_decide'],
   tester: [...COMMON, 'task_update', 'task_accept'],

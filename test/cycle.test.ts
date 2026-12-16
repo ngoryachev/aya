@@ -892,6 +892,21 @@ describe('gateway', () => {
     expect(issue.comments[0]!.text).toBe('[Майя · ПМ] Передано на проверку');
   });
 
+  it('opens a new issue in the tracker only through approval, with the owner\'s corrections', async () => {
+    start(); await c.runtime.settle();
+    (c.team.gateway.tracker as any).create({ key: 'DEMO-7', project: 'DEMO', title: 'Внешняя задача' });
+    const pm = c.team.pm(project.id)!;
+    await expect(c.team.gateway.submitTrackerCreate({ agentId: pm.id, project: 'DEMO', title: 'X', description: '', labels: ['tech debt'] })).rejects.toThrow('пробелов');
+    const m = await c.team.gateway.submitTrackerCreate({ agentId: pm.id, project: 'DEMO', title: 'Remove the PR template', description: 'It is outdated.', labels: ['tech-debt'] });
+    expect(m.status).toBe('pending_approval');
+    expect(await c.team.gateway.tracker.list('DEMO')).toHaveLength(1);
+    const sent = await c.team.gateway.approve(m.id, { text: m.draftText.replace('It is outdated.', 'It is outdated: nobody fills it in.') });
+    expect(sent.externalId).toBe('DEMO-8');
+    const issue = (await c.team.gateway.tracker.get('DEMO-8'))!;
+    expect(issue.title).toBe('Remove the PR template');
+    expect(issue.description).toBe('[Майя · ПМ] It is outdated: nobody fills it in.');
+  });
+
   it('may change a status in the tracker by itself while comments still wait for the owner', async () => {
     start(); await c.runtime.settle();
     (c.team.gateway.tracker as any).create({ key: 'DEMO-2', project: 'DEMO', title: 'Внешняя задача' });
