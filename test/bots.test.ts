@@ -179,16 +179,19 @@ describe('approvals from Telegram', () => {
     const card = t.sent.find((s) => s.buttons && s.text.includes('ждёт классификации'))!;
     expect(card.text).toContain('«Какой кэш» (Тимур)');
     expect(card.text).toContain('A — LRU');
-    expect(card.text).toContain('Тимур предлагает: разворотное, решает владелец');
-    expect(card.buttons!.flat().map((b) => b.text)).toEqual(['✅ Как предлагает Тимур', '🤖 Пусть решит Тимур']);
-    t.queue.push(parsePress(1, { id: 'q1', data: card.buttons![0]![1]!.data, message: { chat: { id: 42 }, message_id: 100, text: card.text } }));
+    expect(card.text).toContain('Тимур предлагает: разворотное, решает ты');
+    expect(card.buttons!.map((r) => r.map((b) => b.text))).toEqual([['⭐ A: LRU'], ['B: без кэша'], ['🤖 Пусть решит Тимур']]);
+    // picking an option decides it: the owner takes the decision and makes it in one press
+    t.queue.push(parsePress(1, { id: 'q1', data: card.buttons![1]![0]!.data, message: { chat: { id: 42 }, message_id: 100, text: card.text } }));
     await tick(80);
-    expect(c.team.decisions.get(d.id)).toMatchObject({ status: 'resolved', chosen: 'A', classifiedBy: 'owner' });
-    expect(t.edited).toContainEqual({ messageId: 100, text: `${card.text}\n\n✅ Классифицировано: решает Тимур, принято: A` });
+    expect(c.team.decisions.get(d.id)).toMatchObject({ status: 'resolved', chosen: 'B', classifiedBy: 'owner', decider: { kind: 'owner' } });
+    expect(t.edited).toContainEqual({ messageId: 100, text: `${card.text}\n\n✅ Решаешь ты, выбрано: B — без кэша` });
+    expect(t.sent.filter((s) => s.text.includes('ждёт твоего выбора'))).toHaveLength(0);
     // a second press on the same card does nothing new
-    t.queue.push(parsePress(2, { id: 'q2', data: card.buttons![0]![0]!.data, message: { chat: { id: 42 }, message_id: 100, text: card.text } }));
+    t.queue.push(parsePress(2, { id: 'q2', data: card.buttons![2]![0]!.data, message: { chat: { id: 42 }, message_id: 100, text: card.text } }));
     await tick(80);
     expect(t.edited.at(-1)!.text).toContain('Уже не ждёт');
+    expect(c.team.decisions.get(d.id).chosen).toBe('B');
     bot.close();
   });
 
