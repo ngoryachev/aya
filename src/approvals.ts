@@ -12,8 +12,8 @@ export interface Card { text: string; buttons: Button[][] }
 const DATA = /^(m|c)([+-]):([a-z]+_[a-z0-9]+)(?::([a-z]+_[a-z0-9]+))?$/;
 /** A press on a decision to classify: as the agent proposed (=), the owner decides (o), the agent decides itself (s). */
 const CLASSIFY = /^d([=os]):(d_[a-z0-9]+)$/;
-/** A press on an option of a decision the owner makes. */
-const CHOOSE = /^dc:(d_[a-z0-9]+):([A-Za-z0-9_-]{1,12})$/;
+/** A press on an option of a decision the owner makes (dc), or of one still to classify: the owner takes it and picks (dk). */
+const CHOOSE = /^d([ck]):(d_[a-z0-9]+):([A-Za-z0-9_-]{1,12})$/;
 /** What of an option's label fits a button. */
 const LABEL = 48;
 /** What of a draft fits a card: a Telegram message is at most 4096 characters. */
@@ -73,14 +73,19 @@ export function classifyCard(team: Team, decisionId: string, publicUrl: string):
   if (d.status !== 'candidate') return null;
   const agent = team.agent(d.agentId);
   const project = team.db.get<{ name: string }>('projects', d.projectId)?.name;
-  const proposed = `${d.proposedPivotal ? 'разворотное' : 'рядовое'}, решает ${team.decisions.deciderName(d.proposedDecider, d)}`;
-  const options = d.options.map((o) => `${o.key} — ${o.label}`).join('\n');
-  const buttons: Button[] = [{ text: `✅ Как предлагает ${agent.alias}`, data: `d=:${d.id}` }];
-  if (d.proposedDecider.kind !== 'owner') buttons.push({ text: '👤 Решаю я', data: `do:${d.id}` });
-  if (d.proposedDecider.kind !== 'self') buttons.push({ text: `🤖 Пусть решит ${agent.alias}`, data: `ds:${d.id}` });
+  const proposedName = team.decisions.deciderName(d.proposedDecider, d);
+  const proposed = `${d.proposedPivotal ? 'разворотное' : 'рядовое'}, решает ${d.proposedDecider.kind === 'owner' ? 'ты' : proposedName}`;
+  const options = d.options.map((o) => `${o.key} — ${o.label}${o.consequences ? `\n   ${clip(o.consequences, 300)}` : ''}`).join('\n');
+  const short = (t: string) => (t.length > LABEL ? `${t.slice(0, LABEL - 1)}…` : t);
+  // picking an option is deciding it yourself; the other buttons hand the decision to someone else
+  const rows: Button[][] = d.options.map((o) => [{ text: short(`${o.key === d.recommendation ? '⭐ ' : ''}${o.key}: ${o.label}`), data: `dk:${d.id}:${o.key}` }]);
+  const handOver: Button[] = [];
+  if (d.proposedDecider.kind === 'agent' || d.proposedDecider.kind === 'persona') handOver.push({ text: short(`✅ Пусть решит ${proposedName}`), data: `d=:${d.id}` });
+  handOver.push({ text: short(`🤖 Пусть решит ${agent.alias}${d.proposedDecider.kind === 'self' ? ' (предлагает)' : ''}`), data: `ds:${d.id}` });
+  rows.push(handOver);
   return {
-    text: `aya${project ? ` · ${project}` : ''}\nРешение ждёт классификации: «${d.title}» (${agent.alias})${d.context.trim() ? `\n\n${clip(d.context.trim(), 1500)}` : ''}\n\nВарианты:\n${options}\nРекомендация: ${d.recommendation}.\n\n${agent.alias} предлагает: ${proposed}.\nДругого решающего или заметку можно задать в консоли: ${consoleLink(team, publicUrl, 'decisions', d.projectId)}`,
-    buttons: [buttons],
+    text: `aya${project ? ` · ${project}` : ''}\nРешение ждёт классификации: «${d.title}» (${agent.alias})${d.context.trim() ? `\n\n${clip(d.context.trim(), 1200)}` : ''}\n\nВарианты:\n${options}\n\nРекомендация ${agent.alias}: ${d.recommendation}. ${agent.alias} предлагает: ${proposed}.\n\nНажми вариант, чтобы решить самому, или отдай решение кнопкой внизу. Другого решающего или заметку можно задать в консоли: ${consoleLink(team, publicUrl, 'decisions', d.projectId)}`,
+    buttons: rows,
   };
 }
 
@@ -107,10 +112,16 @@ async function choosePress(team: Team, id: string, key: string): Promise<Outcome
   return { note: `Выбрано: ${key}`, line: `✅ Выбрано: ${key} — ${o.label}` };
 }
 
-async function classifyPress(team: Team, how: '=' | 'o' | 's', id: string): Promise<Outcome> {
+async function classifyPress(team: Team, how: '=' | 'o' | 's', id: string, chosen?: string): Promise<Outcome> {
   const d = team.decisions.get(id);
   if (d.status !== 'candidate') return { note: 'Уже классифицировано', line: 'Уже не ждёт: решение уже классифицировано' };
   const decider: Decider = how === '=' ? d.proposedDecider : how === 'o' ? { kind: 'owner' } : { kind: 'self' };
+  if (chosen) {
+    const o = d.options.find((x) => x.key === chosen);
+    if (!o) return { note: `Нет варианта ${chosen}`, line: null };
+    team.decisions.classify(id, { pivotal: d.proposedPivotal, decider, chosen });
+    return { note: `Выбрано: ${chosen}`, line: `✅ Решаешь ты, выбрано: ${chosen} — ${o.label}` };
+  }
   const after = team.decisions.classify(id, { pivotal: d.proposedPivotal, decider });
   const who = team.decisions.deciderName(decider, d);
   return { note: `Решает ${who}`, line: `✅ Классифицировано: решает ${who}${after.status === 'resolved' ? `, принято: ${after.chosen}` : ''}` };
@@ -123,7 +134,7 @@ export interface Outcome { note: string; line: string | null }
 export async function act(team: Team, data: string, reason?: string): Promise<Outcome> {
   const k = CLASSIFY.exec(data); const ch = CHOOSE.exec(data);
   if (k || ch) {
-    try { return k ? await classifyPress(team, k[1] as '=' | 'o' | 's', k[2]!) : await choosePress(team, ch![1]!, ch![2]!); } catch (e) {
+    try { return k ? await classifyPress(team, k[1] as '=' | 'o' | 's', k[2]!) : ch![1] === 'k' ? await classifyPress(team, 'o', ch![2]!, ch![3]!) : await choosePress(team, ch![2]!, ch![3]!); } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       if (e instanceof TeamError && (e.status === 409 || e.status === 404)) return { note: msg, line: `Уже не ждёт: ${msg}` };
       return { note: `Не вышло: ${msg}`.slice(0, 190), line: null };
