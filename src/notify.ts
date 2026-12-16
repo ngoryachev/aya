@@ -4,7 +4,7 @@ import path from 'node:path';
 import YAML from 'yaml';
 import type { TeamEvent } from './types.js';
 import type { Team } from './team.js';
-import { approvalCard, type Button } from './approvals.js';
+import { approvalCard, classifyCard, type Button } from './approvals.js';
 import { consoleLink } from './login-pass.js';
 
 /** Where the owner is told that something needs them; buttons go under the message where the chat has them. */
@@ -92,7 +92,15 @@ export class OwnerNotifier {
     if (e.type === 'decision.candidate' && e.decisionId) {
       // autonomy may classify it right away; the owner is told only about what really waits for them
       const id = e.decisionId;
-      setTimeout(() => { try { const d = this.team.decisions.get(id); if (d.status === 'candidate') this.push(e.projectId, `Решение ждёт классификации: «${d.title}» (${this.team.agent(d.agentId).alias})`, 'decisions'); } catch { /* gone */ } }, 50).unref();
+      setTimeout(() => {
+        try {
+          const d = this.team.decisions.get(id); if (d.status !== 'candidate') return;
+          // where the bot reads the owner's presses, it is a card he can classify with a button
+          const card = this.opts.actions ? classifyCard(this.team, id, this.publicUrl) : null;
+          if (card) void this.sendWhole(card.text, card.buttons);
+          else this.push(e.projectId, `Решение ждёт классификации: «${d.title}» (${this.team.agent(d.agentId).alias})`, 'decisions');
+        } catch { /* gone */ }
+      }, 50).unref();
       return;
     }
     let l: { text: string; page: string } | null = null;
