@@ -314,9 +314,10 @@ export const TOOLS: ToolDef[] = [
     schema: {
       title: z.string().describe('Заголовок задачи'), description: z.string().describe('Описание задачи'),
       project: z.string().optional().describe('Ключ проекта в трекере, например APP. Без него берётся область этого проекта, если это ключ'),
-      type: z.string().optional().describe('Тип задачи в трекере, по умолчанию Task'), labels: z.array(z.string()).optional().describe('Метки, без пробелов'), task_id: z.string().optional(),
+      type: z.string().optional().describe('Тип задачи в трекере, по умолчанию Task'), labels: z.array(z.string()).optional().describe('Метки, без пробелов'),
+      components: z.array(z.string()).optional().describe('Компоненты проекта в трекере. Если в проекте компонент обязателен, без него задачу не принять: ошибка назовёт, из каких выбирать'), task_id: z.string().optional(),
     },
-    handler: async ({ team, agent }, a) => { const m = await team.gateway.submitTrackerCreate({ agentId: agent.id, project: a.project, type: a.type, title: a.title, description: a.description, labels: a.labels, taskId: a.task_id ?? null }); return m.status === 'blocked' ? { not_sent: true, blocked_by_policy: m.violations } : { status: m.status }; },
+    handler: async ({ team, agent }, a) => { const m = await team.gateway.submitTrackerCreate({ agentId: agent.id, project: a.project, type: a.type, title: a.title, description: a.description, labels: a.labels, components: a.components, taskId: a.task_id ?? null }); return m.status === 'blocked' ? { not_sent: true, blocked_by_policy: m.violations } : { status: m.status }; },
   },
   {
     name: 'review_request', description: 'Объявить в канале ревью PR, который открыл сам владелец, чтобы ревьюеры его увидели: сообщение в принятом в канале виде с упоминанием ревьюеров. Ты указываешь только PR. Что он владельца, открыт, не черновик, создан после включения этой возможности и ещё не объявлен, шлюз проверяет сам; текст тоже его.',

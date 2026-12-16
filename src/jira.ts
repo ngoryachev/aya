@@ -89,9 +89,30 @@ export class JiraTracker implements Tracker {
     return (r?.issues ?? []).map((i) => this.issue(i));
   }
 
-  async open(input: { project: string; type: string; title: string; description: string; labels: string[] }): Promise<TrackerIssue> {
-    if (!/^[A-Z][A-Z0-9]*$/.test(input.project)) throw new TeamError(`«${input.project}» не похоже на ключ проекта`);
-    const r = await this.call<{ key: string }>('POST', '/rest/api/3/issue', { fields: { project: { key: input.project }, issuetype: { name: input.type }, summary: input.title, ...(input.description ? { description: textToAdf(input.description) } : {}), ...(input.labels.length ? { labels: input.labels } : {}) } });
+  /** The issue type by its name in English or in the account's language («Task» is «Задача»). */
+  private async issueType(project: string, type: string): Promise<{ id: string; name: string }> {
+    if (!/^[A-Z][A-Z0-9]*$/.test(project)) throw new TeamError(`«${project}» не похоже на ключ проекта`);
+    type T = { id: string; name: string };
+    const list = async (english: boolean) => { const r = await this.call<{ issueTypes?: T[]; values?: T[] }>('GET', `/rest/api/3/issue/createmeta/${project}/issuetypes`, undefined, english); return r?.issueTypes ?? r?.values ?? []; };
+    const en = await list(true); const local = await list(false); const want = type.trim().toLowerCase();
+    const hit = [...en, ...local].find((t) => t.name.toLowerCase() === want);
+    if (!hit) throw new TeamError(`в ${project} нет типа задачи «${type}». Есть: ${en.map((t) => t.name).join(', ')}`);
+    return hit;
+  }
+
+  async requirements(project: string, type: string): Promise<{ required: string[]; components: string[] }> {
+    const t = await this.issueType(project, type);
+    type F = { fieldId: string; required: boolean; hasDefaultValue?: boolean };
+    const r = await this.call<{ fields?: F[]; values?: F[] }>('GET', `/rest/api/3/issue/createmeta/${project}/issuetypes/${t.id}?maxResults=200`);
+    const filled = ['summary', 'issuetype', 'project', 'reporter', 'description', 'labels'];
+    const required = (r?.fields ?? r?.values ?? []).filter((f) => f.required && !f.hasDefaultValue && !filled.includes(f.fieldId)).map((f) => f.fieldId);
+    const components = ((await this.call<{ name: string }[]>('GET', `/rest/api/3/project/${project}/components`)) ?? []).map((c) => c.name);
+    return { required, components };
+  }
+
+  async open(input: { project: string; type: string; title: string; description: string; labels: string[]; components?: string[] }): Promise<TrackerIssue> {
+    const t = await this.issueType(input.project, input.type);
+    const r = await this.call<{ key: string }>('POST', '/rest/api/3/issue', { fields: { project: { key: input.project }, issuetype: { id: t.id }, summary: input.title, ...(input.description ? { description: textToAdf(input.description) } : {}), ...(input.labels.length ? { labels: input.labels } : {}), ...(input.components?.length ? { components: input.components.map((name) => ({ name })) } : {}) } });
     if (!r?.key) throw new TeamError(`Jira не создала задачу в ${input.project}`);
     return (await this.get(r.key))!;
   }

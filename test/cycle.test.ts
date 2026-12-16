@@ -907,6 +907,18 @@ describe('gateway', () => {
     expect(issue.description).toBe('[Майя · ПМ] It is outdated: nobody fills it in.');
   });
 
+  it('says before the approval what the tracker requires of a new issue', async () => {
+    start(); await c.runtime.settle();
+    const pm = c.team.pm(project.id)!;
+    (c.team.gateway.tracker as any).requirements = async () => ({ required: ['components'], components: ['Parent', 'Road Test'] });
+    const create = (components?: string[]) => c.team.gateway.submitTrackerCreate({ agentId: pm.id, project: 'DEMO', title: 'T', description: 'D', components });
+    await expect(create()).rejects.toThrow('компонент обязателен: укажи components, один из: Parent, Road Test');
+    await expect(create(['Friggy'])).rejects.toThrow('нет компонентов Friggy');
+    const m = await create(['Parent']);
+    expect(m.draftText).toContain('компоненты: Parent');
+    expect(m.action).toMatchObject({ type: 'tracker_create', components: ['Parent'] });
+  });
+
   it('may change a status in the tracker by itself while comments still wait for the owner', async () => {
     start(); await c.runtime.settle();
     (c.team.gateway.tracker as any).create({ key: 'DEMO-2', project: 'DEMO', title: 'Внешняя задача' });
