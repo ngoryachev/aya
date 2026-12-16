@@ -4,7 +4,7 @@ import path from 'node:path';
 import YAML from 'yaml';
 import type { TeamEvent } from './types.js';
 import type { Team } from './team.js';
-import { approvalCard, classifyCard, type Button } from './approvals.js';
+import { approvalCard, chooseCard, classifyCard, type Button } from './approvals.js';
 import { consoleLink } from './login-pass.js';
 
 /** Where the owner is told that something needs them; buttons go under the message where the chat has them. */
@@ -88,6 +88,19 @@ export class OwnerNotifier {
       let card = null;
       try { card = approvalCard(this.team, e, this.publicUrl); } catch { /* a notification must never break the change */ }
       if (card) { void this.sendWhole(card.text, card.buttons); return; }
+    }
+    if (this.opts.actions && e.type === 'decision.classified' && e.decisionId) {
+      // the decision is routed to its decider right after this event: the card is made once it waits for the owner
+      const id = e.decisionId;
+      setTimeout(() => {
+        let card = null;
+        try { card = chooseCard(this.team, id, this.publicUrl); } catch { /* a notification must never break the change */ }
+        if (card) { void this.sendWhole(card.text, card.buttons); return; }
+        let l: { text: string; page: string } | null = null;
+        try { l = this.line(e); } catch { /* gone */ }
+        if (l) this.push(e.projectId, l.text, l.page);
+      }, 50).unref();
+      return;
     }
     if (e.type === 'decision.candidate' && e.decisionId) {
       // autonomy may classify it right away; the owner is told only about what really waits for them

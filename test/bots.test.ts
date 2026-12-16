@@ -192,6 +192,30 @@ describe('approvals from Telegram', () => {
     bot.close();
   });
 
+  it('sends a decision the owner makes as a card with a button per option, and a press decides it', async () => {
+    const c = makeTeam(); const t = fakeApi();
+    const p = createProject(c.team, { name: 'Работа', goal: 'x', executor: 'fake', start: false });
+    const lead = c.team.lead(p.id)!;
+    const bot = new OwnerBot(c.team, 'tok', '42', 'http://aya.test', () => true, t.api, 10).start();
+    const d = c.team.decisions.propose({ projectId: p.id, agentId: lead.id, title: 'Срок ключа', context: 'Ключ для партнёра.', options: [{ key: 'A', label: 'сутки', consequences: 'Партнёру придётся обновлять каждый день' }, { key: 'B', label: 'неделя' }], recommendation: 'B', rationale: 'Реже дёргаем партнёра.', klass: 'api', reversible: false, importance: 'high', confidence: 0.4, proposedPivotal: true, proposedDecider: { kind: 'owner' } });
+    c.team.decisions.classify(d.id, { pivotal: true, decider: { kind: 'owner' } });
+    await tick(120);
+    const card = t.sent.find((s) => s.buttons && s.text.includes('ждёт твоего выбора'))!;
+    expect(card.text).toContain('Партнёру придётся обновлять каждый день');
+    expect(card.text).toContain('Рекомендация Тимур: B. Реже дёргаем партнёра.');
+    expect(card.buttons!.map((r) => r[0]!.text)).toEqual(['A: сутки', '⭐ B: неделя']);
+    t.queue.push(parsePress(1, { id: 'q1', data: card.buttons![0]![0]!.data, message: { chat: { id: 42 }, message_id: 7, text: card.text } }));
+    await tick(80);
+    expect(c.team.decisions.get(d.id)).toMatchObject({ status: 'resolved', chosen: 'A', resolvedBy: 'owner' });
+    expect(t.edited).toContainEqual({ messageId: 7, text: `${card.text}\n\n✅ Выбрано: A — сутки` });
+    // an old card does not change what is decided
+    t.queue.push(parsePress(2, { id: 'q2', data: card.buttons![1]![0]!.data, message: { chat: { id: 42 }, message_id: 7, text: card.text } }));
+    await tick(80);
+    expect(c.team.decisions.get(d.id).chosen).toBe('A');
+    expect(t.edited.at(-1)!.text).toContain('Уже не ждёт: решение принято (A)');
+    bot.close();
+  });
+
   it('sends a contact and a message as cards with buttons, and the owner allows, approves and rejects right in the chat', async () => {
     const c = makeTeam(); const t = fakeApi();
     const p = createProject(c.team, { name: 'Работа', goal: 'x', executor: 'fake', start: false });
