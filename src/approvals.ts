@@ -1,5 +1,5 @@
 import { TeamError, type Team } from './team.js';
-import type { Message, TeamEvent } from './types.js';
+import type { Decider, Message, TeamEvent } from './types.js';
 import { consoleLink } from './login-pass.js';
 import { attachmentLabel } from './gateway.js';
 
@@ -10,6 +10,8 @@ export interface Card { text: string; buttons: Button[][] }
 
 /** What a press asks for; it fits Telegram's 64 bytes of button data. */
 const DATA = /^(m|c)([+-]):([a-z]+_[a-z0-9]+)(?::([a-z]+_[a-z0-9]+))?$/;
+/** A press on a decision to classify: as the agent proposed (=), the owner decides (o), the agent decides itself (s). */
+const CLASSIFY = /^d([=os]):(d_[a-z0-9]+)$/;
 /** What of a draft fits a card: a Telegram message is at most 4096 characters. */
 const DRAFT = 3000;
 
@@ -58,11 +60,48 @@ export function approvalCard(team: Team, e: TeamEvent, publicUrl: string): Card 
   return null;
 }
 
+/**
+ * The card of a decision that waits for the owner's classification: what it is about, its options and what the agent
+ * proposes, with buttons for the usual answers. The console stays for anything else (another decider, a note).
+ */
+export function classifyCard(team: Team, decisionId: string, publicUrl: string): Card | null {
+  const d = team.decisions.get(decisionId);
+  if (d.status !== 'candidate') return null;
+  const agent = team.agent(d.agentId);
+  const project = team.db.get<{ name: string }>('projects', d.projectId)?.name;
+  const proposed = `${d.proposedPivotal ? 'разворотное' : 'рядовое'}, решает ${team.decisions.deciderName(d.proposedDecider, d)}`;
+  const options = d.options.map((o) => `${o.key} — ${o.label}`).join('\n');
+  const buttons: Button[] = [{ text: `✅ Как предлагает ${agent.alias}`, data: `d=:${d.id}` }];
+  if (d.proposedDecider.kind !== 'owner') buttons.push({ text: '👤 Решаю я', data: `do:${d.id}` });
+  if (d.proposedDecider.kind !== 'self') buttons.push({ text: `🤖 Пусть решит ${agent.alias}`, data: `ds:${d.id}` });
+  return {
+    text: `aya${project ? ` · ${project}` : ''}\nРешение ждёт классификации: «${d.title}» (${agent.alias})${d.context.trim() ? `\n\n${clip(d.context.trim(), 1500)}` : ''}\n\nВарианты:\n${options}\nРекомендация: ${d.recommendation}.\n\n${agent.alias} предлагает: ${proposed}.\nДругого решающего или заметку можно задать в консоли: ${consoleLink(team, publicUrl, 'decisions', d.projectId)}`,
+    buttons: [buttons],
+  };
+}
+
+async function classifyPress(team: Team, how: '=' | 'o' | 's', id: string): Promise<Outcome> {
+  const d = team.decisions.get(id);
+  if (d.status !== 'candidate') return { note: 'Уже классифицировано', line: 'Уже не ждёт: решение уже классифицировано' };
+  const decider: Decider = how === '=' ? d.proposedDecider : how === 'o' ? { kind: 'owner' } : { kind: 'self' };
+  const after = team.decisions.classify(id, { pivotal: d.proposedPivotal, decider });
+  const who = team.decisions.deciderName(decider, d);
+  return { note: `Решает ${who}`, line: `✅ Классифицировано: решает ${who}${after.status === 'resolved' ? `, принято: ${after.chosen}` : ''}` };
+}
+
 /** What a press did: a short note for the owner and a line that settles the card, or null when the card stays open. */
 export interface Outcome { note: string; line: string | null }
 
 /** Carries out a press on a card, or a rejection the owner wrote in reply to one. Never throws. */
 export async function act(team: Team, data: string, reason?: string): Promise<Outcome> {
+  const k = CLASSIFY.exec(data);
+  if (k) {
+    try { return await classifyPress(team, k[1] as '=' | 'o' | 's', k[2]!); } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (e instanceof TeamError && (e.status === 409 || e.status === 404)) return { note: msg, line: `Уже не ждёт: ${msg}` };
+      return { note: `Не вышло: ${msg}`.slice(0, 190), line: null };
+    }
+  }
   const d = DATA.exec(data);
   if (!d) return { note: 'Не понял кнопку', line: null };
   const [, what, sign, id, persona] = d as unknown as [string, 'm' | 'c', '+' | '-', string, string | undefined];

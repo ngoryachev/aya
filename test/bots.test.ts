@@ -168,6 +168,30 @@ describe('voice messages in a project bot', () => {
 });
 
 describe('approvals from Telegram', () => {
+  it('sends a decision to classify as a card, and a press classifies it', async () => {
+    const c = makeTeam(); const t = fakeApi();
+    const p = createProject(c.team, { name: 'Работа', goal: 'x', executor: 'fake', start: false });
+    const lead = c.team.lead(p.id)!;
+    const bot = new OwnerBot(c.team, 'tok', '42', 'http://aya.test', () => true, t.api, 10).start();
+    const d = c.team.decisions.propose({ projectId: p.id, agentId: lead.id, title: 'Какой кэш', context: 'Ответы API повторяются.', options: [{ key: 'A', label: 'LRU' }, { key: 'B', label: 'без кэша' }], recommendation: 'A', rationale: '', klass: 'architecture', reversible: true, importance: 'high', confidence: 0.4, proposedPivotal: true, proposedDecider: { kind: 'owner' } });
+    expect(c.team.decisions.get(d.id).status).toBe('candidate');
+    await tick(120);
+    const card = t.sent.find((s) => s.buttons && s.text.includes('ждёт классификации'))!;
+    expect(card.text).toContain('«Какой кэш» (Тимур)');
+    expect(card.text).toContain('A — LRU');
+    expect(card.text).toContain('Тимур предлагает: разворотное, решает владелец');
+    expect(card.buttons!.flat().map((b) => b.text)).toEqual(['✅ Как предлагает Тимур', '🤖 Пусть решит Тимур']);
+    t.queue.push(parsePress(1, { id: 'q1', data: card.buttons![0]![1]!.data, message: { chat: { id: 42 }, message_id: 100, text: card.text } }));
+    await tick(80);
+    expect(c.team.decisions.get(d.id)).toMatchObject({ status: 'resolved', chosen: 'A', classifiedBy: 'owner' });
+    expect(t.edited).toContainEqual({ messageId: 100, text: `${card.text}\n\n✅ Классифицировано: решает Тимур, принято: A` });
+    // a second press on the same card does nothing new
+    t.queue.push(parsePress(2, { id: 'q2', data: card.buttons![0]![0]!.data, message: { chat: { id: 42 }, message_id: 100, text: card.text } }));
+    await tick(80);
+    expect(t.edited.at(-1)!.text).toContain('Уже не ждёт');
+    bot.close();
+  });
+
   it('sends a contact and a message as cards with buttons, and the owner allows, approves and rejects right in the chat', async () => {
     const c = makeTeam(); const t = fakeApi();
     const p = createProject(c.team, { name: 'Работа', goal: 'x', executor: 'fake', start: false });
