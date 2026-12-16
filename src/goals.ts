@@ -239,7 +239,7 @@ export class Goals {
     return { kind: 'blocker', type: 'decision', holds, owner, label: d.title, decisionId: d.id, href: `#decision/${d.id}`, note: d.postponedAt ? 'отложено тобой' : d.status === 'candidate' ? 'ждёт классификации' : owner ? 'решаешь ты' : null };
   }
   private approvalBlocker(m: Message, holds: string, s: Scope): WidgetBlocker {
-    const to = m.personaId ? s.names.get(m.personaId) ?? '' : m.action?.type === 'tracker_update' ? `трекер ${m.action.key}` : m.kind === 'read' ? 'чтение Slack' : 'канал';
+    const to = m.personaId ? s.names.get(m.personaId) ?? '' : m.action?.type === 'tracker_update' ? `трекер ${m.action.key}` : m.action?.type === 'tracker_create' ? `трекер ${m.action.project}, новая задача` : m.kind === 'read' ? 'чтение Slack' : 'канал';
     return { kind: 'blocker', type: 'approval', holds, owner: true, label: `сообщение → ${to}`, messageId: m.id, text: m.draftText, to };
   }
   private replyBlocker(m: Message, holds: string, s: Scope): WidgetBlocker {

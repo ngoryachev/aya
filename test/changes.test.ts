@@ -216,6 +216,7 @@ describe('changed', () => {
       { tool: 'memory_append', run: async () => { await as(pm, 'memory_append', { scope: 'agent', text: 'своё' })(); await as(pm, 'memory_append', { scope: 'project', text: 'общее' })(); await as(pm, 'memory_append', { scope: 'role', text: 'роли' })(); }, want: [{ kind: 'agent', id: pm.id, projectId: P }, { kind: 'project', id: P }, { kind: 'meta', id: pm.roleId }] },
       { tool: 'tracker_list', run: as(pm, 'tracker_list', {}), want: 'none' },
       { tool: 'tracker_get', run: as(pm, 'tracker_get', { key: 'DEMO-1' }), want: 'none' },
+      { tool: 'tracker_create', run: as(pm, 'tracker_create', { project: 'DEMO', title: 'Новая задача', description: 'Что сделать' }), want: [{ kind: 'message', projectId: P }], note: 'a new issue waits for the owner like a comment' },
       { tool: 'tracker_update', run: async () => { await as(pm, 'tracker_update', { key: 'DEMO-1', comment: 'взяли в работу' })(); await as(pm, 'tracker_update', { key: 'DEMO-1', attachment: file })(); }, want: [{ kind: 'message', projectId: P }], note: 'an attachment waits for the owner like a comment' },
       { tool: 'review_request', run: as(lead, 'review_request', { pr_url: 'https://github.com/acme/app/pull/9' }), want: [{ kind: 'message', projectId: P }] },
       { tool: 'review_mark', run: as(lead, 'review_mark', { pr_url: 'https://github.com/acme/app/pull/9', slack_ts: '500.000001' }), want: [{ kind: 'message', projectId: P }] },
