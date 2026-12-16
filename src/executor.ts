@@ -412,7 +412,7 @@ export class ExecutorSync {
     if (t.executorRef && !dead) throw new TeamError(`задача уже у исполнителя (${t.executorRef})`);
     if (!team.isReady(t) && !(dead && (t.status === 'blocked' || t.status === 'in_progress'))) throw new TeamError('задача заблокирована зависимостями или уже не открыта');
     const repo = team.repoFor(p, input.repoName ?? t.repo); const many = team.repos(p).length > 1;
-    const review: ReviewStart = { prNumber: input.prNumber, reviewMode: input.reviewMode ?? 'conceptual', publish: input.publish ?? false };
+    const review: ReviewStart = { prNumber: input.prNumber, reviewMode: input.reviewMode ?? 'line', publish: input.publish ?? false };
     let ref: string;
     try { ({ ref } = await this.forProject(p.id).start({ repoPath: repo.path, title: t.title, review })); }
     catch (e) {
