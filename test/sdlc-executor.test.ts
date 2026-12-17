@@ -114,3 +114,13 @@ describe('a review of an existing pull request', () => {
     expect(e).toMatchObject({ status: 409, detail: 'an open task already reviews pull request #42', message: 'sdlc POST /tasks: an open task already reviews pull request #42' });
   });
 });
+
+describe('Bitbucket pull request links', () => {
+  it('reads workspace, repository and number, and nothing from other links', async () => {
+    const { bitbucketPr } = await import('../src/executor.js');
+    expect(bitbucketPr('https://bitbucket.org/timteo/pttg/pull-requests/42')).toEqual({ workspace: 'timteo', repo: 'pttg', id: 42 });
+    expect(bitbucketPr('https://bitbucket.org/timteo/pttg-admin/pull-requests/7/overview')).toEqual({ workspace: 'timteo', repo: 'pttg-admin', id: 7 });
+    expect(bitbucketPr('https://github.com/acme/app/pull/42')).toBeNull();
+    expect(bitbucketPr('https://bitbucket.org.evil.test/a/b/pull-requests/1')).toBeNull();
+  });
+});

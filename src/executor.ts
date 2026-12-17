@@ -168,6 +168,12 @@ export interface AnswerProposal extends CheckpointResponse {
 /** Keeps team tasks in step with the executor and turns its checkpoints into decisions of the team. */
 const run = promisify(execFile);
 
+/** Workspace, repository and number of a Bitbucket Cloud pull request link; null for any other link. */
+export function bitbucketPr(url: string): { workspace: string; repo: string; id: number } | null {
+  const m = /^https:\/\/bitbucket\.org\/([\w.-]+)\/([\w.-]+)\/pull-requests\/(\d+)(?:[/?#].*)?$/.exec(url);
+  return m ? { workspace: m[1]!, repo: m[2]!, id: Number(m[3]) } : null;
+}
+
 /** What to say in one line about a failed update: the lines that name the failure, not the decoration around them. */
 export function whyFailed(output: string): string {
   const lines = output.split('\n').map((l) => l.trim()).filter((l) => /[\p{L}\d]{3}/u.test(l));
@@ -285,8 +291,18 @@ export class ExecutorSync {
     catch (e) { throw new TeamError(`GitHub не слил PR: ${((e as { stderr?: string }).stderr || (e instanceof Error ? e.message : String(e))).trim().slice(0, 400)}`); }
   };
 
-  /** The branch a pull request goes to, as GitHub has it. Replaced in tests. */
+  /** The branch a pull request goes to, as GitHub or Bitbucket Cloud has it. Replaced in tests. */
   prBase: (url: string, ghUser: string | null) => Promise<string | null> = async (url, ghUser) => {
+    const bb = bitbucketPr(url);
+    if (bb) {
+      const email = this.team.secret('BITBUCKET_EMAIL'); const token = this.team.secret('BITBUCKET_API_TOKEN');
+      if (!email || !token) return null;
+      try {
+        const r = await fetch(`https://api.bitbucket.org/2.0/repositories/${bb.workspace}/${bb.repo}/pullrequests/${bb.id}`, { headers: { authorization: `Basic ${Buffer.from(`${email}:${token}`).toString('base64')}`, accept: 'application/json' }, signal: AbortSignal.timeout(60_000) });
+        if (!r.ok) return null;
+        return ((await r.json()) as { destination?: { branch?: { name?: string } } }).destination?.branch?.name ?? null;
+      } catch { return null; }
+    }
     const env = { ...process.env };
     if (ghUser) { const token = (await run('gh', ['auth', 'token', '--user', ghUser], { timeout: 15_000 }).catch(() => ({ stdout: '' }))).stdout.trim(); if (token) env.GH_TOKEN = token; }
     try { return (await run('gh', ['pr', 'view', url, '--json', 'baseRefName', '-q', '.baseRefName'], { timeout: 60_000, env })).stdout.trim() || null; } catch { return null; }
