@@ -25,8 +25,15 @@ export interface Workspace {
   deny: string[];
 }
 
-// the token comes from the environment at the moment of the call: nothing is written to disk
-const CREDENTIAL_HELPER = '!f() { test -n "$GH_TOKEN" && echo username=x-access-token && echo "password=$GH_TOKEN"; }; f';
+// the token comes from the environment at the moment of the call: nothing is written to disk. Bitbucket Cloud takes
+// its API token under a fixed user name; every other host is GitHub with the project's account
+export const CREDENTIAL_HELPER = '!f() { test "$1" = get || exit 0; h=; while read -r l; do case "$l" in host=*) h="${l#host=}";; esac; done; '
+  + 'if [ "$h" = bitbucket.org ]; then test -n "$BITBUCKET_API_TOKEN" && echo username=x-bitbucket-api-token-auth && echo "password=$BITBUCKET_API_TOKEN"; '
+  + 'else test -n "$GH_TOKEN" && echo username=x-access-token && echo "password=$GH_TOKEN"; fi; }; f';
+
+/** The owner's keys a project's shell gets for Bitbucket Cloud: git over HTTPS and the REST API (basic auth: email and token). */
+export const BITBUCKET_KEYS = ['BITBUCKET_EMAIL', 'BITBUCKET_API_TOKEN'] as const;
+export const onBitbucket = (origin: string) => /^(https:\/\/([^@/]+@)?|ssh:\/\/git@|git@)bitbucket\.org[/:]/.test(origin);
 
 export function denyList(...baseBranches: (string | null)[]): string[] {
   const guarded = [...new Set(['main', 'master', 'develop', ...baseBranches.filter((b): b is string => !!b)])];
@@ -39,7 +46,15 @@ export function denyList(...baseBranches: (string | null)[]): string[] {
 
 export class Workspaces {
   private preparing = new Map<string, Promise<void>>();
-  constructor(private home: string, private opts: { token?: (ghUser: string) => Promise<string | null> } = {}) {}
+  constructor(private home: string, private opts: { token?: (ghUser: string) => Promise<string | null>; secret?: (name: string) => string | undefined } = {}) {}
+
+  /** Bitbucket keys, only for a project with a repository there: other projects' shells do not get them. */
+  private async bitbucket(repos: Repo[]): Promise<Record<string, string>> {
+    const origins = await Promise.all(repos.map((r) => run('git', ['remote', 'get-url', 'origin'], { cwd: r.path }).then((o) => o.stdout.trim(), () => '')));
+    if (!origins.some(onBitbucket)) return {};
+    const secret = this.opts.secret ?? ((n: string) => process.env[n]);
+    return Object.fromEntries(BITBUCKET_KEYS.map((k) => [k, secret(k)]).filter((e): e is [string, string] => !!e[1]));
+  }
 
   // the first repository keeps the places a project with one repository has always had
   private clone(p: Project, r: Repo, first: boolean) { return path.join(this.home, 'repos', first ? p.id : `${p.id}--${r.name}`); }
@@ -52,22 +67,22 @@ export class Workspaces {
     try { return (await run('gh', ['auth', 'token', '--user', p.ghUser], { timeout: 15_000 })).stdout.trim() || null; } catch { return null; }
   }
 
-  private git(cwd: string, args: string[], token: string | null, timeout = 600_000) {
-    return run('git', ['-c', `credential.helper=${CREDENTIAL_HELPER}`, ...args], { cwd, timeout, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...(token ? { GH_TOKEN: token } : {}) } });
+  private git(cwd: string, args: string[], token: string | null, timeout = 600_000, keys: Record<string, string> = {}) {
+    return run('git', ['-c', `credential.helper=${CREDENTIAL_HELPER}`, ...args], { cwd, timeout, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...keys, ...(token ? { GH_TOKEN: token } : {}) } });
   }
 
   /** The team's clone: made once from the project's repository (its objects are borrowed locally, then copied), fetched before every turn. */
-  private async ensureClone(dir: string, source: string, token: string | null): Promise<string> {
+  private async ensureClone(dir: string, source: string, token: string | null, keys: Record<string, string> = {}): Promise<string> {
     const prev = this.preparing.get(dir);
     const job = (prev ?? Promise.resolve()).catch(() => {}).then(async () => {
       if (!fs.existsSync(path.join(dir, '.git'))) {
         const origin = (await run('git', ['remote', 'get-url', 'origin'], { cwd: source }).catch(() => ({ stdout: '' }))).stdout.trim() || source;
         fs.mkdirSync(path.dirname(dir), { recursive: true });
         fs.rmSync(dir, { recursive: true, force: true });
-        await this.git(path.dirname(dir), ['clone', '--no-checkout', '--reference-if-able', source, '--dissociate', origin, dir], token, 1_800_000);
+        await this.git(path.dirname(dir), ['clone', '--no-checkout', '--reference-if-able', source, '--dissociate', origin, dir], token, 1_800_000, keys);
         await run('git', ['config', 'credential.helper', CREDENTIAL_HELPER], { cwd: dir });
       } else {
-        await this.git(dir, ['fetch', '--prune', 'origin'], token).catch(() => { /* offline: the agent works with what is there */ });
+        await this.git(dir, ['fetch', '--prune', 'origin'], token, 600_000, keys).catch(() => { /* offline: the agent works with what is there */ });
       }
     });
     this.preparing.set(dir, job);
@@ -84,10 +99,11 @@ export class Workspaces {
     const live = repos.map((r, i) => ({ r, first: i === 0 })).filter(({ r }) => fs.existsSync(r.path));
     if (!live.length) return null;
     const token = await this.token(p);
+    const keys = await this.bitbucket(live.map(({ r }) => r));
     const many = repos.length > 1;
     const copies: { name: string; path: string }[] = [];
     for (const { r, first } of live) {
-      const clone = await this.ensureClone(this.clone(p, r, first), r.path, token);
+      const clone = await this.ensureClone(this.clone(p, r, first), r.path, token, keys);
       const dir = many ? path.join(this.area(p, a), r.name) : this.single(p, a);
       if (!fs.existsSync(path.join(dir, '.git'))) {
         fs.mkdirSync(path.dirname(dir), { recursive: true });
@@ -102,6 +118,6 @@ export class Workspaces {
       }
       copies.push({ name: r.name, path: dir });
     }
-    return { path: many ? this.area(p, a) : copies[0]!.path, copies, write, env: token ? { GH_TOKEN: token } : {}, deny: denyList(...repos.map((r) => r.baseBranch)) };
+    return { path: many ? this.area(p, a) : copies[0]!.path, copies, write, env: { ...keys, ...(token ? { GH_TOKEN: token } : {}) }, deny: denyList(...repos.map((r) => r.baseBranch)) };
   }
 }

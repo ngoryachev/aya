@@ -52,7 +52,7 @@ async function main() {
   team.gateway.channels.set('slack', slack);   // personas whose channel is `slack` are written to for real, from the owner's account
   // personas whose channel is `telegram` are written to from the owner's Telegram account by an outside command (AYA_TELEGRAM_CHANNEL)
   if (process.env.AYA_TELEGRAM_CHANNEL?.trim()) { team.gateway.channels.set('telegram', new CommandChannel('telegram', process.env.AYA_TELEGRAM_CHANNEL.trim())); console.log('[aya] telegram channel: on (the owner\'s account, every message approved by him)'); }
-  const runtime = new Runtime(team, new SdkRunner(), { defaultModel: arg('model', process.env.AYA_MODEL) ?? null, workspaces: new Workspaces(home) });
+  const runtime = new Runtime(team, new SdkRunner(), { defaultModel: arg('model', process.env.AYA_MODEL) ?? null, workspaces: new Workspaces(home, { secret: (n) => team.secret(n) }) });
   const app = createHttpApp(team, runtime);
   // notifications outside the console: aya's own bot (key AYA_BOT_TOKEN or AYA_TELEGRAM_TOKEN, chat AYA_TELEGRAM_CHAT or the one of sdlc), or the bot sdlc already uses (--telegram sdlc)
   const tg = arg('telegram', process.env.AYA_TELEGRAM);
