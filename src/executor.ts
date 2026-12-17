@@ -245,51 +245,34 @@ export class ExecutorSync {
   }
 
   /** The update an agent asked for and that waits for the executor to be idle. */
-  pendingUpdate(): { projectId: string; agentId: string; at: string; waiting?: boolean; held?: string[] } | null { const v = this.team.db.setting('executor.update_pending'); return v ? JSON.parse(v) : null; }
+  pendingUpdate(): { projectId: string; agentId: string; at: string } | null { const v = this.team.db.setting('executor.update_pending'); return v ? JSON.parse(v) : null; }
 
   /**
-   * An agent asks to bring the executor up to date after its code changed. Nothing runs here: the update starts on a
-   * later pass, once the executor runs no work at all, so nobody's task is cut in the middle.
+   * An agent asks to bring the executor up to date after its code changed. Nothing runs here: the update starts on the
+   * next pass. It does not wait for the executor to fall idle (with work always in flight it never would): the update
+   * restarts the executor only after its build and tests pass, and the tasks in flight resume by themselves.
    */
   requestUpdate(agentId: string): string {
     if (!this.updateCommand) throw new TeamError('обновление исполнителя здесь не настроено: скажи об этом владельцу');
     const a = this.team.agent(agentId);
-    if (!this.forProject(a.projectId).running) throw new TeamError('этот исполнитель не сообщает, занят ли он: обновить его отсюда нельзя');
     if (this.updating) return 'Обновление уже идёт, результат придёт отдельным сообщением.';
-    if (this.pendingUpdate()) return 'Обновление уже запрошено и ждёт, пока исполнитель освободится. Результат придёт отдельным сообщением.';
+    if (this.pendingUpdate()) return 'Обновление уже запрошено и скоро начнётся. Результат придёт отдельным сообщением.';
     this.team.db.setSetting('executor.update_pending', JSON.stringify({ projectId: a.projectId, agentId, at: now() }));
-    this.team.emit({ type: 'executor.update_requested', projectId: a.projectId, actor: { kind: 'agent', id: agentId }, summary: `${a.alias} просит обновить исполнителя: начнётся, когда у исполнителя не останется работы в ходу` });
-    return 'Запрошено. Обновление начнётся само, когда исполнитель не будет занят ни одной задачей; результат придёт тебе отдельным сообщением. Ничего больше делать не нужно, повторно не запрашивай.';
+    this.team.emit({ type: 'executor.update_requested', projectId: a.projectId, actor: { kind: 'agent', id: agentId }, summary: `${a.alias} просит обновить исполнителя` });
+    return 'Запрошено. Обновление начнётся в ближайшие минуты; идущие задачи исполнителя после перезапуска продолжатся сами. Результат придёт тебе отдельным сообщением. Ничего больше делать не нужно, повторно не запрашивай.';
   }
 
-  /**
-   * While an update waits for the executor to fall idle, no new work is handed to it: otherwise fresh starts keep it busy
-   * and the update never comes. Whoever was turned away is woken once the executor takes work again.
-   */
-  private holdForUpdate(agentId: string): void {
-    const p = this.pendingUpdate(); if (!p && !this.updating) return;
-    if (p && !(p.held ?? []).includes(agentId)) this.team.db.setSetting('executor.update_pending', JSON.stringify({ ...p, held: [...(p.held ?? []), agentId] }));
-    throw new TeamError('исполнитель ждёт обновления: новые запуски начнутся после него, когда закончится уже идущая работа. Ничего не делай и не повторяй запуск: тебя разбудят, когда исполнитель снова примет задачи');
-  }
-
-  /** Runs the requested update once the executor is idle. One attempt: a failed update is reported, not repeated. */
+  /** Runs the requested update. One attempt: a failed update is reported, not repeated. */
   private async maybeUpdate(): Promise<void> {
     const p = this.pendingUpdate(); if (!p || this.updating || !this.updateCommand) return;
     const { team } = this;
-    let busy: number;
-    try { busy = await this.forProject(p.projectId).running!(); } catch { return; }
-    if (busy > 0) {
-      if (!p.waiting) { team.db.setSetting('executor.update_pending', JSON.stringify({ ...p, waiting: true })); team.emit({ type: 'executor.update_waiting', projectId: p.projectId, actor: SYSTEM, summary: `Обновление исполнителя ждёт: у него в работе задач — ${busy}` }); }
-      return;
-    }
     this.updating = true;
-    team.emit({ type: 'executor.update_started', projectId: p.projectId, actor: SYSTEM, summary: 'Исполнитель свободен: обновляем его' });
+    team.emit({ type: 'executor.update_started', projectId: p.projectId, actor: SYSTEM, summary: 'Обновляем исполнителя; его задачи после перезапуска продолжатся сами' });
     try {
       const r = await this.runUpdate(this.updateCommand);
       team.db.setSetting('executor.update_pending', '');
       team.emit({ type: r.ok ? 'executor.updated' : 'executor.update_failed', projectId: p.projectId, actor: SYSTEM, summary: r.ok ? 'Исполнитель обновлён и перезапущен' : `Обновление исполнителя не прошло, повторять не будем: ${whyFailed(r.output)}`, payload: { ok: r.ok, output: r.output } });
       if (team.db.get('agents', p.agentId)) team.wake(p.agentId, 'executor_updated', { ok: r.ok, output: r.output }, `upd:${p.at}`);
-      for (const id of p.held ?? []) if (id !== p.agentId && team.db.get('agents', id)) team.wake(id, 'executor_free', {}, `free:${p.at}:${id}`);
     } finally { this.updating = false; }
   }
 
@@ -405,7 +388,6 @@ export class ExecutorSync {
   async start(taskId: string, agentId: string, prompt: string, pipeline?: string | null, repoName?: string | null, opts: { workBase?: string | null; restart?: boolean } = {}): Promise<Task> {
     const { team } = this; let t = team.task(taskId); const p = team.project(t.projectId);
     if (t.pausedReason) throw new TeamError(`задача на паузе у владельца: ${t.pausedReason}. Не запускай её, пока владелец не снимет паузу`);
-    this.holdForUpdate(agentId);
     if (opts.workBase?.trim() && opts.workBase.trim() !== t.workBase) { team.updateTask(t.id, { workBase: opts.workBase.trim() }, { kind: 'agent', id: agentId }); t = team.task(t.id); }
     // the run went the wrong way (a wrong base, a wrong statement): it is dropped and the work starts over
     const restarted = opts.restart ? await this.dropRun(t, agentId) : false;
@@ -456,7 +438,6 @@ export class ExecutorSync {
    * its own to land: the pull request and its branch are the author's.
    */
   async review(taskId: string, agentId: string, input: { prNumber: number; reviewMode?: 'conceptual' | 'line'; publish?: boolean; repoName?: string | null; restart?: boolean }): Promise<Task> {
-    this.holdForUpdate(agentId);
     const { team } = this; let t = team.task(taskId); const p = team.project(t.projectId);
     if (t.pausedReason) throw new TeamError(`задача на паузе у владельца: ${t.pausedReason}. Не запускай её, пока владелец не снимет паузу`);
     const restarted = input.restart ? await this.dropRun(t, agentId) : false;
