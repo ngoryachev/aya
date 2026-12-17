@@ -331,7 +331,7 @@ export class SlackConnector implements Reader {
    * What was written after `after` (unix seconds) in threads and direct conversations the account's owner takes part
    * in, oldest first, without bots. Who the owner is, when not given, is read from the account's own profile.
    */
-  async ownerConversations(after: string, self: string | null): Promise<{ self: string | null; items: OwnerMessage[] }> {
+  async ownerConversations(after: string, self: string | null): Promise<{ self: string | null; items: OwnerMessage[]; full?: boolean }> {
     const SEARCH = `${SLACK}slack_search_public_and_private`; const PROFILE = `${SLACK}slack_read_user_profile`;
     const ask = { filters: 'with:me', after, sort: 'timestamp', sort_dir: 'asc', limit: 20, include_context: false, response_format: 'detailed' };
     const gate: CanUseTool = async (toolName, input) => (toolName === SEARCH && input.filters === ask.filters && String(input.after) === after) || (toolName === PROFILE && !self && !input.user_id)
@@ -345,6 +345,7 @@ export class SlackConnector implements Reader {
     const search = r.calls.find((c) => c.tool === 'slack_search_public_and_private' && !c.isError);
     if (!search) throw new Error(r.error ?? 'поиск в Slack не выполнен');
     const me = self ?? /^User ID: ([UW][A-Z0-9]+)$/m.exec(r.calls.find((c) => c.tool === 'slack_read_user_profile' && !c.isError)?.output ?? '')?.[1] ?? null;
-    return { self: me, items: parseSearch(search.output).sort((a, b) => Number(a.ts) - Number(b.ts)) };
+    const items = parseSearch(search.output).sort((a, b) => Number(a.ts) - Number(b.ts));
+    return { self: me, items, full: items.length >= ask.limit };
   }
 }

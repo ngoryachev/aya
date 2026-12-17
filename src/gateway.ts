@@ -19,7 +19,8 @@ export interface Channel {
   /** What people wrote in these threads after the given message ids. A channel without it has no way to hear answers by itself. */
   replies?(threads: { threadId: string; after: string }[]): Promise<{ threadId: string; ts: string; author: string; authorId?: string; text: string; fromSender?: boolean }[]>;
   /** Messages written after `after` (unix seconds) in threads and direct conversations the account's owner takes part in, oldest first, and who the owner is. */
-  ownerConversations?(after: string, self: string | null): Promise<{ self: string | null; items: OwnerMessage[] }>;
+  /** `full`: the page holds as many messages as a page can, and more may follow its newest one. */
+  ownerConversations?(after: string, self: string | null): Promise<{ self: string | null; items: OwnerMessage[]; full?: boolean }>;
   /** Puts a reaction on a message of a conversation. */
   react?(conversation: string, ts: string, emoji: string): Promise<void>;
   /** Whether the conversation already has a message with this phrase. */
@@ -886,7 +887,8 @@ export class Gateway {
       if (!last) { this.team.db.setSetting('owner_watch.after', String(nowSec)); return 0; }
       // search is indexed with a delay: look a little back and drop what was already passed on
       const seen = new Set<string>(JSON.parse(this.team.db.setting('owner_watch.seen') ?? '[]') as string[]);
-      const r = await channel.ownerConversations!(String(Number(last) - 600), this.team.db.setting('owner_watch.self'));
+      const from = this.team.db.setting('owner_watch.from') ?? String(Number(last) - 600);
+      const r = await channel.ownerConversations!(from, this.team.db.setting('owner_watch.self'));
       if (!r.self) throw new Error('не удалось узнать, какой аккаунт Slack принадлежит владельцу');
       this.team.db.setSetting('owner_watch.self', r.self);
       const known = (ts: string) => seen.has(ts) || !!this.team.db.one<Message>('messages', 'external_id = ?', ts);
@@ -894,6 +896,10 @@ export class Gateway {
       for (const m of r.items) seen.add(m.ts);
       const newest = r.items.reduce((a, m) => Math.max(a, Math.floor(Number(m.ts))), Number(last));
       this.team.db.setSetting('owner_watch.after', String(Math.min(newest, nowSec)));
+      // a full page is read oldest first: the rest comes after its newest message. Looking back from there again would
+      // return the same page forever when ten minutes hold more messages than a page
+      const top = r.items.reduce((a, m) => Math.max(a, Math.floor(Number(m.ts))), 0);
+      this.team.db.setSetting('owner_watch.from', String(r.full ? Math.max(top, Number(from) + 1) : Math.min(newest, nowSec) - 600));
       this.team.db.setSetting('owner_watch.seen', JSON.stringify([...seen].sort((a, b) => Number(b) - Number(a)).slice(0, 300)));
       if (!fresh.length) return 0;
       // who wrote is not known to the team as a rule: still, a known person is named as the team knows them

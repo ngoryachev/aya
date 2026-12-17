@@ -774,6 +774,19 @@ describe('gateway', () => {
     expect(selfGiven).toBe('U0OWNER01');
     items = [...items, msg(start0 + 3600 * 14, 'U0ART0001', 'Ночью')];
     expect(await c.team.gateway.pollOwner(day(2))).toBe(0);   // outside the watch hours
+
+    // a busy ten minutes: more messages than a page holds. The search returns the oldest page, the next look goes on after it
+    const busy = Array.from({ length: 25 }, (_, i) => msg(start0 + 400 + i, 'U0ART0001', `Сообщение ${i}`));
+    const page = (after: string) => busy.filter((m) => Number(m.ts) > Number(after)).slice(0, 20);
+    c.team.gateway.channels.set('slack', { name: 'slack', send: async (m) => ({ externalId: '1.0', threadId: m.threadId ?? '' }),
+      ownerConversations: async (after) => { asked = after; const p = page(after); return { self: 'U0OWNER01', items: p, full: p.length >= 20 }; } });
+    texts.length = 0;
+    expect(await c.team.gateway.pollOwner(day(12, 10))).toBe(20);
+    expect(await c.team.gateway.pollOwner(day(12, 12))).toBe(5);
+    expect(Number(asked)).toBe(start0 + 400 + 19);
+    expect(await c.team.gateway.pollOwner(day(12, 14))).toBe(0);
+    await c.runtime.settle();
+    expect(texts.join('')).toContain('Сообщение 24');
   });
 
   it('reads search results as the connector prints them', () => {
