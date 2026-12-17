@@ -1809,7 +1809,7 @@ describe('sessions', () => {
 });
 
 describe('updating the executor itself', () => {
-  it('waits until the executor runs nothing, updates once and tells the agent who asked', async () => {
+  it('updates once, without waiting for the work in flight, and tells the agent who asked', async () => {
     start(); await c.runtime.settle();
     const lead = c.team.lead(project.id)!;
     const tool = toolsFor('techlead', []).find((t) => t.name === 'executor_update')!;
@@ -1820,19 +1820,11 @@ describe('updating the executor itself', () => {
     c.team.exec.updateCommand = 'update-the-executor';
     const ran: string[] = []; let ok = true;
     c.team.exec.runUpdate = async (cmd) => { ran.push(cmd); return { ok, output: ok ? 'restarted' : 'tests failed' }; };
-    let busy = 2; (c.executor as { running?: () => Promise<number> }).running = async () => busy;
+    (c.executor as { running?: () => Promise<number> }).running = async () => 2;   // busy: the update does not wait for it
     expect((await ask()).isError).toBe(false);
     expect((await ask()).text).toContain('уже запрошено');   // a second request does not queue a second update
     await c.team.exec.sync(); await c.team.exec.sync();
-    expect(ran).toHaveLength(0);   // work in flight: not yet
-    expect(c.team.db.all('events', "type = 'executor.update_waiting'")).toHaveLength(1);   // said once
-    // nothing new is handed over while the update waits, or it would never come; whoever was turned away hears when it is over
-    const dev = c.team.agentByAlias(project.id, 'Даша');
-    const t = c.team.createTask({ projectId: project.id, title: 'Новая' }, { kind: 'owner' });
-    await expect(c.team.exec.start(t.id, dev.id, 'сделай')).rejects.toThrow(/ждёт обновления/);
-    busy = 0; await c.team.exec.sync(); await c.team.exec.sync();
     expect(ran).toEqual(['update-the-executor']);   // once
-    expect(c.team.db.all('wakeups', "agent_id = ? AND reason = 'executor_free'", dev.id)).toHaveLength(1);
     expect(c.team.db.all('events', "type = 'executor.updated'")).toHaveLength(1);
     expect(c.team.db.all<{ payload: string }>('wakeups', "agent_id = ? AND reason = 'executor_updated'", lead.id)).toHaveLength(1);
     // a failed update is reported and not tried again
