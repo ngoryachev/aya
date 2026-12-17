@@ -139,6 +139,7 @@ export class Runtime {
     if (this.opts.workspaces) {
       try { workspace = await this.opts.workspaces.prepare(project, agent, role.name === 'developer', team.repos(project)); }
       catch (e) { team.emit({ type: 'workspace.error', projectId: project.id, actor: SYSTEM, summary: `Рабочая копия для ${agent.alias} не готова: ${(e instanceof Error ? e.message : String(e)).slice(0, 300)}` }); }
+      for (const f of workspace?.failed ?? []) team.emit({ type: 'workspace.error', projectId: project.id, actor: SYSTEM, summary: `Копия репозитория ${f.name} для ${agent.alias} не готова, остальные есть: ${f.error}` });
     }
     // the agent's own servers come with its role's; one of the same name is the agent's
     const own = agent.mcp ?? [];
