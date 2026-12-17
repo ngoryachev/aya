@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { Workspaces, denyList } from '../src/workspace.js';
+import { CREDENTIAL_HELPER, Workspaces, denyList, onBitbucket } from '../src/workspace.js';
 import { FakeExecutor, makeTeam } from './fakes.js';
 import { createProject, ensureBasics } from '../src/seed.js';
 import { Db } from '../src/db.js';
@@ -128,5 +128,32 @@ describe('working copies', () => {
   it('refuses the irreversible commands by name', () => {
     const d = denyList('feature/mvp');
     for (const x of ['Bash(sudo *)', 'Bash(git push --force*)', 'Bash(gh pr merge*)', 'Bash(git push origin develop)', 'Bash(git push origin main *)', 'Bash(git push * HEAD:feature/mvp*)']) expect(d).toContain(x);
+  });
+});
+
+describe('Bitbucket', () => {
+  const fill = (host: string, env: Record<string, string>) => execFileSync('git', ['-c', 'credential.helper=', '-c', `credential.helper=${CREDENTIAL_HELPER}`, 'credential', 'fill'], { input: `protocol=https\nhost=${host}\n\n`, encoding: 'utf8', env: { PATH: process.env.PATH!, GIT_TERMINAL_PROMPT: '0', ...env } });
+
+  it('answers git with the Bitbucket token for bitbucket.org and with the GitHub token elsewhere', () => {
+    const env = { GH_TOKEN: 'gh-secret', BITBUCKET_API_TOKEN: 'bb-secret' };
+    expect(fill('bitbucket.org', env)).toContain('username=x-bitbucket-api-token-auth\npassword=bb-secret');
+    expect(fill('github.com', env)).toContain('username=x-access-token\npassword=gh-secret');
+  });
+
+  it('recognises a repository on Bitbucket by its origin', () => {
+    expect(onBitbucket('https://bitbucket.org/acme/api.git')).toBe(true);
+    expect(onBitbucket('git@bitbucket.org:acme/api.git')).toBe(true);
+    expect(onBitbucket('https://github.com/acme/api.git')).toBe(false);
+    expect(onBitbucket('https://bitbucket.org.evil.test/acme/api.git')).toBe(false);
+  });
+
+  it('gives the Bitbucket keys only to a project with a repository there', async () => {
+    const { local } = repo();
+    const c = makeTeam();
+    const project = createProject(c.team, { name: 'Код', goal: 'цель', repoPath: local, executor: 'fake', start: false });
+    const keys: Record<string, string> = { BITBUCKET_EMAIL: 'me@example.test', BITBUCKET_API_TOKEN: 'bb-secret' };
+    const ws = new Workspaces(path.join(tmp, 'home'), { secret: (n) => keys[n] });
+    const dev = c.team.agents(project.id).find((a) => c.team.role(a.roleId).name === 'developer')!;
+    expect((await ws.prepare(project, dev, true, c.team.repos(project)))!.env).toEqual({});
   });
 });
