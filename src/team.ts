@@ -177,11 +177,26 @@ export class Team {
   tasks(projectId: string): Task[] { return this.db.all<Task>('tasks', 'project_id = ? ORDER BY priority DESC, created_at', projectId); }
   /** The branches of a project where work is merged before people check it. */
   integrationBranches(projectId: string): string[] { return (this.project(projectId).integrationBranches ?? '').split(',').map((x) => x.trim()).filter(Boolean); }
-  /** Work the tech lead may merge now: accepted by the testers, or finished work that goes to an integration branch. */
+  /** The branch a task's work goes to: its own, else its repository's. */
+  targetBranch(t: Task): string | null {
+    if (t.workBase) return t.workBase;
+    const p = this.project(t.projectId); const repos = this.repos(p);
+    const r = repos.find((x) => x.name === t.repo) ?? (repos.length === 1 ? repos[0] : undefined);
+    return r?.baseBranch ?? null;
+  }
+  /** Whether finished work of this task goes to a branch merged into once the reviewer approved: the testers check it there later. */
+  reviewedBranch(t: Task, branch: string | null = this.targetBranch(t)): boolean {
+    if (!branch) return false;
+    const p = this.project(t.projectId); const repo = t.repo ?? (this.repos(p).length === 1 ? this.repos(p)[0]!.name : null);
+    return (p.reviewedBranches ?? '').split(',').map((x) => x.trim()).filter(Boolean).some((e) => {
+      const i = e.indexOf(':'); return i < 0 ? e === branch : e.slice(0, i) === repo && e.slice(i + 1) === branch;
+    });
+  }
+  /** Work the tech lead may merge now: accepted by the testers, finished work that goes to an integration branch, or to a branch merged into after the reviewer's approval. */
   landable(t: Task): boolean {
     // a review of somebody else's pull request has nothing of the team's own to merge
     if (t.executorKind === 'review' || t.merged || !(t.executorRef || t.prUrl) || this.prClosed(t)) return false;
-    return t.status === 'done' || (t.status === 'verify' && !!t.workBase && this.integrationBranches(t.projectId).includes(t.workBase));
+    return t.status === 'done' || (t.status === 'verify' && ((!!t.workBase && this.integrationBranches(t.projectId).includes(t.workBase)) || this.reviewedBranch(t)));
   }
   /** The task's pull request was closed without being merged: there is nothing left to merge until it is reopened. */
   prClosed(t: Task): boolean { return t.executorStatus === 'closed' && !t.merged; }

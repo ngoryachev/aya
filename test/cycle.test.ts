@@ -2012,6 +2012,35 @@ describe('an integration branch', () => {
   });
 });
 
+describe('a branch merged into after the reviewer approved', () => {
+  it('takes finished work of that repository once its pull request is approved, and marks it done for the testers to check there', async () => {
+    start(); await c.runtime.settle();
+    c.db.update('projects', project.id, { mergeBy: 'techlead' });
+    const lead = c.team.lead(project.id)!; const dev = c.team.agentByAlias(project.id, 'Даша'); const by = { kind: 'agent' as const, id: lead.id };
+    const merged: string[] = []; c.team.exec.mergePr = async (url) => { merged.push(url); };
+    c.team.exec.prBase = async () => 'develop';
+    let approved = false; c.team.exec.prApproved = async () => approved;
+    const repo = c.team.repos(c.team.project(project.id))[0]!.name;
+    const finished = (title: string, n: number) => {
+      const t = c.team.createTask({ projectId: project.id, title, workBase: 'develop' }, { kind: 'owner' });
+      c.team.assignTask(t.id, dev.id, { kind: 'owner' });
+      c.db.update('tasks', t.id, { prUrl: `https://github.com/acme/app/pull/${n}`, executorStatus: 'direct', branch: `b${n}` });
+      return c.team.setTaskStatus(t.id, 'verify', { kind: 'owner' });
+    };
+    const a = finished('Действие', 1);
+    // another repository's rule does not apply here
+    c.db.update('projects', project.id, { reviewedBranches: 'screen-builder:develop' });
+    await expect(c.team.exec.land(a.id, by)).rejects.toThrow(/только принятые/);
+    c.db.update('projects', project.id, { reviewedBranches: `${repo}:develop` });
+    expect(c.team.landable(c.team.task(a.id))).toBe(true);
+    await expect(c.team.exec.land(a.id, by)).rejects.toThrow(/после одобрения ревьюера/);
+    expect(merged).toEqual([]);
+    approved = true; await c.team.exec.land(a.id, by);
+    expect(merged).toEqual(['https://github.com/acme/app/pull/1']);
+    expect(c.team.task(a.id)).toMatchObject({ status: 'done', merged: true });
+  });
+});
+
 describe('a message to the executor at work', () => {
   it('reaches a running task and is refused when nothing runs', async () => {
     start(); await c.runtime.settle(); await c.team.exec.sync(); await c.runtime.settle();

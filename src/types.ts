@@ -90,6 +90,8 @@ export interface Project {
    * after his own look at the diff, without a reviewer's approval and before the testers accept the task.
    */
   integrationBranches: string | null;
+  /** Branches work is merged into as soon as the reviewer approved its pull request; the testers check it there later. `repo:branch`, or a bare branch for every repository. */
+  reviewedBranches: string | null;
   /** How a pull request a developer opened directly is merged. */
   mergeMethod: 'merge' | 'squash' | 'rebase';
   /** What the gateway puts in front of an agent's message to a person and of its tracker comment: `[alias · role]`, `[role]` or nothing. */
