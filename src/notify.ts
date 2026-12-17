@@ -135,13 +135,23 @@ export class OwnerNotifier {
     void this.sendWhole(`${who ? `${who}: ` : ''}${text}`.trim());
     return true;
   }
+  /** Pauses before sending a failed message again. */
+  static retryMs = [2_000, 10_000, 30_000];
   /** One after another: the parts of a long answer must not mix with the next message. */
   private sending: Promise<void> = Promise.resolve();
   private sendWhole(text: string, buttons?: Button[][]): Promise<void> {
     this.sending = this.sending.then(async () => {
       for (let i = 0; i < text.length; i += 3800) {
         // the buttons go under the last part
-        try { await this.target.send(text.slice(i, i + 3800), i + 3800 >= text.length ? buttons : undefined); } catch (e) { console.error('[aya] notification failed:', e instanceof Error ? e.message : e); return; }
+        // a card with buttons is often the only way the owner learns a decision waits: a network blip must not lose it
+        let sent = false;
+        for (let attempt = 0; !sent; attempt++) {
+          try { await this.target.send(text.slice(i, i + 3800), i + 3800 >= text.length ? buttons : undefined); sent = true; } catch (e) {
+            console.error('[aya] notification failed:', e instanceof Error ? e.message : e);
+            if (attempt >= OwnerNotifier.retryMs.length) return;
+            await new Promise((r) => setTimeout(r, OwnerNotifier.retryMs[attempt]).unref?.());
+          }
+        }
       }
     });
     return this.sending;
