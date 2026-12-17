@@ -23,6 +23,8 @@ export interface Workspace {
   env: Record<string, string>;
   /** Shell commands refused whatever the rules say: the irreversible ones. */
   deny: string[];
+  /** Repositories of a project with several whose copy could not be made this turn: the others are there all the same. */
+  failed?: { name: string; error: string }[];
 }
 
 // the token comes from the environment at the moment of the call: nothing is written to disk. Bitbucket Cloud takes
@@ -101,23 +103,31 @@ export class Workspaces {
     const token = await this.token(p);
     const keys = await this.bitbucket(live.map(({ r }) => r));
     const many = repos.length > 1;
-    const copies: { name: string; path: string }[] = [];
+    const copies: { name: string; path: string }[] = []; const failed: { name: string; error: string }[] = [];
     for (const { r, first } of live) {
-      const clone = await this.ensureClone(this.clone(p, r, first), r.path, token, keys);
-      const dir = many ? path.join(this.area(p, a), r.name) : this.single(p, a);
-      if (!fs.existsSync(path.join(dir, '.git'))) {
-        fs.mkdirSync(path.dirname(dir), { recursive: true });
-        await run('git', ['worktree', 'prune'], { cwd: clone });
-        const old = this.single(p, a);
-        // the project had one repository and got more: the copy the agent already has moves with its unfinished work
-        if (many && first && fs.existsSync(path.join(old, '.git'))) await run('git', ['worktree', 'move', old, dir], { cwd: clone });
-        else {
-          const head = r.baseBranch ? `origin/${r.baseBranch}` : (await run('git', ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], { cwd: clone }).catch(() => ({ stdout: 'origin/HEAD' }))).stdout.trim();
-          await run('git', ['worktree', 'add', '--detach', dir, head], { cwd: clone, timeout: 600_000 });
-        }
-      }
-      copies.push({ name: r.name, path: dir });
+      // one repository that cannot be fetched (no access yet) does not take the shell away from the work in the others
+      try { copies.push(await this.copy(p, a, r, first, many, token, keys)); }
+      catch (e) { if (!many) throw e; failed.push({ name: r.name, error: (e instanceof Error ? e.message : String(e)).slice(0, 300) }); }
     }
-    return { path: many ? this.area(p, a) : copies[0]!.path, copies, write, env: { ...keys, ...(token ? { GH_TOKEN: token } : {}) }, deny: denyList(...repos.map((r) => r.baseBranch)) };
+    if (!copies.length) throw new Error(failed.map((f) => `${f.name}: ${f.error}`).join('; '));
+    return { path: many ? this.area(p, a) : copies[0]!.path, copies, write, env: { ...keys, ...(token ? { GH_TOKEN: token } : {}) }, deny: denyList(...repos.map((r) => r.baseBranch)), ...(failed.length ? { failed } : {}) };
+  }
+
+  /** One repository's working copy for the agent: the team's clone fetched, the agent's worktree made if it has none. */
+  private async copy(p: Project, a: Agent, r: Repo, first: boolean, many: boolean, token: string | null, keys: Record<string, string>): Promise<{ name: string; path: string }> {
+    const clone = await this.ensureClone(this.clone(p, r, first), r.path, token, keys);
+    const dir = many ? path.join(this.area(p, a), r.name) : this.single(p, a);
+    if (!fs.existsSync(path.join(dir, '.git'))) {
+      fs.mkdirSync(path.dirname(dir), { recursive: true });
+      await run('git', ['worktree', 'prune'], { cwd: clone });
+      const old = this.single(p, a);
+      // the project had one repository and got more: the copy the agent already has moves with its unfinished work
+      if (many && first && fs.existsSync(path.join(old, '.git'))) await run('git', ['worktree', 'move', old, dir], { cwd: clone });
+      else {
+        const head = r.baseBranch ? `origin/${r.baseBranch}` : (await run('git', ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], { cwd: clone }).catch(() => ({ stdout: 'origin/HEAD' }))).stdout.trim();
+        await run('git', ['worktree', 'add', '--detach', dir, head], { cwd: clone, timeout: 600_000 });
+      }
+    }
+    return { name: r.name, path: dir };
   }
 }

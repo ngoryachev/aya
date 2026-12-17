@@ -131,6 +131,22 @@ describe('working copies', () => {
   });
 });
 
+describe('a repository that cannot be fetched', () => {
+  it('leaves the agent its copies of the other repositories and says which one is missing', async () => {
+    const one = repo(); const two = repo('-two');
+    const c = makeTeam();
+    const project = createProject(c.team, { name: 'Код', goal: 'цель', repoPath: one.local, executor: 'fake', start: false });
+    const now = c.team.setRepos(project.id, [{ name: 'app', path: one.local }, { name: 'api', path: two.local }]);
+    git(two.local, 'remote', 'set-url', 'origin', path.join(tmp, 'gone.git'));   // no access to its remote
+    const ws = new Workspaces(path.join(tmp, 'home'));
+    const dev = c.team.agents(project.id).find((a) => c.team.role(a.roleId).name === 'developer')!;
+    const w = (await ws.prepare(now, dev, true, c.team.repos(now)))!;
+    expect(w.copies.map((x) => x.name)).toEqual(['app']);
+    expect(w.failed?.map((f) => f.name)).toEqual(['api']);
+    expect(fs.readFileSync(path.join(w.path, 'app', 'a.txt'), 'utf8')).toBe('main\n');
+  });
+});
+
 describe('Bitbucket', () => {
   const fill = (host: string, env: Record<string, string>) => execFileSync('git', ['-c', 'credential.helper=', '-c', `credential.helper=${CREDENTIAL_HELPER}`, 'credential', 'fill'], { input: `protocol=https\nhost=${host}\n\n`, encoding: 'utf8', env: { PATH: process.env.PATH!, GIT_TERMINAL_PROMPT: '0', ...env } });
 
