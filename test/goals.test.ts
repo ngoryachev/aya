@@ -202,3 +202,16 @@ describe('the goal schedule', () => {
     expect(mine()).toEqual([expect.objectContaining({ enabled: true, everyMinutes: 120, text: 'своё поручение' }) as Schedule]);
   });
 });
+
+describe('a person named in another script', () => {
+  it('is found by the surname in Latin letters or by the address, and an ambiguous surname is refused', () => {
+    const { team } = setup();
+    const olia = createPersona(team, { name: 'Оля Спренчан', channel: 'slack', address: 'U056' });
+    createPersona(team, { name: 'Артём Кудряшов' }); createPersona(team, { name: 'Артём Гнатюк' }); createPersona(team, { name: 'Dmytro Hnatiuk' });
+    expect(team.personaByName('Olha Sprenchan').id).toBe(olia.id);
+    expect(team.personaByName('U056').id).toBe(olia.id);
+    expect(team.personaByName('Оля').id).toBe(olia.id);
+    expect(() => team.personaByName('Гнатюк Дмитрий')).toThrow(/неоднозначна/);   // Гнатюк and Hnatiuk are one surname
+    expect(() => team.personaByName('Max Pelishko')).toThrow(/не найдена/);
+  });
+});

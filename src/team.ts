@@ -136,10 +136,15 @@ export class Team {
     return a;
   }
   personaByName(name: string): Persona {
-    const n = name.trim().toLowerCase();
-    const p = this.personas().find((x) => x.id === name || x.name.toLowerCase() === n || x.name.toLowerCase().includes(n));
-    if (!p) throw new TeamError(`персона «${name}» не найдена. Список: ${this.personas().map((x) => x.name).join(', ')}`);
-    return p;
+    const n = name.trim().toLowerCase(); const all = this.personas();
+    const p = all.find((x) => x.id === name || x.address === name.trim() || x.name.toLowerCase() === n || x.name.toLowerCase().includes(n));
+    if (p) return p;
+    // the same person is often named in another script ("Olha Sprenchan" in Slack, "Оля Спренчан" here): a matching surname is enough, if only one has it
+    const words = (s: string) => latin(s).split(/[^a-z]+/).filter((w) => w.length >= 4);
+    const asked = words(name);
+    const by = all.filter((x) => words(x.name).some((w) => asked.includes(w)));
+    if (by.length === 1) return by[0]!;
+    throw new TeamError(`персона «${name}» ${by.length > 1 ? `неоднозначна: ${by.map((x) => x.name).join(', ')}` : 'не найдена'}. Список: ${all.map((x) => x.name).join(', ')}`);
   }
   agentsByRole(projectId: string, roleName: string): Agent[] {
     const role = this.db.one<Role>('roles', 'name = ?', roleName);
@@ -554,3 +559,7 @@ export class Team {
     if (status === 'idle') for (const l of this.wakeListeners) { try { l({} as Wakeup); } catch { /* ignore */ } }
   }
 }
+
+const LATIN: Record<string, string> = { а: 'a', б: 'b', в: 'v', г: 'h', ґ: 'g', д: 'd', е: 'e', ё: 'e', є: 'ie', ж: 'zh', з: 'z', и: 'y', і: 'i', ї: 'i', й: 'i', к: 'k', л: 'l', м: 'm', н: 'n', о: 'o', п: 'p', р: 'r', с: 's', т: 't', у: 'u', ф: 'f', х: 'kh', ц: 'ts', ч: 'ch', ш: 'sh', щ: 'shch', ъ: '', ы: 'y', ь: '', э: 'e', ю: 'iu', я: 'ia' };
+/** A name in Latin letters, so that a name written in Cyrillic and its Latin spelling can be compared; g and h are one letter. */
+function latin(s: string): string { return [...s.toLowerCase()].map((c) => LATIN[c] ?? c).join('').replace(/g/g, 'h'); }
