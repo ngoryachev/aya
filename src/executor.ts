@@ -75,6 +75,12 @@ export class SdlcExecutor implements Executor {
     return new SdlcExecutor(process.env.SDLC_SERVER ?? `http://${host}:${cfg.server.port ?? 7337}`, cfg.server.token, undefined, cfg.server.public_url ?? null);
   }
 
+  /** Brings the base branch from origin into the clone sdlc works from. Best effort: sdlc itself says when the branch is missing. Replaced in tests. */
+  fetchBase: (repoPath: string, branch: string) => Promise<void> = async (repoPath, branch) => {
+    if (!/^\w[\w./-]*$/.test(branch) || branch.includes('..')) return;
+    await run('git', ['-C', repoPath, 'fetch', '--quiet', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`], { timeout: 120_000 }).catch(() => { /* offline, or no such branch */ });
+  };
+
   private async call<T>(method: string, p: string, body?: unknown): Promise<T> {
     const r = await fetch(`${this.base}/api${p}`, { method, headers: { authorization: `Bearer ${this.token}`, 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(60_000) });
     const j = await r.json().catch(() => ({})) as { error?: string };
@@ -92,6 +98,8 @@ export class SdlcExecutor implements Executor {
     }
     // another task's branch is local: no remote in front of it; the project's own branch is on the remote
     const base = input.baseBranch ? { baseBranch: input.baseBranch, baseRemote: input.baseRemote ?? null } : {};
+    // a branch pushed after the clone was last fetched (today's integration branch) is not in it yet: sdlc would refuse it
+    if (input.baseBranch && input.baseRemote === 'origin') await this.fetchBase(input.repoPath, input.baseBranch);
     const t = await this.call<SdlcTask>('POST', '/tasks', { repoPath: input.repoPath, prompt: input.prompt, title: input.title, pipeline: input.pipeline ?? undefined, ...base, modelOverrides: this.model ? { '*': { model: this.model } } : undefined });
     return { ref: t.id };
   }

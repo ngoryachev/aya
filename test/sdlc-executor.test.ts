@@ -63,6 +63,16 @@ describe('a review of an existing pull request', () => {
     expect(sent[0]!.body).not.toHaveProperty('stopAfter');
   });
 
+  it('fetches a base branch from origin into the clone before starting, and only such a base', async () => {
+    const sent = recorder(); const fetched: string[] = [];
+    const make = () => { const e = sdlc(); e.fetchBase = async (repo, branch) => { fetched.push(`${repo} ${branch} after ${sent.length}`); }; return e; };
+    await make().start({ repoPath: '/repos/widgets', title: 'Задача', prompt: 'Сделай', baseBranch: 'feature/PTTG-V3', baseRemote: 'origin' });
+    await make().start({ repoPath: '/repos/widgets', title: 'Задача', prompt: 'Сделай', baseBranch: 'aya/t_0' });
+    await make().start({ repoPath: '/repos/widgets', title: 'Задача', prompt: 'Сделай' });
+    expect(fetched).toEqual(['/repos/widgets feature/PTTG-V3 after 0']);
+    expect(sent).toHaveLength(3);
+  });
+
   it('leaves the request of ordinary work exactly as it was', async () => {
     const sent = recorder();
     await sdlc().start({ repoPath: '/repos/widgets', title: 'Задача', prompt: 'Сделай задачу' });
