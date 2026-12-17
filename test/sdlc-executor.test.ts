@@ -124,3 +124,25 @@ describe('Bitbucket pull request links', () => {
     expect(bitbucketPr('https://bitbucket.org.evil.test/a/b/pull-requests/1')).toBeNull();
   });
 });
+
+describe('merging a Bitbucket pull request', () => {
+  afterEach(() => { vi.unstubAllGlobals(); delete process.env.BITBUCKET_EMAIL; delete process.env.BITBUCKET_API_TOKEN; });
+  it('asks Bitbucket for a merge commit or a squash, refuses a rebase, and reports what Bitbucket says', async () => {
+    const { makeTeam } = await import('./fakes.js');
+    const c = makeTeam(); const url = 'https://bitbucket.org/timteo/pttg/pull-requests/47';
+    await expect(c.team.exec.mergePr(url, 'merge', null)).rejects.toThrow(/нет ключа Bitbucket/);
+    process.env.BITBUCKET_EMAIL = 'me@x.test'; process.env.BITBUCKET_API_TOKEN = 't';
+    const calls: { url: string; method: string; body: unknown }[] = []; let answer = { status: 200, body: '{}' };
+    vi.stubGlobal('fetch', async (u: string, init: { method: string; body?: string }) => {
+      calls.push({ url: u, method: init.method, body: init.body ? JSON.parse(init.body) : null });
+      return { ok: answer.status < 300, status: answer.status, text: async () => answer.body, json: async () => JSON.parse(answer.body) };
+    });
+    await c.team.exec.mergePr(url, 'merge', null);
+    expect(calls[0]).toEqual({ url: 'https://api.bitbucket.org/2.0/repositories/timteo/pttg/pullrequests/47/merge', method: 'POST', body: { merge_strategy: 'merge_commit', close_source_branch: true } });
+    await c.team.exec.mergePr(url, 'squash', null);
+    expect((calls[1]!.body as { merge_strategy: string }).merge_strategy).toBe('squash');
+    await expect(c.team.exec.mergePr(url, 'rebase', null)).rejects.toThrow(/rebase/);
+    answer = { status: 400, body: JSON.stringify({ error: { message: "You can't merge until you resolve all merge conflicts." } }) };
+    await expect(c.team.exec.mergePr(url, 'merge', null)).rejects.toThrow(/400 You can't merge/);
+  });
+});

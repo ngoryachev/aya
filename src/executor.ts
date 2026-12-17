@@ -169,6 +169,8 @@ export interface AnswerProposal extends CheckpointResponse {
 const run = promisify(execFile);
 
 /** Workspace, repository and number of a Bitbucket Cloud pull request link; null for any other link. */
+type BitbucketPull = { state?: string; destination?: { branch?: { name?: string } }; participants?: { role?: string; approved?: boolean }[] };
+
 export function bitbucketPr(url: string): { workspace: string; repo: string; id: number } | null {
   const m = /^https:\/\/bitbucket\.org\/([\w.-]+)\/([\w.-]+)\/pull-requests\/(\d+)(?:[/?#].*)?$/.exec(url);
   return m ? { workspace: m[1]!, repo: m[2]!, id: Number(m[3]) } : null;
@@ -278,6 +280,8 @@ export class ExecutorSync {
 
   /** Merges a pull request on GitHub under the project's account. Replaced in tests. */
   mergePr: (url: string, method: 'merge' | 'squash' | 'rebase', ghUser: string | null) => Promise<void> = async (url, method, ghUser) => {
+    const bb = bitbucketPr(url);
+    if (bb) return this.mergeBitbucket(bb, method);
     if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(url)) throw new TeamError(`не похоже на ссылку на PR: ${url}`);
     const env = { ...process.env };
     if (ghUser) { const token = (await run('gh', ['auth', 'token', '--user', ghUser], { timeout: 15_000 }).catch(() => ({ stdout: '' }))).stdout.trim(); if (!token) throw new TeamError(`нет доступа к GitHub под аккаунтом ${ghUser}`); env.GH_TOKEN = token; }
@@ -288,15 +292,7 @@ export class ExecutorSync {
   /** The branch a pull request goes to, as GitHub or Bitbucket Cloud has it. Replaced in tests. */
   prBase: (url: string, ghUser: string | null) => Promise<string | null> = async (url, ghUser) => {
     const bb = bitbucketPr(url);
-    if (bb) {
-      const email = this.team.secret('BITBUCKET_EMAIL'); const token = this.team.secret('BITBUCKET_API_TOKEN');
-      if (!email || !token) return null;
-      try {
-        const r = await fetch(`https://api.bitbucket.org/2.0/repositories/${bb.workspace}/${bb.repo}/pullrequests/${bb.id}`, { headers: { authorization: `Basic ${Buffer.from(`${email}:${token}`).toString('base64')}`, accept: 'application/json' }, signal: AbortSignal.timeout(60_000) });
-        if (!r.ok) return null;
-        return ((await r.json()) as { destination?: { branch?: { name?: string } } }).destination?.branch?.name ?? null;
-      } catch { return null; }
-    }
+    if (bb) return (await this.bitbucketPull(bb))?.destination?.branch?.name ?? null;
     const env = { ...process.env };
     if (ghUser) { const token = (await run('gh', ['auth', 'token', '--user', ghUser], { timeout: 15_000 }).catch(() => ({ stdout: '' }))).stdout.trim(); if (token) env.GH_TOKEN = token; }
     try { return (await run('gh', ['pr', 'view', url, '--json', 'baseRefName', '-q', '.baseRefName'], { timeout: 60_000, env })).stdout.trim() || null; } catch { return null; }
@@ -305,19 +301,45 @@ export class ExecutorSync {
   /** Whether the reviewer approved the pull request, as GitHub or Bitbucket Cloud has it. Replaced in tests. */
   prApproved: (url: string, ghUser: string | null) => Promise<boolean> = async (url, ghUser) => {
     const bb = bitbucketPr(url);
-    if (bb) {
-      const email = this.team.secret('BITBUCKET_EMAIL'); const token = this.team.secret('BITBUCKET_API_TOKEN');
-      if (!email || !token) return false;
-      try {
-        const r = await fetch(`https://api.bitbucket.org/2.0/repositories/${bb.workspace}/${bb.repo}/pullrequests/${bb.id}`, { headers: { authorization: `Basic ${Buffer.from(`${email}:${token}`).toString('base64')}`, accept: 'application/json' }, signal: AbortSignal.timeout(60_000) });
-        if (!r.ok) return false;
-        return ((await r.json()) as { participants?: { role?: string; approved?: boolean }[] }).participants?.some((x) => x.role === 'REVIEWER' && x.approved) ?? false;
-      } catch { return false; }
-    }
+    if (bb) return (await this.bitbucketPull(bb))?.participants?.some((x) => x.role === 'REVIEWER' && x.approved) ?? false;
     const env = { ...process.env };
     if (ghUser) { const token = (await run('gh', ['auth', 'token', '--user', ghUser], { timeout: 15_000 }).catch(() => ({ stdout: '' }))).stdout.trim(); if (token) env.GH_TOKEN = token; }
     try { return (await run('gh', ['pr', 'view', url, '--json', 'reviewDecision', '-q', '.reviewDecision'], { timeout: 60_000, env })).stdout.trim() === 'APPROVED'; } catch { return false; }
   };
+
+  /** A call to the Bitbucket Cloud API under the owner's key; null when the key is not set. */
+  private async bitbucket(path: string, init: { method?: string; body?: unknown } = {}): Promise<Response | null> {
+    const email = this.team.secret('BITBUCKET_EMAIL'); const token = this.team.secret('BITBUCKET_API_TOKEN');
+    if (!email || !token) return null;
+    return fetch(`https://api.bitbucket.org/2.0/${path}`, {
+      method: init.method ?? 'GET', signal: AbortSignal.timeout(60_000),
+      headers: { authorization: `Basic ${Buffer.from(`${email}:${token}`).toString('base64')}`, accept: 'application/json', ...(init.body ? { 'content-type': 'application/json' } : {}) },
+      body: init.body ? JSON.stringify(init.body) : undefined,
+    });
+  }
+
+  /** A Bitbucket pull request as the API has it, or null when it cannot be read. */
+  private async bitbucketPull(bb: { workspace: string; repo: string; id: number }): Promise<BitbucketPull | null> {
+    try { const r = await this.bitbucket(`repositories/${bb.workspace}/${bb.repo}/pullrequests/${bb.id}`); return r?.ok ? (await r.json()) as BitbucketPull : null; } catch { return null; }
+  }
+
+  /** Merges a Bitbucket Cloud pull request: a merge commit or a squash; Bitbucket has no rebase merge. A merge it finishes later is waited for. */
+  private async mergeBitbucket(bb: { workspace: string; repo: string; id: number }, method: 'merge' | 'squash' | 'rebase'): Promise<void> {
+    if (method === 'rebase') throw new TeamError('Bitbucket не сливает PR через rebase: укажи method merge или squash');
+    const path = `repositories/${bb.workspace}/${bb.repo}/pullrequests/${bb.id}`;
+    const r = await this.bitbucket(`${path}/merge`, { method: 'POST', body: { merge_strategy: method === 'squash' ? 'squash' : 'merge_commit', close_source_branch: true } });
+    if (!r) throw new TeamError('нет ключа Bitbucket (BITBUCKET_EMAIL, BITBUCKET_API_TOKEN): слить PR нельзя, скажи владельцу');
+    if (r.status === 202) {
+      // a long merge runs on Bitbucket's side: its result is seen on the pull request
+      for (let i = 0; i < 30; i++) { await new Promise((ok) => setTimeout(ok, 3000)); const pr = await this.bitbucketPull(bb); if (pr?.state === 'MERGED') return; }
+      throw new TeamError('Bitbucket принял слияние, но за 90 секунд PR так и не слит: проверь его состояние позже');
+    }
+    if (!r.ok) {
+      const body = await r.text().catch(() => '');
+      let why = body; try { why = (JSON.parse(body) as { error?: { message?: string } }).error?.message ?? body; } catch { /* not JSON */ }
+      throw new TeamError(`Bitbucket не слил PR: ${r.status} ${why.trim().slice(0, 400)}`);
+    }
+  }
 
   /** `owner/name` of the GitHub repository a working copy comes from. Replaced in tests. */
   repoSlug: (repoPath: string) => Promise<string | null> = async (repoPath) => {
