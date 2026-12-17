@@ -308,6 +308,23 @@ export class ExecutorSync {
     try { return (await run('gh', ['pr', 'view', url, '--json', 'baseRefName', '-q', '.baseRefName'], { timeout: 60_000, env })).stdout.trim() || null; } catch { return null; }
   };
 
+  /** Whether the reviewer approved the pull request, as GitHub or Bitbucket Cloud has it. Replaced in tests. */
+  prApproved: (url: string, ghUser: string | null) => Promise<boolean> = async (url, ghUser) => {
+    const bb = bitbucketPr(url);
+    if (bb) {
+      const email = this.team.secret('BITBUCKET_EMAIL'); const token = this.team.secret('BITBUCKET_API_TOKEN');
+      if (!email || !token) return false;
+      try {
+        const r = await fetch(`https://api.bitbucket.org/2.0/repositories/${bb.workspace}/${bb.repo}/pullrequests/${bb.id}`, { headers: { authorization: `Basic ${Buffer.from(`${email}:${token}`).toString('base64')}`, accept: 'application/json' }, signal: AbortSignal.timeout(60_000) });
+        if (!r.ok) return false;
+        return ((await r.json()) as { participants?: { role?: string; approved?: boolean }[] }).participants?.some((x) => x.role === 'REVIEWER' && x.approved) ?? false;
+      } catch { return false; }
+    }
+    const env = { ...process.env };
+    if (ghUser) { const token = (await run('gh', ['auth', 'token', '--user', ghUser], { timeout: 15_000 }).catch(() => ({ stdout: '' }))).stdout.trim(); if (token) env.GH_TOKEN = token; }
+    try { return (await run('gh', ['pr', 'view', url, '--json', 'reviewDecision', '-q', '.reviewDecision'], { timeout: 60_000, env })).stdout.trim() === 'APPROVED'; } catch { return false; }
+  };
+
   /** `owner/name` of the GitHub repository a working copy comes from. Replaced in tests. */
   repoSlug: (repoPath: string) => Promise<string | null> = async (repoPath) => {
     const url = (await run('git', ['-C', repoPath, 'remote', 'get-url', 'origin'], { timeout: 15_000 }).catch(() => ({ stdout: '' }))).stdout.trim();
@@ -603,9 +620,15 @@ export class ExecutorSync {
     if (team.prClosed(t)) throw new TeamError('PR закрыт без слияния, сливать нечего');
     if (by.kind === 'agent') {
       if (p.mergeBy !== 'techlead') throw new TeamError('владелец не делегировал слияние: сливает он сам');
-      if (!team.landable(t)) throw new TeamError(`задача в статусе ${t.status}: сливать можно только принятые тестировщиками задачи (done)${team.integrationBranches(p.id).length ? ` или сданные (verify), если они идут в интеграционную ветку: ${team.integrationBranches(p.id).join(', ')}` : ''}`);
+      if (!team.landable(t)) throw new TeamError(`задача в статусе ${t.status}: сливать можно только принятые тестировщиками задачи (done)${team.integrationBranches(p.id).length ? ` или сданные (verify), если они идут в интеграционную ветку: ${team.integrationBranches(p.id).join(', ')}` : ''}${p.reviewedBranches ? `; в ветки ${p.reviewedBranches} — сданные (verify) после одобрения ревьюера` : ''}`);
       // not accepted yet: what counts is where the pull request really goes, not what the task says
-      if (t.status === 'verify' && t.prUrl) { const to = await this.prBase(t.prUrl, p.ghUser); if (!to || !team.integrationBranches(p.id).includes(to)) throw new TeamError(`PR идёт в ветку «${to ?? 'не удалось узнать'}», а она не интеграционная: сначала задачу должны принять`); }
+      if (t.status === 'verify' && t.prUrl) {
+        const to = await this.prBase(t.prUrl, p.ghUser);
+        if (to && team.reviewedBranch(t, to)) {
+          // merged before the testers, so only with the reviewer's approval of this very pull request
+          if (!(await this.prApproved(t.prUrl, p.ghUser))) throw new TeamError(`в ${to} сливают после одобрения ревьюера, а у PR его нет: дождись одобрения`);
+        } else if (!to || !team.integrationBranches(p.id).includes(to)) throw new TeamError(`PR идёт в ветку «${to ?? 'не удалось узнать'}», а она не интеграционная: сначала задачу должны принять`);
+      }
     } else if (t.status !== 'done' && t.status !== 'verify') throw new TeamError(`задача в статусе ${t.status}: сливать можно задачи на приёмке или принятые`);
     const base = t.baseTaskId ? team.db.get<Task>('tasks', t.baseTaskId) : undefined;
     if (base && !base.merged && base.status !== 'obsolete' && base.status !== 'cancelled') throw new TeamError(`сначала слей задачу «${base.title}» (${base.id}): эта начата от её ветки`);
@@ -617,6 +640,7 @@ export class ExecutorSync {
     // the owner's rule: work merged into the main branch is accepted on its own; an integration branch is accepted whole,
     // once, before it goes on, so a piece of it is done as soon as it is in there
     if (t.status === 'verify' && t.workBase && team.integrationBranches(p.id).includes(t.workBase)) team.setTaskStatus(t.id, 'done', by, 'слита в интеграционную ветку; приёмка — целиком по ветке');
+    else if (t.status === 'verify' && team.reviewedBranch(t)) team.setTaskStatus(t.id, 'done', by, `слита в ${team.targetBranch(t)} после одобрения ревьюера; тестировщики проверят её там`);
     team.emit({ type: 'task.merged', projectId: p.id, actor: by, taskId: t.id, summary: `«${t.title}» слита (${team.actorName(by)})`, payload: { ref: t.executorRef, branch: t.branch } });
     team.releaseDependents(t.id);   // what waited for this work to reach the main branch can start now
     // the work is in the project branch: the PM plans what follows (a build, the testers' package, the tracker)

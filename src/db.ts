@@ -259,6 +259,10 @@ const MIGRATIONS: string[] = [
     sound TEXT NOT NULL, seconds INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, rang_at TEXT);
   CREATE INDEX alarms_due ON alarms(status, at);
   `,
+  // branches merged into once the reviewer approved, before the testers check (they check there later): "repo:branch" or "branch"
+  `
+  ALTER TABLE projects ADD COLUMN reviewed_branches TEXT;
+  `,
 ];
 /** The migration that moved read results out of `messages`: the database is copied aside before it runs. */
 const CONSOLE_MIGRATION = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE read_bodies')) + 1;
