@@ -422,7 +422,9 @@ export const TOOLS: ToolDef[] = [
         decision: a.decision, comment: a.comment, answers: a.answers, edited: a.edited_prompt ? { prompt: a.edited_prompt } : undefined, rationale: a.rationale,
         klass: a.klass, reversible: a.reversible, importance: a.importance, confidence: a.confidence, proposedPivotal: a.proposed_pivotal, proposedDecider: resolveDecider(ctx, a.proposed_decider),
       });
-      return { decision: decisionView(ctx.team, d), next: d.status === 'resolved' ? 'Ответ принят и передан исполнителю.' : 'Ответ ждёт классификации. Заверши ход.' };
+      return { decision: decisionView(ctx.team, d), next: d.status === 'resolved' ? 'Ответ принят и передан исполнителю.' : d.status === 'candidate'
+        ? `Ответ ждёт, пока владелец классифицирует решение: у твоей роли в этом проекте нет автономии на класс ${d.klass}. Карточка у него, он может принять твой ответ одним нажатием. Это обычный ход цикла, не пробел: эскалировать не нужно, повторный ответ не давай. Заверши ход.`
+        : 'Ответ ждёт решающего. Заверши ход.' };
     },
   },
   {
