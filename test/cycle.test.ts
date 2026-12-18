@@ -1880,6 +1880,13 @@ describe('an integration branch merged into the repository\'s branch', () => {
     expect(c.team.isClosedBranch(project.id, repo.name, 'feature/v3')).toBe(true);
     expect(c.team.integrationBranch(project.id, repo.name, 'feature/v3')).toBe(false);
     expect(c.db.all('events', "type = 'branch.closed'")).toHaveLength(1);
+    // into a branch with review, only what the reviewer approved in its last version
+    c.db.update('projects', project.id, { reviewedBranches: `${repo.name}:develop` });
+    c.team.exec.prBranches = async () => ({ from: 'fix/followups', to: 'develop' });
+    let approved = false; c.team.exec.prApproved = async () => approved;
+    expect((await callTool(tool, { team: c.team, agent: lead } as never, { pr_url: 'https://github.com/acme/service/pull/24', why: 'Правило владельца: после одобрения ревьюера.' })).text).toContain('одобрил в последней версии');
+    approved = true;
+    expect((await callTool(tool, { team: c.team, agent: lead } as never, { pr_url: 'https://github.com/acme/service/pull/24', why: 'Правило владельца: после одобрения ревьюера.' })).isError).toBe(false);
     const t = c.team.createTask({ projectId: project.id, title: 'Правки вдогонку', workBase: 'feature/v3' }, { kind: 'owner' });
     c.db.update('tasks', t.id, { intake: { ready: true } as never });
     await expect(c.team.exec.start(t.id, lead.id, 'сделай')).rejects.toThrow(/влита .* и закрыта/);

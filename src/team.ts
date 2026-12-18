@@ -181,6 +181,11 @@ export class Team {
   dependents(taskId: string): string[] { return this.db.query<{ task_id: string }>('SELECT task_id FROM task_deps WHERE depends_on = ?', taskId).map((r) => r.task_id); }
   tasks(projectId: string): Task[] { return this.db.all<Task>('tasks', 'project_id = ? ORDER BY priority DESC, created_at', projectId); }
   /** The branches of a project where work is merged before people check it. */
+  /** The project's branches merged into after the reviewer approved, as written: `repo:branch` or `branch`. */
+  reviewedBranches(projectId: string): string[] {
+    const p = this.project(projectId);
+    return (p.reviewedBranches ?? '').split(',').map((x) => x.trim()).filter(Boolean).flatMap((e) => e.includes(':') ? [e] : this.repos(p).map((r) => `${r.name}:${e}`));
+  }
   integrationBranches(projectId: string): string[] { return (this.project(projectId).integrationBranches ?? '').split(',').map((x) => x.trim()).filter(Boolean); }
   /** Whether a branch is an integration branch of the project: `branch` counts in every repository, `repo:branch` in that one. */
   integrationBranch(projectId: string, repo: string | null, branch: string | null): boolean {

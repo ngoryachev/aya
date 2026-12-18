@@ -433,9 +433,12 @@ export class ExecutorSync {
     const ours = team.db.one<Task>('tasks', 'project_id = ? AND pr_url = ? AND merged = 0', p.id, prUrl.trim());
     if (ours) throw new TeamError(`это PR задачи команды «${ours.title}» (${ours.id}): сливай её через task_land`);
     const into = await this.prBranches(prUrl.trim(), p.ghUser);
+    const repoOf = (await Promise.all(team.repos(p).map(async (r) => ({ r, s: (await this.repoSlug(r.path))?.toLowerCase() })))).find((x) => x.s === slug.toLowerCase())?.r;
+    // a branch merged into after the reviewer approved takes this pull request only with the approval of its last version, remarks addressed
+    if (repoOf && into?.to && team.reviewedBranches(p.id).includes(`${repoOf.name}:${into.to}`) && !(await this.prApproved(prUrl.trim(), p.ghUser)))
+      throw new TeamError(`в ${repoOf.name}:${into.to} сливают только PR, который ревьюер одобрил в последней версии, и когда на все его замечания ответили: у этого PR такого одобрения нет`);
     await this.mergePr(prUrl.trim(), method ?? p.mergeMethod, p.ghUser);
     // an integration branch merged into its repository's branch is over
-    const repoOf = (await Promise.all(team.repos(p).map(async (r) => ({ r, s: (await this.repoSlug(r.path))?.toLowerCase() })))).find((x) => x.s === slug.toLowerCase())?.r;
     if (repoOf && into?.to && into.to === repoOf.baseBranch && team.integrationBranch(p.id, repoOf.name, into.from)) team.closeIntegrationBranch(p.id, repoOf.name, into.from!, { kind: 'agent', id: agentId });
     team.emit({ type: 'pr.landed', projectId: p.id, actor: { kind: 'agent', id: agentId }, summary: `${a.alias} слил PR не команды: ${prUrl.trim()} — ${why.trim().slice(0, 200)}`, payload: { prUrl: prUrl.trim(), why } });
     return 'PR слит.';
