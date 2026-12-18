@@ -1860,6 +1860,11 @@ describe('a pull request the team did not make', () => {
     // a branch with a merge commit cannot be rebased: the agent names another way for this one pull request
     await callTool(tool, { team: c.team, agent: lead } as never, { pr_url: 'https://github.com/acme/service/pull/8', why: 'Поручение владельца, в ветке merge-коммит.', method: 'merge' });
     expect(methods).toEqual([c.team.project(project.id).mergeMethod, 'merge']);
+    // a repository on Bitbucket Cloud is recognised by its workspace and name
+    c.team.exec.repoSlug = async () => 'timteo/pttg';
+    expect((await land('https://bitbucket.org/timteo/pttg/pull-requests/49')).isError).toBe(false);
+    expect(merged.at(-1)).toBe('https://bitbucket.org/timteo/pttg/pull-requests/49');
+    expect((await land('https://bitbucket.org/timteo/other/pull-requests/1')).text).toContain('не входит в этот проект');
   });
 });
 
