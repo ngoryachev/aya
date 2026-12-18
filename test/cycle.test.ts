@@ -1868,6 +1868,24 @@ describe('a pull request the team did not make', () => {
   });
 });
 
+describe('an integration branch merged into the repository\'s branch', () => {
+  it('is closed: no work starts from it again under that name', async () => {
+    start(); await c.runtime.settle();
+    c.db.update('projects', project.id, { mergeBy: 'techlead', integrationBranches: 'feature/v3', baseBranch: 'develop' });
+    const lead = c.team.lead(project.id)!; const repo = c.team.repos(c.team.project(project.id))[0]!;
+    c.team.exec.mergePr = async () => {}; c.team.exec.repoSlug = async () => 'acme/service';
+    c.team.exec.prBranches = async () => ({ from: 'feature/v3', to: 'develop' });
+    const tool = toolsFor('techlead', []).find((t) => t.name === 'pr_land')!;
+    expect((await callTool(tool, { team: c.team, agent: lead } as never, { pr_url: 'https://github.com/acme/service/pull/21', why: 'Поручение владельца: влить ветку V3.' })).isError).toBe(false);
+    expect(c.team.isClosedBranch(project.id, repo.name, 'feature/v3')).toBe(true);
+    expect(c.team.integrationBranch(project.id, repo.name, 'feature/v3')).toBe(false);
+    expect(c.db.all('events', "type = 'branch.closed'")).toHaveLength(1);
+    const t = c.team.createTask({ projectId: project.id, title: 'Правки вдогонку', workBase: 'feature/v3' }, { kind: 'owner' });
+    c.db.update('tasks', t.id, { intake: { ready: true } as never });
+    await expect(c.team.exec.start(t.id, lead.id, 'сделай')).rejects.toThrow(/влита .* и закрыта/);
+  });
+});
+
 describe('reports to the owner', () => {
   it('leave the list once the owner or the agent marks them as dealt with', async () => {
     start(); await c.runtime.settle();

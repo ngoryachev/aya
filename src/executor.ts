@@ -170,7 +170,7 @@ const run = promisify(execFile);
 
 /** Workspace, repository and number of a Bitbucket Cloud pull request link; null for any other link. */
 type BitbucketPull = {
-  state?: string; created_on?: string; destination?: { branch?: { name?: string } }; source?: { commit?: { hash?: string } };
+  state?: string; created_on?: string; destination?: { branch?: { name?: string } }; source?: { commit?: { hash?: string }; branch?: { name?: string } };
   participants?: { role?: string; approved?: boolean; user?: { uuid?: string } }[];
 };
 type BitbucketComment = { id?: number; parent?: { id?: number }; user?: { uuid?: string }; deleted?: boolean; pending?: boolean; resolution?: unknown };
@@ -305,6 +305,15 @@ export class ExecutorSync {
     try { return (await run('gh', ['pr', 'view', url, '--json', 'baseRefName', '-q', '.baseRefName'], { timeout: 60_000, env })).stdout.trim() || null; } catch { return null; }
   };
 
+  /** The branches of a pull request: where it comes from and where it goes. Replaced in tests. */
+  prBranches: (url: string, ghUser: string | null) => Promise<{ from: string | null; to: string | null } | null> = async (url, ghUser) => {
+    const bb = bitbucketPr(url);
+    if (bb) { const pr = await this.bitbucketPull(bb); return pr ? { from: pr.source?.branch?.name ?? null, to: pr.destination?.branch?.name ?? null } : null; }
+    const env = { ...process.env };
+    if (ghUser) { const token = (await run('gh', ['auth', 'token', '--user', ghUser], { timeout: 15_000 }).catch(() => ({ stdout: '' }))).stdout.trim(); if (token) env.GH_TOKEN = token; }
+    try { const v = JSON.parse((await run('gh', ['pr', 'view', url, '--json', 'headRefName,baseRefName'], { timeout: 60_000, env })).stdout) as { headRefName?: string; baseRefName?: string }; return { from: v.headRefName ?? null, to: v.baseRefName ?? null }; } catch { return null; }
+  };
+
   /** Whether the reviewer approved the pull request, as GitHub or Bitbucket Cloud has it. Replaced in tests. */
   /**
    * The reviewer approved the pull request as it is now: an approval given before the last commits (fixes after the
@@ -423,7 +432,11 @@ export class ExecutorSync {
     if (!slugs.includes(slug.toLowerCase())) throw new TeamError(`репозиторий ${slug} не входит в этот проект: слить PR в нём отсюда нельзя`);
     const ours = team.db.one<Task>('tasks', 'project_id = ? AND pr_url = ? AND merged = 0', p.id, prUrl.trim());
     if (ours) throw new TeamError(`это PR задачи команды «${ours.title}» (${ours.id}): сливай её через task_land`);
+    const into = await this.prBranches(prUrl.trim(), p.ghUser);
     await this.mergePr(prUrl.trim(), method ?? p.mergeMethod, p.ghUser);
+    // an integration branch merged into its repository's branch is over
+    const repoOf = (await Promise.all(team.repos(p).map(async (r) => ({ r, s: (await this.repoSlug(r.path))?.toLowerCase() })))).find((x) => x.s === slug.toLowerCase())?.r;
+    if (repoOf && into?.to && into.to === repoOf.baseBranch && team.integrationBranch(p.id, repoOf.name, into.from)) team.closeIntegrationBranch(p.id, repoOf.name, into.from!, { kind: 'agent', id: agentId });
     team.emit({ type: 'pr.landed', projectId: p.id, actor: { kind: 'agent', id: agentId }, summary: `${a.alias} слил PR не команды: ${prUrl.trim()} — ${why.trim().slice(0, 200)}`, payload: { prUrl: prUrl.trim(), why } });
     return 'PR слит.';
   }
@@ -483,6 +496,7 @@ export class ExecutorSync {
     if (t.executorRef && !dead) throw new TeamError(`задача уже у исполнителя (${t.executorRef})`);
     if (!team.isReady(t) && !(dead && (t.status === 'blocked' || t.status === 'in_progress'))) throw new TeamError('задача заблокирована зависимостями или уже не открыта');
     const repo = team.repoFor(p, repoName ?? t.repo); const many = team.repos(p).length > 1;
+    if (team.isClosedBranch(p.id, repo.name, t.workBase)) throw new TeamError(`ветка ${t.workBase} в ${repo.name} уже влита в ${repo.baseBranch ?? 'основную ветку'} и закрыта: в неё больше ничего не кладём. Начни работу от ${repo.baseBranch ?? 'основной ветки'} (base_branch пустой), у задачи будет своя ветка с новым именем`);
     const base = team.stackBase(t);
     if (base === undefined) throw new TeamError('задача зависит от нескольких незавершённых задач, которые не выстроены в цепочку: подожди, пока хотя бы одна из них будет слита');
     if (base && !base.branch) throw new TeamError(`у задачи-зависимости «${base.title}» ещё не известна ветка: повтори позже`);
@@ -709,7 +723,7 @@ export class ExecutorSync {
         if (to && team.reviewedBranch(t, to)) {
           // merged before the testers, so only with the reviewer's approval of this very pull request
           if (!(await this.prApproved(t.prUrl, p.ghUser))) throw new TeamError(`в ${to} сливают после одобрения ревьюера, а у PR его нет: дождись одобрения`);
-        } else if (!to || !team.integrationBranches(p.id).includes(to)) throw new TeamError(`PR идёт в ветку «${to ?? 'не удалось узнать'}», а она не интеграционная: сначала задачу должны принять`);
+        } else if (!to || !team.integrationBranch(p.id, t.repo, to)) throw new TeamError(`PR идёт в ветку «${to ?? 'не удалось узнать'}», а она не интеграционная: сначала задачу должны принять`);
       }
     } else if (t.status !== 'done' && t.status !== 'verify') throw new TeamError(`задача в статусе ${t.status}: сливать можно задачи на приёмке или принятые`);
     const base = t.baseTaskId ? team.db.get<Task>('tasks', t.baseTaskId) : undefined;
@@ -721,7 +735,7 @@ export class ExecutorSync {
     team.db.update('tasks', t.id, { merged: true, executorStatus: 'merged', updatedAt: now() });
     // the owner's rule: work merged into the main branch is accepted on its own; an integration branch is accepted whole,
     // once, before it goes on, so a piece of it is done as soon as it is in there
-    if (t.status === 'verify' && t.workBase && team.integrationBranches(p.id).includes(t.workBase)) team.setTaskStatus(t.id, 'done', by, 'слита в интеграционную ветку; приёмка — целиком по ветке');
+    if (t.status === 'verify' && team.integrationBranch(p.id, t.repo, t.workBase)) team.setTaskStatus(t.id, 'done', by, 'слита в интеграционную ветку; приёмка — целиком по ветке');
     else if (t.status === 'verify' && word) team.setTaskStatus(t.id, 'done', by, `слита в ${team.targetBranch(t)} по решению владельца ${word.id}; тестировщики проверят её там`);
     else if (t.status === 'verify' && team.reviewedBranch(t)) team.setTaskStatus(t.id, 'done', by, `слита в ${team.targetBranch(t)} после одобрения ревьюера; тестировщики проверят её там`);
     team.emit({ type: 'task.merged', projectId: p.id, actor: by, taskId: t.id, summary: `«${t.title}» слита (${team.actorName(by)})`, payload: { ref: t.executorRef, branch: t.branch } });
