@@ -263,6 +263,10 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE projects ADD COLUMN reviewed_branches TEXT;
   `,
+  // the owner's keys he gave to the shells of the project's agents, by name: "NAME, NAME"
+  `
+  ALTER TABLE projects ADD COLUMN shell_keys TEXT;
+  `,
 ];
 /** The migration that moved read results out of `messages`: the database is copied aside before it runs. */
 const CONSOLE_MIGRATION = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE read_bodies')) + 1;

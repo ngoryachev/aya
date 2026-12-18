@@ -110,7 +110,10 @@ export class Workspaces {
       catch (e) { if (!many) throw e; failed.push({ name: r.name, error: (e instanceof Error ? e.message : String(e)).slice(0, 300) }); }
     }
     if (!copies.length) throw new Error(failed.map((f) => `${f.name}: ${f.error}`).join('; '));
-    return { path: many ? this.area(p, a) : copies[0]!.path, copies, write, env: { ...keys, ...(token ? { GH_TOKEN: token } : {}) }, deny: denyList(...repos.map((r) => r.baseBranch)), ...(failed.length ? { failed } : {}) };
+    // keys the owner gave the project's agents for their work (a login to a staging admin, say), by name
+    const secret = this.opts.secret ?? ((n: string) => process.env[n]);
+    const given = Object.fromEntries((p.shellKeys ?? '').split(',').map((x) => x.trim()).filter(Boolean).flatMap((n) => { const v = secret(n); return v ? [[n, v]] : []; }));
+    return { path: many ? this.area(p, a) : copies[0]!.path, copies, write, env: { ...given, ...keys, ...(token ? { GH_TOKEN: token } : {}) }, deny: denyList(...repos.map((r) => r.baseBranch)), ...(failed.length ? { failed } : {}) };
   }
 
   /** One repository's working copy for the agent: the team's clone fetched, the agent's worktree made if it has none. */
