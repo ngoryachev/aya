@@ -182,6 +182,27 @@ export class Team {
   tasks(projectId: string): Task[] { return this.db.all<Task>('tasks', 'project_id = ? ORDER BY priority DESC, created_at', projectId); }
   /** The branches of a project where work is merged before people check it. */
   integrationBranches(projectId: string): string[] { return (this.project(projectId).integrationBranches ?? '').split(',').map((x) => x.trim()).filter(Boolean); }
+  /** Whether a branch is an integration branch of the project: `branch` counts in every repository, `repo:branch` in that one. */
+  integrationBranch(projectId: string, repo: string | null, branch: string | null): boolean {
+    if (!branch) return false;
+    const p = this.project(projectId); const r = repo ?? (this.repos(p).length === 1 ? this.repos(p)[0]!.name : null);
+    return this.integrationBranches(projectId).some((e) => { const i = e.indexOf(':'); return i < 0 ? e === branch : e.slice(0, i) === r && e.slice(i + 1) === branch; });
+  }
+  /** Integration branches already merged into their repository's branch, as `repo:branch`: their time is over. */
+  closedBranches(projectId: string): string[] { return (this.db.setting(`closed_branches.${projectId}`) ?? '').split(',').map((x) => x.trim()).filter(Boolean); }
+  isClosedBranch(projectId: string, repo: string | null, branch: string | null): boolean { return !!repo && !!branch && this.closedBranches(projectId).includes(`${repo}:${branch}`); }
+  /**
+   * The owner's rule: an integration branch lives only until it is merged into the repository's branch. After that no
+   * work goes into it again under that name: follow-ups get branches of their own and go straight to the repository's branch.
+   */
+  closeIntegrationBranch(projectId: string, repo: string, branch: string, by: Actor) {
+    const p = this.project(projectId); const others = this.repos(p).map((r) => r.name).filter((n) => n !== repo);
+    const kept = this.integrationBranches(projectId).flatMap((e) => e === branch ? others.map((o) => `${o}:${branch}`) : e === `${repo}:${branch}` ? [] : [e]);
+    this.db.update('projects', p.id, { integrationBranches: kept.join(', ') || null });
+    const closed = [...new Set([...this.closedBranches(projectId), `${repo}:${branch}`])];
+    this.db.setSetting(`closed_branches.${projectId}`, closed.join(', '));
+    this.emit({ type: 'branch.closed', projectId: p.id, actor: by, summary: `Интеграционная ветка ${branch} в ${repo} влита и закрыта: новые правки идут в новых ветках`, payload: { repo, branch } });
+  }
   /** The branch a task's work goes to: its own, else its repository's. */
   targetBranch(t: Task): string | null {
     if (t.workBase) return t.workBase;
@@ -201,7 +222,7 @@ export class Team {
   landable(t: Task): boolean {
     // a review of somebody else's pull request has nothing of the team's own to merge
     if (t.executorKind === 'review' || t.merged || !(t.executorRef || t.prUrl) || this.prClosed(t)) return false;
-    return t.status === 'done' || (t.status === 'verify' && ((!!t.workBase && this.integrationBranches(t.projectId).includes(t.workBase)) || this.reviewedBranch(t)));
+    return t.status === 'done' || (t.status === 'verify' && (this.integrationBranch(t.projectId, t.repo, t.workBase) || this.reviewedBranch(t)));
   }
   /** The task's pull request was closed without being merged: there is nothing left to merge until it is reopened. */
   prClosed(t: Task): boolean { return t.executorStatus === 'closed' && !t.merged; }
