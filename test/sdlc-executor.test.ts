@@ -132,9 +132,9 @@ describe('a reviewer\'s approval of a Bitbucket pull request', () => {
     const c = makeTeam(); const url = 'https://bitbucket.org/timteo/pttg-admin/pull-requests/21';
     process.env.BITBUCKET_EMAIL = 'me@x.test'; process.env.BITBUCKET_API_TOKEN = 't';
     const pr = { created_on: '2026-12-17T10:00:00+00:00', source: { commit: { hash: 'e020da3abcde' } }, participants: [{ role: 'REVIEWER', approved: true, user: { uuid: '{dima}' } }] };
-    let activity: unknown[] = [];
+    let activity: unknown[] = []; let comments: unknown[] = [];
     vi.stubGlobal('fetch', async (u: string) => {
-      const body = u.includes('/activity') ? { values: activity } : pr;
+      const body = u.includes('/activity') ? { values: activity } : u.includes('/comments') ? { values: comments } : pr;
       return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
     });
     // approved at 10:38, the fixes came at 11:16: the approval is of the old code
@@ -149,6 +149,13 @@ describe('a reviewer\'s approval of a Bitbucket pull request', () => {
     expect(await c.team.exec.prApproved(url, null)).toBe(true);
     // an approval with no later commits at all counts from the opening of the pull request
     activity = [{ approval: { date: '2026-12-17T11:00:00+00:00', user: { uuid: '{dima}' } } }];
+    expect(await c.team.exec.prApproved(url, null)).toBe(true);
+    // remarks with the approval: it counts once each of them is answered or resolved
+    comments = [{ id: 1, user: { uuid: '{dima}' } }, { id: 2, user: { uuid: '{dima}' } }, { id: 3, parent: { id: 1 }, user: { uuid: '{me}' } }];
+    expect(await c.team.exec.prApproved(url, null)).toBe(false);
+    comments.push({ id: 4, user: { uuid: '{dima}' }, resolution: { type: 'resolved' } }, { id: 5, parent: { id: 2 }, user: { uuid: '{dima}' } });
+    expect(await c.team.exec.prApproved(url, null)).toBe(false);   // he only added to his own remark
+    comments.push({ id: 6, parent: { id: 2 }, user: { uuid: '{me}' } }, { id: 7, user: { uuid: '{dima}' }, deleted: true });
     expect(await c.team.exec.prApproved(url, null)).toBe(true);
     pr.participants[0]!.approved = false;
     expect(await c.team.exec.prApproved(url, null)).toBe(false);
