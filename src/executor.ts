@@ -173,6 +173,7 @@ type BitbucketPull = {
   state?: string; created_on?: string; destination?: { branch?: { name?: string } }; source?: { commit?: { hash?: string } };
   participants?: { role?: string; approved?: boolean; user?: { uuid?: string } }[];
 };
+type BitbucketComment = { id?: number; parent?: { id?: number }; user?: { uuid?: string }; deleted?: boolean; pending?: boolean; resolution?: unknown };
 type BitbucketActivity = { update?: { date?: string; source?: { commit?: { hash?: string } } }; approval?: { date?: string; user?: { uuid?: string } } };
 /** One commit hash names the other: Bitbucket shortens them differently in different places. */
 const sameCommit = (a: string | undefined, b: string | undefined) => !!a && !!b && Math.min(a.length, b.length) >= 7 && (a.startsWith(b) || b.startsWith(a));
@@ -307,7 +308,8 @@ export class ExecutorSync {
   /** Whether the reviewer approved the pull request, as GitHub or Bitbucket Cloud has it. Replaced in tests. */
   /**
    * The reviewer approved the pull request as it is now: an approval given before the last commits (fixes after the
-   * review, say) does not count, the reviewer has to look again.
+   * review, say) does not count, the reviewer has to look again. An approval with remarks counts once every remark of a
+   * reviewer is addressed: answered in its thread or resolved.
    */
   prApproved: (url: string, ghUser: string | null) => Promise<boolean> = async (url, ghUser) => {
     const bb = bitbucketPr(url);
@@ -320,15 +322,39 @@ export class ExecutorSync {
       const came = acts.filter((a) => sameCommit(a.update?.source?.commit?.hash, head) && a.update?.date).map((a) => Date.parse(a.update!.date!)).sort((x, y) => x - y)[0]
         ?? (pr.created_on ? Date.parse(pr.created_on) : NaN);
       if (Number.isNaN(came)) return false;
-      return acts.some((a) => a.approval?.date && approvers.has(a.approval.user?.uuid ?? '') && Date.parse(a.approval.date) >= came);
+      if (!acts.some((a) => a.approval?.date && approvers.has(a.approval.user?.uuid ?? '') && Date.parse(a.approval.date) >= came)) return false;
+      const reviewers = new Set((pr.participants ?? []).filter((x) => x.role === 'REVIEWER' && x.user?.uuid).map((x) => x.user!.uuid!));
+      const comments = await this.bitbucketComments(bb); if (!comments) return false;
+      const live = comments.filter((x) => !x.deleted && !x.pending);
+      return live.filter((x) => !x.parent && reviewers.has(x.user?.uuid ?? '')).every((x) => !!x.resolution || live.some((r) => r.parent?.id === x.id && r.user?.uuid !== x.user?.uuid));
     }
     const env = { ...process.env };
     if (ghUser) { const token = (await run('gh', ['auth', 'token', '--user', ghUser], { timeout: 15_000 }).catch(() => ({ stdout: '' }))).stdout.trim(); if (token) env.GH_TOKEN = token; }
     try {
       const v = JSON.parse((await run('gh', ['pr', 'view', url, '--json', 'reviewDecision,headRefOid,reviews'], { timeout: 60_000, env })).stdout) as { reviewDecision?: string; headRefOid?: string; reviews?: { state?: string; commit?: { oid?: string } }[] };
-      return v.reviewDecision === 'APPROVED' && !!v.reviews?.some((r) => r.state === 'APPROVED' && !!r.commit?.oid && r.commit.oid === v.headRefOid);
+      if (!(v.reviewDecision === 'APPROVED' && !!v.reviews?.some((r) => r.state === 'APPROVED' && !!r.commit?.oid && r.commit.oid === v.headRefOid))) return false;
+      const m = /github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/.exec(url); if (!m) return false;
+      const q = 'query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:100){nodes{isResolved comments(first:50){nodes{author{login}}}}}}}}';
+      const g = JSON.parse((await run('gh', ['api', 'graphql', '-f', `query=${q}`, '-F', `o=${m[1]}`, '-F', `r=${m[2]}`, '-F', `n=${m[3]}`], { timeout: 60_000, env })).stdout) as
+        { data?: { repository?: { pullRequest?: { reviewThreads?: { nodes?: { isResolved?: boolean; comments?: { nodes?: { author?: { login?: string } }[] } }[] } } } } };
+      const threads = g.data?.repository?.pullRequest?.reviewThreads?.nodes; if (!threads) return false;
+      // a remark is addressed when its thread is resolved or somebody other than its author answered in it
+      return threads.every((t) => t.isResolved || new Set((t.comments?.nodes ?? []).map((c) => c.author?.login)).size > 1);
     } catch { return false; }
   };
+
+  /** All comments of a Bitbucket pull request; null when they cannot be read. */
+  private async bitbucketComments(bb: { workspace: string; repo: string; id: number }): Promise<BitbucketComment[] | null> {
+    const out: BitbucketComment[] = []; let path: string | null = `repositories/${bb.workspace}/${bb.repo}/pullrequests/${bb.id}/comments?pagelen=100`;
+    try {
+      for (let i = 0; path && i < 20; i++) {
+        const r = await this.bitbucket(path); if (!r?.ok) return null;
+        const page = (await r.json()) as { values?: BitbucketComment[]; next?: string };
+        out.push(...(page.values ?? [])); path = page.next ? page.next.replace('https://api.bitbucket.org/2.0/', '') : null;
+      }
+      return out;
+    } catch { return null; }
+  }
 
   /** What happened in a Bitbucket pull request, newest first: pushes and approvals; null when it cannot be read. */
   private async bitbucketActivity(bb: { workspace: string; repo: string; id: number }): Promise<BitbucketActivity[] | null> {
