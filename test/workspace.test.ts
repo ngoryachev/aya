@@ -82,6 +82,9 @@ describe('working copies', () => {
     expect(fs.readFileSync(path.join(w.path, 'a.txt'), 'utf8')).toBe('mvp\n');   // the project branch, not what the local checkout is on
     expect(w.write).toBe(true);
     expect(w.env).toEqual({ GH_TOKEN: 'token-of-someone' });
+    // a login the owner gave the project's agents goes into their shells by name; keys he did not give stay out
+    const given = new Workspaces(path.join(tmp, 'home'), { token: async (user) => `token-of-${user}`, secret: (n) => ({ ADMIN_USER: 'u', ADMIN_PASSWORD: 'p', OTHER: 'x' } as Record<string, string>)[n] });
+    expect((await given.prepare({ ...project, shellKeys: 'ADMIN_USER, ADMIN_PASSWORD, MISSING' }, dev!, true, c.team.repos(project)))!.env).toEqual({ ADMIN_USER: 'u', ADMIN_PASSWORD: 'p', GH_TOKEN: 'token-of-someone' });
     expect(w.deny).toContain('Bash(git push origin feature/mvp)');
     const reader = (await ws.prepare(project, pm, false, c.team.repos(project)))!;
     expect(reader.write).toBe(false);

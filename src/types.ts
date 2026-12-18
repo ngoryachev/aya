@@ -92,6 +92,8 @@ export interface Project {
   integrationBranches: string | null;
   /** Branches work is merged into as soon as the reviewer approved its pull request; the testers check it there later. `repo:branch`, or a bare branch for every repository. */
   reviewedBranches: string | null;
+  /** The owner's keys, by name, that go into the shells of the project's agents: a login he gave the team for its work. */
+  shellKeys: string | null;
   /** How a pull request a developer opened directly is merged. */
   mergeMethod: 'merge' | 'squash' | 'rebase';
   /** What the gateway puts in front of an agent's message to a person and of its tracker comment: `[alias · role]`, `[role]` or nothing. */
