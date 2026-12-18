@@ -628,8 +628,10 @@ export class ExecutorSync {
    * and only work the testers accepted. A stack is merged from the bottom up.
    */
   /** `method`: how to merge this one task when the usual way does not fit its base branch; the usual way otherwise. */
-  async land(taskId: string, by: Actor, method?: 'merge' | 'squash' | 'rebase'): Promise<Task> {
+  async land(taskId: string, by: Actor, method?: 'merge' | 'squash' | 'rebase', decisionId?: string): Promise<Task> {
     const { team } = this; const t = team.task(taskId); const p = team.project(t.projectId);
+    // the owner decided, about this very task, that it goes in before the testers: his word stands for their acceptance
+    const word = decisionId ? this.ownerWordToLand(t, decisionId) : null;
     if (t.executorKind === 'review') throw new TeamError(`это ревью чужого PR #${t.reviewPr}: своей работы у задачи нет, сливать нечего`);
     const direct = !t.executorRef && !!t.prUrl;   // a pull request the developer opened without the executor
     if (!t.executorRef && !direct) throw new TeamError('у задачи нет ни работы исполнителя, ни открытого PR: сливать нечего');
@@ -637,9 +639,10 @@ export class ExecutorSync {
     if (team.prClosed(t)) throw new TeamError('PR закрыт без слияния, сливать нечего');
     if (by.kind === 'agent') {
       if (p.mergeBy !== 'techlead') throw new TeamError('владелец не делегировал слияние: сливает он сам');
-      if (!team.landable(t)) throw new TeamError(`задача в статусе ${t.status}: сливать можно только принятые тестировщиками задачи (done)${team.integrationBranches(p.id).length ? ` или сданные (verify), если они идут в интеграционную ветку: ${team.integrationBranches(p.id).join(', ')}` : ''}${p.reviewedBranches ? `; в ветки ${p.reviewedBranches} — сданные (verify) после одобрения ревьюера` : ''}`);
+      if (word) { if (t.status !== 'done' && t.status !== 'verify') throw new TeamError(`задача в статусе ${t.status}: сливать можно задачи на приёмке или принятые`); }
+      else if (!team.landable(t)) throw new TeamError(`задача в статусе ${t.status}: сливать можно только принятые тестировщиками задачи (done)${team.integrationBranches(p.id).length ? ` или сданные (verify), если они идут в интеграционную ветку: ${team.integrationBranches(p.id).join(', ')}` : ''}${p.reviewedBranches ? `; в ветки ${p.reviewedBranches} — сданные (verify) после одобрения ревьюера` : ''}`);
       // not accepted yet: what counts is where the pull request really goes, not what the task says
-      if (t.status === 'verify' && t.prUrl) {
+      if (t.status === 'verify' && t.prUrl && !word) {
         const to = await this.prBase(t.prUrl, p.ghUser);
         if (to && team.reviewedBranch(t, to)) {
           // merged before the testers, so only with the reviewer's approval of this very pull request
@@ -657,12 +660,22 @@ export class ExecutorSync {
     // the owner's rule: work merged into the main branch is accepted on its own; an integration branch is accepted whole,
     // once, before it goes on, so a piece of it is done as soon as it is in there
     if (t.status === 'verify' && t.workBase && team.integrationBranches(p.id).includes(t.workBase)) team.setTaskStatus(t.id, 'done', by, 'слита в интеграционную ветку; приёмка — целиком по ветке');
+    else if (t.status === 'verify' && word) team.setTaskStatus(t.id, 'done', by, `слита в ${team.targetBranch(t)} по решению владельца ${word.id}; тестировщики проверят её там`);
     else if (t.status === 'verify' && team.reviewedBranch(t)) team.setTaskStatus(t.id, 'done', by, `слита в ${team.targetBranch(t)} после одобрения ревьюера; тестировщики проверят её там`);
     team.emit({ type: 'task.merged', projectId: p.id, actor: by, taskId: t.id, summary: `«${t.title}» слита (${team.actorName(by)})`, payload: { ref: t.executorRef, branch: t.branch } });
     team.releaseDependents(t.id);   // what waited for this work to reach the main branch can start now
     // the work is in the project branch: the PM plans what follows (a build, the testers' package, the tracker)
     const pm = team.pm(p.id); if (pm) team.wake(pm.id, 'task_merged', { taskId: t.id }, `merged:${t.id}`);
     return team.task(t.id);
+  }
+
+  /** The owner's own resolved decision about this task, which lets it be merged before the testers accept it. */
+  private ownerWordToLand(t: Task, decisionId: string): Decision {
+    const d = this.team.db.get<Decision>('decisions', decisionId);
+    if (!d || d.projectId !== t.projectId) throw new TeamError(`решение ${decisionId} не найдено в этом проекте`);
+    if (d.taskId !== t.id) throw new TeamError(`решение ${d.id} принято не по этой задаче: слить по нему можно только ${d.taskId ?? 'задачу, к которой оно привязано'}`);
+    if (d.status !== 'resolved' || d.resolvedBy !== 'owner' || d.bySubstitute) throw new TeamError(`решение ${d.id} не принято владельцем: без его слова задачу до приёмки не сливают`);
+    return d;
   }
 
   /** The tech lead's answer to a checkpoint is itself a decision candidate and goes through the decision cycle. */

@@ -2012,6 +2012,34 @@ describe('an integration branch', () => {
     expect(c.team.stackBase(c.team.task(next.id))).toBeNull();
     expect(c.team.isReady(c.team.task(next.id))).toBe(true);
   });
+
+  it('is not needed when the owner himself decided that this very task goes in before the testers', async () => {
+    start(); await c.runtime.settle();
+    c.db.update('projects', project.id, { mergeBy: 'techlead' });
+    const lead = c.team.lead(project.id)!; const dev = c.team.agentByAlias(project.id, 'Даша'); const by = { kind: 'agent' as const, id: lead.id };
+    const merged: string[] = []; c.team.exec.mergePr = async (url) => { merged.push(url); };
+    c.team.exec.prBase = async () => 'develop';
+    const t = c.team.createTask({ projectId: project.id, title: 'Защита черновика' }, { kind: 'owner' });
+    c.team.assignTask(t.id, dev.id, { kind: 'owner' });
+    c.db.update('tasks', t.id, { prUrl: 'https://github.com/acme/app/pull/50', executorStatus: 'direct', branch: 'b50' });
+    c.team.setTaskStatus(t.id, 'verify', { kind: 'owner' });
+    const other = c.team.createTask({ projectId: project.id, title: 'Другая' }, { kind: 'owner' });
+    const decision = (id: string, taskId: string, resolvedBy: string | null) => c.db.insert('decisions', {
+      id, projectId: project.id, taskId, agentId: lead.id, title: 'Сливать ли в develop', context: '', options: [{ key: 'A', label: 'да' }, { key: 'B', label: 'нет' }],
+      recommendation: 'A', rationale: '', klass: 'infra', reversible: true, importance: 'medium', confidence: 0.6, proposedPivotal: false, proposedDecider: { kind: 'owner' },
+      status: resolvedBy ? 'resolved' : 'awaiting', pivotal: false, decider: { kind: 'owner' }, classifiedBy: 'owner', chosen: resolvedBy ? 'A' : null, chosenComment: null, resolvedBy,
+      bySubstitute: false, needsReview: false, reviewed: false, reinforcement: {}, source: 'agent', sourceRef: null, createdAt: new Date().toISOString(), classifiedAt: null, resolvedAt: null,
+    });
+    decision('d_open', t.id, null); decision('d_other', other.id, 'owner'); decision('d_lead', t.id, 'techlead'); decision('d_word', t.id, 'owner');
+    await expect(c.team.exec.land(t.id, by)).rejects.toThrow(/не интеграционная|только принятые/);
+    await expect(c.team.exec.land(t.id, by, undefined, 'd_open')).rejects.toThrow(/не принято владельцем/);
+    await expect(c.team.exec.land(t.id, by, undefined, 'd_lead')).rejects.toThrow(/не принято владельцем/);
+    await expect(c.team.exec.land(t.id, by, undefined, 'd_other')).rejects.toThrow(/не по этой задаче/);
+    expect(merged).toEqual([]);
+    await c.team.exec.land(t.id, by, undefined, 'd_word');
+    expect(merged).toEqual(['https://github.com/acme/app/pull/50']);
+    expect(c.team.task(t.id)).toMatchObject({ status: 'done', merged: true });
+  });
 });
 
 describe('a branch merged into after the reviewer approved', () => {
