@@ -341,10 +341,10 @@ export class ExecutorSync {
     }
   }
 
-  /** `owner/name` of the GitHub repository a working copy comes from. Replaced in tests. */
+  /** `owner/name` of the GitHub or Bitbucket repository a working copy comes from. Replaced in tests. */
   repoSlug: (repoPath: string) => Promise<string | null> = async (repoPath) => {
     const url = (await run('git', ['-C', repoPath, 'remote', 'get-url', 'origin'], { timeout: 15_000 }).catch(() => ({ stdout: '' }))).stdout.trim();
-    return /github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?$/.exec(url)?.[1] ?? null;
+    return /(?:github\.com|bitbucket\.org)[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/.exec(url)?.[1] ?? null;
   };
 
   /**
@@ -354,10 +354,11 @@ export class ExecutorSync {
   async landPr(agentId: string, prUrl: string, why: string, method?: 'merge' | 'squash' | 'rebase'): Promise<string> {
     const { team } = this; const a = team.agent(agentId); const p = team.project(a.projectId);
     if (p.mergeBy !== 'techlead') throw new TeamError('владелец не делегировал слияние в этом проекте: сливает он сам');
-    const m = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)$/.exec(prUrl.trim());
-    if (!m) throw new TeamError(`не похоже на ссылку на PR: ${prUrl}`);
+    const bb = bitbucketPr(prUrl.trim());
+    const slug = bb ? `${bb.workspace}/${bb.repo}` : /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)$/.exec(prUrl.trim())?.[1];
+    if (!slug) throw new TeamError(`не похоже на ссылку на PR: ${prUrl}`);
     const slugs = (await Promise.all(team.repos(p).map((r) => this.repoSlug(r.path)))).filter((x): x is string => !!x).map((x) => x.toLowerCase());
-    if (!slugs.includes(m[1]!.toLowerCase())) throw new TeamError(`репозиторий ${m[1]} не входит в этот проект: слить PR в нём отсюда нельзя`);
+    if (!slugs.includes(slug.toLowerCase())) throw new TeamError(`репозиторий ${slug} не входит в этот проект: слить PR в нём отсюда нельзя`);
     const ours = team.db.one<Task>('tasks', 'project_id = ? AND pr_url = ? AND merged = 0', p.id, prUrl.trim());
     if (ours) throw new TeamError(`это PR задачи команды «${ours.title}» (${ours.id}): сливай её через task_land`);
     await this.mergePr(prUrl.trim(), method ?? p.mergeMethod, p.ghUser);
