@@ -169,7 +169,13 @@ export interface AnswerProposal extends CheckpointResponse {
 const run = promisify(execFile);
 
 /** Workspace, repository and number of a Bitbucket Cloud pull request link; null for any other link. */
-type BitbucketPull = { state?: string; destination?: { branch?: { name?: string } }; participants?: { role?: string; approved?: boolean }[] };
+type BitbucketPull = {
+  state?: string; created_on?: string; destination?: { branch?: { name?: string } }; source?: { commit?: { hash?: string } };
+  participants?: { role?: string; approved?: boolean; user?: { uuid?: string } }[];
+};
+type BitbucketActivity = { update?: { date?: string; source?: { commit?: { hash?: string } } }; approval?: { date?: string; user?: { uuid?: string } } };
+/** One commit hash names the other: Bitbucket shortens them differently in different places. */
+const sameCommit = (a: string | undefined, b: string | undefined) => !!a && !!b && Math.min(a.length, b.length) >= 7 && (a.startsWith(b) || b.startsWith(a));
 
 export function bitbucketPr(url: string): { workspace: string; repo: string; id: number } | null {
   const m = /^https:\/\/bitbucket\.org\/([\w.-]+)\/([\w.-]+)\/pull-requests\/(\d+)(?:[/?#].*)?$/.exec(url);
@@ -299,13 +305,43 @@ export class ExecutorSync {
   };
 
   /** Whether the reviewer approved the pull request, as GitHub or Bitbucket Cloud has it. Replaced in tests. */
+  /**
+   * The reviewer approved the pull request as it is now: an approval given before the last commits (fixes after the
+   * review, say) does not count, the reviewer has to look again.
+   */
   prApproved: (url: string, ghUser: string | null) => Promise<boolean> = async (url, ghUser) => {
     const bb = bitbucketPr(url);
-    if (bb) return (await this.bitbucketPull(bb))?.participants?.some((x) => x.role === 'REVIEWER' && x.approved) ?? false;
+    if (bb) {
+      const pr = await this.bitbucketPull(bb); const head = pr?.source?.commit?.hash;
+      const approvers = new Set((pr?.participants ?? []).filter((x) => x.role === 'REVIEWER' && x.approved && x.user?.uuid).map((x) => x.user!.uuid!));
+      if (!pr || !head || !approvers.size) return false;
+      const acts = await this.bitbucketActivity(bb); if (!acts) return false;
+      // when the current head came: the earliest update that brought it, or the opening of the pull request
+      const came = acts.filter((a) => sameCommit(a.update?.source?.commit?.hash, head) && a.update?.date).map((a) => Date.parse(a.update!.date!)).sort((x, y) => x - y)[0]
+        ?? (pr.created_on ? Date.parse(pr.created_on) : NaN);
+      if (Number.isNaN(came)) return false;
+      return acts.some((a) => a.approval?.date && approvers.has(a.approval.user?.uuid ?? '') && Date.parse(a.approval.date) >= came);
+    }
     const env = { ...process.env };
     if (ghUser) { const token = (await run('gh', ['auth', 'token', '--user', ghUser], { timeout: 15_000 }).catch(() => ({ stdout: '' }))).stdout.trim(); if (token) env.GH_TOKEN = token; }
-    try { return (await run('gh', ['pr', 'view', url, '--json', 'reviewDecision', '-q', '.reviewDecision'], { timeout: 60_000, env })).stdout.trim() === 'APPROVED'; } catch { return false; }
+    try {
+      const v = JSON.parse((await run('gh', ['pr', 'view', url, '--json', 'reviewDecision,headRefOid,reviews'], { timeout: 60_000, env })).stdout) as { reviewDecision?: string; headRefOid?: string; reviews?: { state?: string; commit?: { oid?: string } }[] };
+      return v.reviewDecision === 'APPROVED' && !!v.reviews?.some((r) => r.state === 'APPROVED' && !!r.commit?.oid && r.commit.oid === v.headRefOid);
+    } catch { return false; }
   };
+
+  /** What happened in a Bitbucket pull request, newest first: pushes and approvals; null when it cannot be read. */
+  private async bitbucketActivity(bb: { workspace: string; repo: string; id: number }): Promise<BitbucketActivity[] | null> {
+    const out: BitbucketActivity[] = []; let path: string | null = `repositories/${bb.workspace}/${bb.repo}/pullrequests/${bb.id}/activity?pagelen=50`;
+    try {
+      for (let i = 0; path && i < 10; i++) {
+        const r = await this.bitbucket(path); if (!r?.ok) return null;
+        const page = (await r.json()) as { values?: BitbucketActivity[]; next?: string };
+        out.push(...(page.values ?? [])); path = page.next ? page.next.replace('https://api.bitbucket.org/2.0/', '') : null;
+      }
+      return out;
+    } catch { return null; }
+  }
 
   /** A call to the Bitbucket Cloud API under the owner's key; null when the key is not set. */
   private async bitbucket(path: string, init: { method?: string; body?: unknown } = {}): Promise<Response | null> {

@@ -125,6 +125,36 @@ describe('Bitbucket pull request links', () => {
   });
 });
 
+describe('a reviewer\'s approval of a Bitbucket pull request', () => {
+  afterEach(() => { vi.unstubAllGlobals(); delete process.env.BITBUCKET_EMAIL; delete process.env.BITBUCKET_API_TOKEN; });
+  it('counts only when it came after the last commits', async () => {
+    const { makeTeam } = await import('./fakes.js');
+    const c = makeTeam(); const url = 'https://bitbucket.org/timteo/pttg-admin/pull-requests/21';
+    process.env.BITBUCKET_EMAIL = 'me@x.test'; process.env.BITBUCKET_API_TOKEN = 't';
+    const pr = { created_on: '2026-12-17T10:00:00+00:00', source: { commit: { hash: 'e020da3abcde' } }, participants: [{ role: 'REVIEWER', approved: true, user: { uuid: '{dima}' } }] };
+    let activity: unknown[] = [];
+    vi.stubGlobal('fetch', async (u: string) => {
+      const body = u.includes('/activity') ? { values: activity } : pr;
+      return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
+    });
+    // approved at 10:38, the fixes came at 11:16: the approval is of the old code
+    activity = [
+      { update: { date: '2026-12-18T11:16:54+00:00', source: { commit: { hash: 'e020da3abcde' } } } },
+      { approval: { date: '2026-12-18T10:38:00+00:00', user: { uuid: '{dima}' } } },
+      { update: { date: '2026-12-17T10:00:00+00:00', source: { commit: { hash: '9e6eb2423c62' } } } },
+    ];
+    expect(await c.team.exec.prApproved(url, null)).toBe(false);
+    // he looked again after the fixes
+    activity = [{ approval: { date: '2026-12-18T12:00:00+00:00', user: { uuid: '{dima}' } } }, ...activity];
+    expect(await c.team.exec.prApproved(url, null)).toBe(true);
+    // an approval with no later commits at all counts from the opening of the pull request
+    activity = [{ approval: { date: '2026-12-17T11:00:00+00:00', user: { uuid: '{dima}' } } }];
+    expect(await c.team.exec.prApproved(url, null)).toBe(true);
+    pr.participants[0]!.approved = false;
+    expect(await c.team.exec.prApproved(url, null)).toBe(false);
+  });
+});
+
 describe('merging a Bitbucket pull request', () => {
   afterEach(() => { vi.unstubAllGlobals(); delete process.env.BITBUCKET_EMAIL; delete process.env.BITBUCKET_API_TOKEN; });
   it('asks Bitbucket for a merge commit or a squash, refuses a rebase, and reports what Bitbucket says', async () => {
