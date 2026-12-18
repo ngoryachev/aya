@@ -92,6 +92,7 @@ describe('changed', () => {
       { route: 'POST /api/assignments/:id/pin', run: () => call('POST', `/assignments/${assignment.id}/pin`, { pinned: true }), want: [{ kind: 'assignment', id: null }] },
       { route: 'POST /api/projects', run: () => call('POST', '/projects', { name: 'Ещё', goal: 'цель', executor: 'fake', start: false }), want: [{ kind: 'project' }, { kind: 'agent' }] },
       { route: 'PATCH /api/projects/:id', run: () => call('PATCH', `/projects/${P}`, { memory: 'память', status: 'paused' }), want: [{ kind: 'project', id: P, projectId: P }] },
+      { route: 'POST /api/projects/:id/branches/close', run: () => call('POST', `/projects/${P}/branches/close`, { repo: 'app', branch: 'feature/v3' }), want: [{ kind: 'project', id: P, projectId: P }] },
       { route: 'POST /api/personas', run: () => call('POST', '/personas', { name: 'Аня' }), want: [{ kind: 'meta', projectId: null }] },
       { route: 'PATCH /api/personas/:id', run: () => call('PATCH', `/personas/${ira.id}`, { title: 'аналитик' }), want: [{ kind: 'meta', id: ira.id }] },
       { route: 'PATCH /api/agents/:id', run: () => call('PATCH', `/agents/${dasha.id}`, { alias: 'Дарья' }), want: [{ kind: 'agent', id: dasha.id, projectId: P }] },
