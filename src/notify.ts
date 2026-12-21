@@ -129,12 +129,18 @@ export class OwnerNotifier {
     const p = e.payload as Record<string, any>;
     let text: string | null = null;
     if (e.type === 'agent.report') text = typeof p.text === 'string' ? p.text : e.summary;
-    else if (e.type === 'assignment.answered') text = (p.runId ? this.team.db.get<{ summary: string }>('agent_runs', String(p.runId))?.summary : null) || e.summary;
+    else if (e.type === 'assignment.answered') {
+      // one turn that answers several of the owner's words at once is one answer: the chat gets it once, not per word
+      if (p.runId) { const id = String(p.runId); if (this.answeredRuns.includes(id)) return true; this.answeredRuns = [...this.answeredRuns.slice(-49), id]; }
+      text = (p.runId ? this.team.db.get<{ summary: string }>('agent_runs', String(p.runId))?.summary : null) || e.summary;
+    }
     if (text === null) return false;
     const who = e.actorId ? this.team.db.get<{ alias: string }>('agents', e.actorId)?.alias : null;
     void this.sendWhole(`${who ? `${who}: ` : ''}${text}`.trim());
     return true;
   }
+  /** The turns whose answer to the owner already went to the chat. */
+  private answeredRuns: string[] = [];
   /** Pauses before sending a failed message again. */
   static retryMs = [2_000, 10_000, 30_000];
   /** One after another: the parts of a long answer must not mix with the next message. */

@@ -58,6 +58,8 @@ describe('a project\'s own Telegram bot', () => {
     const long = `Поставила напоминание. ${'x'.repeat(5000)}`;
     c.team.db.insert('agent_runs', { id: 'r_1', agentId: rita.id, wakeupId: 'w', sessionId: null, status: 'done', costUsd: 0, turns: 1, summary: long, error: null, startedAt: '2026-01-01', endedAt: '2026-01-01' });
     c.team.emit({ type: 'assignment.answered', projectId: own.id, actor: { kind: 'agent', id: rita.id }, summary: 'кратко', payload: { runId: 'r_1' } });
+    // the same turn answered two of the owner's words at once: the chat gets its answer once
+    c.team.emit({ type: 'assignment.answered', projectId: own.id, actor: { kind: 'agent', id: rita.id }, summary: 'кратко', payload: { runId: 'r_1' } });
     c.team.emit({ type: 'agent.report', projectId: own.id, actor: { kind: 'agent', id: rita.id }, summary: 'Рита: отчёт', payload: { text: 'Врач перенёс приём.' } });
     c.team.emit({ type: 'agent.report', projectId: work.id, actor: { kind: 'agent', id: c.team.pm(work.id)!.id }, summary: 'Майя: рабочее', payload: { text: 'рабочее' } });
     await tick(80); await general.flush();
