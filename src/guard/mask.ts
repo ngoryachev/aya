@@ -11,7 +11,9 @@ const PATTERNS: [RegExp, string][] = [
   [/github_pat_[A-Za-z0-9_]+/g, '***'],
   [/gh[opsu]_[A-Za-z0-9]+/g, '***'],
   [/xox[abposr]-[A-Za-z0-9-]+/g, '***'],
-  [/(authorization:)\s*[^'"\n]+/gi, '$1 ***'],
+  // inside a quoted header the whole value; unquoted, the scheme and the credential after it, not the rest of the command
+  [/(['"]\s*authorization:)[^'"\n]*/gi, '$1 ***'],
+  [/(authorization:)\s*(?:(?:bearer|basic|token|digest|negotiate|aws4-hmac-sha256)\s+)?[^\s'"]+/gi, '$1 ***'],
   [/\b(bearer)\s+[^\s'"]+/gi, '$1 ***'],
   [/\b(basic)\s+[A-Za-z0-9+/=]+/gi, '$1 ***'],
   [/(password|passwd|token)=[^&\s'"]+/gi, '$1=***'],

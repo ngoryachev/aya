@@ -1015,8 +1015,9 @@ function GuardLog() {
   const url = pq('/guard', [klass && `class=${encodeURIComponent(klass)}`, agentF && `agent=${encodeURIComponent(agentF)}`].filter(Boolean).join('&'));
   // the log grows with every command of an agent: read again now and then (an unchanged log answers 304)
   const q = useQuery(url, { kinds: ['project'], match: inProject(P) });
-  useEffect(() => { const t = setInterval(() => q.reload(), 10_000); return () => clearInterval(t); }, [url]);
   const [older, setOlder] = useState({ items: [], next: undefined });
+  // once older pages are open the first page holds still: a refresh would push rows into the gap between them
+  useEffect(() => { if (older.items.length) return undefined; const t = setInterval(() => q.reload(), 10_000); return () => clearInterval(t); }, [url, older.items.length > 0]);
   useEffect(() => setOlder({ items: [], next: undefined }), [url]);
   const D = q.data;
   if (!D) return html`<h1>Журнал команд</h1><${Loading} />`;

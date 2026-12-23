@@ -72,6 +72,11 @@ describe('masking', () => {
     expect(JSON.stringify(row)).not.toMatch(/ghp_FAKEdemo123|demo-secret-value-123/);
   });
 
+  it('an unquoted authorization header masks the credential, not the rest of the command', () => {
+    expect(mask('curl -H Authorization:x https://example.org/a && rm -rf /opt/demo', [])).toBe('curl -H Authorization: *** https://example.org/a && rm -rf /opt/demo');
+    expect(mask('http GET example.org Authorization:Token abc then', [])).toBe('http GET example.org Authorization: *** then');
+  });
+
   it('a longer value is masked before a shorter one it contains', () => {
     expect(mask('echo secret-value-long', ['secret', 'secret-value-long'])).toBe('echo ***');
   });

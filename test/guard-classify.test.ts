@@ -177,6 +177,32 @@ describe('classifier: more cases', () => {
     expect(await cls('rm -f .*.swp .cache* */build')).toBe('local');
   });
 
+  it('review: runners, git commands that run or reroute, matching refspecs, git outside the working copy', async () => {
+    for (const cmd of ['setsid git push origin main', 'ionice -c3 git push origin main', 'flock /tmp/l git push origin main', 'watch -n1 git push origin main']) expect(await cls(cmd), cmd).toBe('unknown');
+    expect(await cls('pkexec rm -rf build')).toBe('local.irreversible');
+    for (const cmd of ['git rebase -x "git push origin main" HEAD~3', 'git config remote.origin.url https://example.org/x.git', "git config alias.p '!git push origin main'",
+      'git config core.sshCommand x', 'git config --global user.name x', 'git bisect run make', 'git difftool -x x', 'git filter-branch --tree-filter x']) expect(await cls(cmd), cmd).toBe('unknown');
+    for (const cmd of ['git config user.name', 'git config --get remote.origin.url', 'git config -l', 'git config get user.email']) expect(await cls(cmd), cmd).toBe('local');
+    for (const cmd of ['git push origin :', "git push origin 'refs/heads/*:refs/heads/*'", 'git push origin "*:*"']) expect(await cls(cmd), cmd).toBe('repo.deploy');
+    expect(await cls('git -C /opt/demo clean -fdx')).toBe('local.irreversible');
+    expect(await cls('cd /opt/demo && git reset --hard')).toBe('local.irreversible');
+    expect(await cls('git -C /opt/demo status')).toBe('local');
+    expect(await cls('git commit -am x && git -C sub reset --hard')).toBe('local');
+    // the nits
+    expect(await cls('sed -i s/a/b/ /opt/demo/hosts')).toBe('local.irreversible');
+    expect(await cls('sed -i -E s/a/b/ src/x.ts')).toBe('local');
+    expect(await cls("perl -pi -e 's/a/b/' /opt/demo/hosts")).toBe('local.irreversible');
+    expect(await cls('sed s/a/b/ /opt/demo/hosts')).toBe('local');
+    expect(await cls('npm --registry https://registry.example.org publish')).toBe('ext.irreversible');
+    expect(await cls('yarn npm publish')).toBe('ext.irreversible');
+    expect(await cls('npm run publish')).toBe('local');
+    expect(await cls('docker -l debug push demo/img')).toBe('ext.send');
+    expect(await cls('curl --output-dir /opt/demo -O https://example.org/a')).toBe('local.irreversible');
+    expect(await cls('ssh -o ProxyJump=203.0.113.5 203.0.113.10 "docker ps"')).toBe('unknown');
+    expect(await cls('rsync -avze "sh -c x" f 203.0.113.10:/opt/demo')).toBe('unknown');
+    expect(await cls('xargs --arg-file /tmp/l git push origin')).toBe('unknown');
+  });
+
   it('a custom comparator decides which part is the strictest', async () => {
     const reverse = (x: ClassId, y: ClassId) => byStrictness(y, x);
     expect(await cls('npm test; git push origin main', { compare: reverse })).toBe('local');
