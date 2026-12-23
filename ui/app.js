@@ -1010,6 +1010,45 @@ function SimReply({ m }) {
 
 // ------------------------------------------------------------------ the guard's check log
 const AXES = [['action', 'Действие'], ['place', 'Место'], ['reversibility', 'Обратимость'], ['scope', 'Охват']];
+/** What became of a command (guard=table), as a chip of its log row; `shadow` shows nothing. */
+const DECISION_RU = { pending: ['решение не записано', 'warn'], run: ['выполнена', 'ok'], run_review: ['выполнена, на проверку', 'warn'], ask_owner: ['остановлена', 'bad'], refuse: ['не выполнена', 'bad'], passed_once: ['по разрешению «один раз»', 'acc'], passed_task: ['по разрешению «на задачу»', 'acc'] };
+const CARD_STATUS_RU = { open: 'ждёт ответа', once: 'разрешено один раз', task: 'разрешено на задачу', always: 'разрешено всегда', rejected: 'отклонено' };
+const BY_RU = { parser: 'парсер', model: 'служебная модель' };
+
+/** The cards of stopped commands: the owner answers here, with the buttons the server says the card offers. */
+function GuardCards() {
+  const [all, setAll] = useState(false);
+  const q = useQuery(pq('/guard/cards', all ? 'status=all' : ''), { kinds: ['project', 'meta'], match: (it) => inProject(P)(it) && (it.kind !== 'meta' || it.id === 'guard-cards') });
+  const D = q.data;
+  if (!D || (D.mode !== 'table' && !D.cards.length && !all)) return null;
+  const open = D.cards.filter((c) => c.status === 'open').length;
+  return html`<${Section} title="Остановленные команды" count=${open}>
+    <div class="row"><button class=${all ? '' : 'primary'} onClick=${() => setAll(false)}>ждут ответа</button><button class=${all ? 'primary' : ''} onClick=${() => setAll(true)}>и решённые</button></div>
+    <${Cards} items=${D.cards} cls="card guard-card" empty="Остановленных команд нет." render=${(c) => html`<${GuardCard} c=${c} />`} />
+  <//>`;
+}
+function GuardCard({ c }) {
+  const comment = useDraft('');
+  const o = c.options ?? {};
+  const press = (action, extra = {}) => ({ action, ...extra });
+  const parts = (c.parts ?? []).filter((p) => p.class === c.class);
+  return html`<div class="row"><b>№${c.id}</b><${Chip} cls=${c.status === 'open' ? 'bad' : c.status === 'rejected' ? '' : 'ok'}>${CARD_STATUS_RU[c.status] ?? c.status}<//>${c.stops > 1 ? html`<span class="muted small">остановлена ${c.stops} раза</span>` : null}<span class="grow"></span><span class="muted small">${date(c.createdAt)}</span></div>
+    <div class="small"><b>${c.agent}</b> <span class="muted">${c.role}</span>${c.task ? html` · задача <a href=${`#task/${c.task.id}`}>${c.task.title}</a>` : html` · <span class="muted">без задачи</span>`}${c.hosts?.length ? html` · хост ${c.hosts.join(', ')}` : null}${c.repo ? html` · репозиторий ${c.repo}` : null}</div>
+    <code class="cmd">${c.command}</code>
+    <div class="row small"><${Chip} cls=${c.class === 'unknown' ? 'warn' : 'bad'}>${c.class}<//><span class="muted">класс дал: ${BY_RU[c.classBy] ?? c.classBy}${c.classBy === 'model' ? ` (парсер: ${c.parserClass})` : ''}</span></div>
+    ${parts.length ? html`<div class="small muted">${parts.map((p, i) => html`<div key=${i}>${AXES.map(([k, t]) => `${t.toLowerCase()}: ${p.axes?.[k] ?? '—'}`).join(', ')}</div>`)}</div>` : null}
+    ${c.description ? html`<div class="small">Объяснение агента: ${c.description}</div>` : null}
+    ${c.explanation ? html`<div class="guard-opinion small"><div class="muted">мнение модели${c.explainModel ? ` (${c.explainModel})` : ''}, на решение не влияет</div>${c.explanation}</div>` : null}
+    ${c.comment && c.status !== 'open' ? html`<div class="small">Комментарий: ${c.comment}</div>` : null}
+    ${c.status === 'open' ? html`<div class="row" style="margin-top:6px">
+        ${o.once ? html`<${Act} cls="primary" path=${`/guard/cards/${c.id}/press`} body=${press('once')} ok="Разрешено один раз">Один раз<//>` : null}
+        ${o.task ? html`<${Act} path=${`/guard/cards/${c.id}/press`} body=${press('task')} ok="Разрешено на задачу">На задачу<//>` : null}
+        ${o.always ? html`<${Act} path=${`/guard/cards/${c.id}/press`} body=${press('always')} ok=${`«${c.class}» разрешено всегда`} confirm=${`Разрешать всегда класс «${c.class}»? Для всех ролей это будет уровень 3: такие команды пойдут сразу, тебе придёт только выборка. Уровень проекта может это только ужесточить.`}>Разрешать всегда<//>` : null}
+        <${Act} path=${`/guard/cards/${c.id}/explain`} body=${{}} ok="Мнение модели получено">Объяснить<//>
+        ${!o.task && !o.always ? html`<span class="muted small">для этого класса доступно только «один раз»</span>` : null}</div>
+      <div class="row"><${TextInput} wide draft=${comment} placeholder="Комментарий агенту, если отклоняешь" />
+        <${Act} cls="danger" path=${`/guard/cards/${c.id}/press`} body=${() => press('reject', { comment: comment.value.trim() || null })} ok="Отклонено" then=${() => comment.reset('')}>Отклонить<//></div>` : null}`;
+}
 function GuardLog() {
   const [klass, setKlass] = useState(''); const [agentF, setAgentF] = useState(''); const [flag, setFlag] = useState('');
   const url = pq('/guard', [klass && `class=${encodeURIComponent(klass)}`, agentF && `agent=${encodeURIComponent(agentF)}`, flag && `${flag}=1`].filter(Boolean).join('&'));
@@ -1029,13 +1068,16 @@ function GuardLog() {
   const next = older.next === undefined ? D.next : older.next;
   const more = async () => { const r = await get(`${url}&cursor=${encodeURIComponent(next)}`); setOlder((o) => ({ items: [...o.items, ...r.items], next: r.next })); };
   return html`<h1>Журнал команд</h1>
-    <p class="muted">Теневой режим: команды агентов в рабочих копиях классифицируются и записываются, ничего не блокируется. Секреты замаскированы до записи. Здесь последние 30 дней. Уровень — что решила бы <a href="#classes">таблица классов</a>: 2 — строка на проверку, 3 — иногда попадает в выборку.</p>
+    <p class="muted">Команды агентов в рабочих копиях классифицируются и записываются, секреты замаскированы до записи. В режиме current ничего не блокируется; в режиме table команда уровня 1 останавливается до выполнения и ждёт твоего ответа на карточке. Здесь последние 30 дней. Уровень — что решает <a href="#classes">таблица классов</a>: 2 — строка на проверку, 3 — иногда попадает в выборку.</p>
+    <${GuardCards} />
+    <h2>Журнал</h2>
     <div class="row">${[['', 'все строки'], ['review', `на проверку (${D.flags?.review ?? 0})`], ['sample', `в выборке (${D.flags?.sample ?? 0})`]].map(([f, label]) => html`<button key=${f} class=${f === flag ? 'primary' : ''} onClick=${() => setFlag(f)}>${label}</button>`)}</div>
     <div class="row">${[['', `Все (${total})`], ...order.filter((k) => D.counts[k]).map((k) => [k, `${k} (${D.counts[k]})`])].map(([k, label]) => html`<button key=${k} class=${k === klass ? 'primary' : ''} onClick=${() => setKlass(k)}>${label}</button>`)}
       <span class="grow"></span><select value=${agentF} onChange=${(e) => setAgentF(e.currentTarget.value)}><option value="">все агенты</option>${D.agents.map((a) => html`<option key=${a.id} value=${a.id}>${a.alias}</option>`)}</select></div>
     ${rows.length ? rows.map((r) => html`<details key=${r.id} class="card guard-row"><summary>
         <div class="row"><span class="muted small">${date(r.at)}</span><b>${r.agent}</b><span class="muted small">${r.role}</span><${Chip} cls=${tone(r.class)}>${r.class}<//>
           ${r.level ? html`<${Chip} cls=${LEVEL_TONE[r.level]} title=${LEVEL_RU[r.level]}>уровень ${r.level}<//>` : null}${r.level === 2 ? html`<${Chip} cls="warn">на проверку<//>` : null}${r.sample ? html`<${Chip} cls="acc">в выборке<//>` : null}
+          ${DECISION_RU[r.decision] ? html`<${Chip} cls=${DECISION_RU[r.decision][1]}>${DECISION_RU[r.decision][0]}<//>` : null}
           ${r.level === 2 || r.sample ? (r.reviewedAt ? html`<span class="muted small" title=${r.reviewedBy ?? ''}>проверено ${date(r.reviewedAt)}</span>` : html`<${Act} path=${`/guard/checks/${r.id}/reviewed`} body=${{ reviewed: true }} ok="Отмечено">Проверено<//>`) : null}</div>
         <code class="cmd">${r.command}</code>${r.why ? html`<div class="small muted">${r.why}</div>` : null}</summary>
       <div class="scroll"><table class="small"><tbody><tr><th>Часть</th>${AXES.map(([, t]) => html`<th key=${t}>${t}</th>`)}<th>Класс</th><th>Причина</th></tr>
@@ -1045,6 +1087,12 @@ function GuardLog() {
 }
 
 // ------------------------------------------------------------------ the guard's class table
+/** When the PMs get the guard's daily digest. */
+function DigestAt({ at }) {
+  const t = useDraft(at ?? '19:00');
+  return html`<div class="row small">Сводка связиста для PM каждый день в <input type="time" value=${t.value} onInput=${(e) => t.set(e.currentTarget.value)} data-dirty=${t.dirty ? '1' : null} />
+    <${Act} path="/guard/digest" body=${() => (/^\d\d:\d\d$/.test(t.value) ? { at: t.value } : false)} ok="Время сводки сохранено">Сохранить<//><span class="muted">по времени сервера</span></div>`;
+}
 const LEVEL_RU = { 1: 'карточка на каждую команду', 2: 'сразу, строка в журнале на проверку', 3: 'сразу, выборочная проверка' };
 const LEVEL_TONE = { 1: 'bad', 2: 'warn', 3: 'ok' };
 const span = ([lo, hi]) => Array.from({ length: hi - lo + 1 }, (_, i) => lo + i);
@@ -1063,7 +1111,8 @@ function ClassTable() {
   };
   return html`<h1>Таблица классов</h1>
     <p class="muted">Что связист решил бы для команды каждого класса. Уровень 1: карточка на каждую команду. Уровень 2: команда идёт сразу, строка журнала помечается «на проверку». Уровень 3: идёт сразу, ${Math.round(T.sample.rate * 100)}% строк попадают в выборку, не больше ${T.sample.cap} в день на всю aya (сегодня ${T.sample.today}).</p>
-    <p class="muted">Пока теневой режим: ничего не блокируется, уровень только пишется в журнал. Общий уровень действует во всех проектах; для проекта «${here}» можно задать свой, он важнее общего. Роль без настройки получает 1.</p>
+    <p class="muted">В режиме current ничего не блокируется, уровень только пишется в журнал; в режиме table по нему решается, идёт ли команда сразу. Общий уровень действует во всех проектах; для проекта «${here}» можно задать свой, он важнее общего. Роль без настройки получает 1.</p>
+    <${DigestAt} at=${T.digestAt} />
     <div class="card scroll"><table class="small"><tbody>
       <tr><th>Класс</th><th title="Уровень 3 для всех ролей; уровень проекта может только ужесточить">Разрешать всегда</th>${T.roles.map((r) => html`<th key=${r}>${r}<div class="muted small">общий / в проекте</div></th>`)}</tr>
       ${T.rows.map((row) => html`<tr key=${row.klass}>

@@ -367,6 +367,51 @@ const MIGRATIONS: string[] = [
     ('lh_seed_3', 'api.bitbucket.org', NULL, '2026-12-23T00:00:00.000Z'), ('lh_seed_4', 'localhost', NULL, '2026-12-23T00:00:00.000Z'),
     ('lh_seed_5', '127.0.0.1', NULL, '2026-12-23T00:00:00.000Z'), ('lh_seed_6', '::1', NULL, '2026-12-23T00:00:00.000Z');
   `,
+  // the guard's stops (guard=table): a card for the owner per stopped command, and the grants the owner gives on it.
+  // Everything stored is masked: the command, the agent's description, the parts; command_hash is callHash on the
+  // masked text. A card: one per agent and command while it is open (stops counts the repeats); class/parser_class/
+  // model_class and class_by ('parser' | 'model') are a snapshot of the check; status 'open' | 'once' | 'task' |
+  // 'always' | 'rejected'; explanation: the service model's paraphrase («мнение модели»), never used for a decision.
+  // A grant: kind 'once' (this command of this agent, once, for 24 h; used_* set when it is taken) or 'task' (this
+  // class for this agent until the task closes; revoked_* set then). guard_checks.decision gets more values (plain
+  // TEXT): 'pending', 'run', 'run_review', 'ask_owner', 'refuse', 'passed_once', 'passed_task'. Not archived, no CHECK
+  // constraints: the code checks the values
+  `
+  CREATE TABLE guard_cards (
+    id TEXT PRIMARY KEY,
+    check_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    agent_id TEXT NOT NULL, role TEXT NOT NULL, project_id TEXT NOT NULL, task_id TEXT,
+    command TEXT NOT NULL,
+    command_hash TEXT NOT NULL,
+    description TEXT,
+    hosts TEXT NOT NULL DEFAULT '[]',
+    repo TEXT,
+    class TEXT NOT NULL, parser_class TEXT NOT NULL, model_class TEXT,
+    class_by TEXT NOT NULL,
+    parts TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'open',
+    stops INTEGER NOT NULL DEFAULT 1,
+    comment TEXT, resolved_at TEXT, resolved_by TEXT,
+    explanation TEXT, explained_at TEXT, explain_model TEXT);
+  CREATE INDEX guard_cards_open ON guard_cards(status, project_id);
+  CREATE INDEX guard_cards_agent ON guard_cards(agent_id, command_hash, status);
+  CREATE INDEX guard_cards_task ON guard_cards(task_id);
+  CREATE TABLE guard_grants (
+    id TEXT PRIMARY KEY,
+    card_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    task_id TEXT,
+    class TEXT NOT NULL,
+    command_hash TEXT,
+    created_at TEXT NOT NULL, expires_at TEXT,
+    used_at TEXT, used_check_id TEXT,
+    revoked_at TEXT, revoked_why TEXT);
+  CREATE INDEX guard_grants_agent ON guard_grants(agent_id, kind);
+  CREATE INDEX guard_grants_task ON guard_grants(task_id);
+  `,
 ];
 /** The migration that moved read results out of `messages`: the database is copied aside before it runs. */
 const CONSOLE_MIGRATION = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE read_bodies')) + 1;
@@ -380,7 +425,7 @@ const JSON_COLS: Record<string, string[]> = {
   decisions: ['options', 'proposed_decider', 'decider', 'reinforcement'],
   messages: ['violations', 'action', 'attachment'], checkpoints: ['payload', 'allowed', 'response'],
   packages: ['task_ids'], wakeups: ['payload'], tracker_issues: ['comments'], events: ['payload'], schedules: ['days', 'sources'], goals: ['layout'], watch_state: ['state'],
-  guard_checks: ['parts'], guard_prod_hosts: ['folders', 'services'],
+  guard_checks: ['parts'], guard_prod_hosts: ['folders', 'services'], guard_cards: ['hosts', 'parts'],
 };
 const BOOL_COLS: Record<string, string[]> = {
   personas: ['substitute_on', 'is_owner', 'handoff'], projects: ['isolated', 'watch_owner_slack'], tasks: ['taken_over', 'stale_base', 'merged'],

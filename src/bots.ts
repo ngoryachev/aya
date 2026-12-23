@@ -258,6 +258,7 @@ export async function ownerAction(team: Team, api: BotApi, token: string, chatId
     await api.answer(token, id, data.includes('+:') ? 'Выполняю…' : 'Принято').catch(() => {});
     const r = await act(team, data);
     if (r.line) await api.edit(token, chatId, messageId, `${text}\n\n${r.line}`).catch(() => {});
+    else if (r.card) await target.send(r.card.text, r.card.buttons.length ? r.card.buttons : undefined).catch(() => {});
     else await target.send(r.note).catch(() => {});
     return true;
   }

@@ -57,6 +57,9 @@ export function changeItems(team: Team, w: WriteInfo): ChangeItem[] {
     case 'events': return col('type') === 'agent.report' ? [{ kind: 'meta', id: 'reports', projectId: col('project_id') }] : [];
     // a new row of the check log is read by the page's own polling; only the owner's "reviewed" mark is told at once
     case 'guard_checks': return 'reviewed_at' in w.cols ? [{ kind: 'meta', id: 'guard', projectId: own('guard_checks') }] : [];
+    // the cards of stopped commands and the grants on them: one read of the console, `guard-cards` (not META_TABLES:
+    // their id is fixed and their project is read from the row)
+    case 'guard_cards': case 'guard_grants': return [{ kind: 'meta', id: 'guard-cards', projectId: own(w.table) }];
     default: {
       if (!META_TABLES.has(w.table)) return [];
       const hasProject = ['schedules', 'packages', 'gaps', 'person_proposals', 'knowledge', 'project_autonomy', 'guard_project_levels', 'guard_prod_hosts', 'guard_listed_hosts'].includes(w.table);
@@ -125,7 +128,8 @@ export const DEPS = {
   packages: ['packages', 'tasks'],
   schedules: ['schedules', 'agents', 'watch_state'],
   guard: ['guard_checks', 'agents', 'roles'],
-  guardTable: ['guard_classes', 'guard_levels', 'guard_project_levels', 'guard_prod_hosts', 'guard_listed_hosts', 'guard_checks', 'roles', 'projects'],
+  guardTable: ['guard_classes', 'guard_levels', 'guard_project_levels', 'guard_prod_hosts', 'guard_listed_hosts', 'guard_checks', 'roles', 'projects', 'settings:guard.digest_at'],
+  guardCards: ['guard_cards', 'guard_grants', 'agents', 'tasks', 'guard_classes'],
 } as const satisfies Record<string, readonly string[]>;
 
 /** What was answered to an action, kept so that the same request sent again is answered the same way and not done twice. */

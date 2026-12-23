@@ -80,6 +80,8 @@ async function main() {
   const ownerTimer = setInterval(() => { void team.gateway.pollOwner().catch((e) => console.warn(`[aya] owner slack poll failed: ${e instanceof Error ? e.message : String(e)}`)); }, Number(process.env.AYA_REPLY_POLL_MS ?? 120_000));
   ownerTimer.unref();
   team.schedules.start();
+  // the guard's daily digest for the PMs, at the time the owner set (guard.digest_at)
+  team.guardDigest.start();
   // alarms: a sound on the owner's computer at a minute, played by an outside command (AYA_ALARM_COMMAND) that gets
   // {"op":"ring","sound","seconds","title","text"} on stdin; the sounds are files in AYA_SOUNDS_DIR (<home>/sounds)
   const alarmCmd = process.env.AYA_ALARM_COMMAND?.trim();

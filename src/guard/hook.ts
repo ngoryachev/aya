@@ -2,22 +2,33 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { HookCallback, PreToolUseHookInput } from '@anthropic-ai/claude-agent-sdk';
 import { newId, now, type Db } from '../db.js';
-import { CLASSES_VERSION, type ClassId, type CompareClasses } from './axes.js';
-import { classify, defaultTmpDirs, PARSER_VERSION, unknownVerdict, type GuardEnv, type HostProvider, type Part, type Verdict } from './classify.js';
+import { CLASSES_VERSION, strictest, type ClassId, type CompareClasses } from './axes.js';
+import { classify, defaultTmpDirs, normalizeHost, PARSER_VERSION, unknownVerdict, type GuardEnv, type HostProvider, type Part, type Verdict } from './classify.js';
+import { callHash, decide, type DecideCtx, type DecideDeps, type GuardAction } from './decide.js';
 import { mask } from './mask.js';
+import type { OwnerAsk } from '../approvals.js';
 import { compareByLevels, DEFAULT_LEVELS, type Level, type Levels } from './table.js';
 import { MODEL_TIMEOUT_MS, modelStep, type ModelCache, type ServiceClassifier } from './model.js';
 
 const run = promisify(execFile);
 
 /**
- * The shadow of the guard: every shell command of an agent with a working copy is classified and written to the
- * check log, masked. Nothing is blocked and nothing about the command changes: the hook always lets the call go on.
+ * The guard on the shell: every command of an agent with a working copy is classified and written to the check log,
+ * masked. With `guard=current` (the default) that is all: nothing is blocked, the hook always lets the call go on (the
+ * shadow). With `guard=table` the class table decides: level 1 is stopped before it runs and goes to the owner as a
+ * card, unless a grant of the owner covers it; levels 2 and 3 run at once, level 2 with a review mark.
  */
 
-/** The `guard` setting: which rules the owner runs on. In this part both behave the same; the log row records it. */
+/** The `guard` setting: which rules the owner runs on. The log row records it. */
 export type GuardMode = 'current' | 'table';
 export const guardMode = (db: { setting(key: string): string | null }): GuardMode => (db.setting('guard') === 'table' ? 'table' : 'current');
+
+/**
+ * What became of a command, in `guard_checks.decision`. `shadow`: `current`, nothing decided. In `table` the parser row
+ * is written `pending` and set once to what happened: `run` (level 3), `run_review` (level 2), `ask_owner` (stopped, a
+ * card), `refuse`, or `passed_once` / `passed_task` (level 1 let through by a grant). Model rows are never updated.
+ */
+export type GuardDecisionValue = 'shadow' | 'pending' | GuardAction | 'passed_once' | 'passed_task';
 
 /**
  * One row of `guard_checks`, as `Db.insert` takes it. A parser row has `checkId` null; the service model's row is a
@@ -28,7 +39,7 @@ export const guardMode = (db: { setting(key: string): string | null }): GuardMod
  */
 export interface GuardCheckRow {
   id: string; at: string; toolUseId: string | null; command: string; class: ClassId; parts: Part[];
-  source: 'parser' | 'model'; checkId: string | null; decision: 'shadow'; mode: GuardMode;
+  source: 'parser' | 'model'; checkId: string | null; decision: GuardDecisionValue; mode: GuardMode;
   agentId: string; role: string; projectId: string; taskId: string | null;
   why: string | null; parserVersion: string; classesVersion: number;
   level: Level; sample: boolean; reviewedBy?: string | null; reviewedAt?: string | null;
@@ -57,6 +68,19 @@ export interface GuardRunCtx {
   /** Replaced in tests. */
   classify?: (command: string, env: GuardEnv) => Promise<Verdict>;
   branchOf?: (dir: string) => Promise<string | null>;
+  // ---- the decision in `table` (all of these given, or the hook only logs, as in `current`)
+  /** The class table and the owner's grants, for `decide()`. */
+  decideDeps?: DecideDeps;
+  /** Where a stopped command goes: the owner's card. */
+  ownerAsk?: OwnerAsk;
+  /** One transaction: the decision and the taking of a grant are one step. */
+  tx?: <T>(fn: () => T) => T;
+  /** Sets the decision of a parser row once (`pending` → the value). */
+  setDecision?: (checkId: string, value: GuardDecisionValue) => void;
+  /** The final word on a check: the model's row when there is one (`finalVerdict`). */
+  final?: (checkId: string) => GuardCheckRow | null;
+  /** The repository (or repositories) the agent works in, for the card. */
+  repo?: string | null;
 }
 
 /** The branch checked out in a directory (`HEAD` when detached); null when git cannot tell within a short time. */
@@ -141,27 +165,87 @@ async function untilAborted(p: Promise<unknown>, signal: AbortSignal | undefined
 /** The level the table gives a class: the one point a log row's level comes from. */
 export const levelOf = (levels: Levels, klass: ClassId): Level => levels[klass];
 
-/** The SDK's `PreToolUse` callback for `Bash`: writes the row and lets the call go on as it is. */
-export function shadowHook(ctx: GuardRunCtx): HookCallback {
+/** What the agent reads when its command is stopped. */
+export const stopText = (cardId: string) => `Команда отправлена владельцу на одобрение, карточка №${cardId}. Заверши ход: тебя разбудят после решения. Не обходи остановку другими командами.`;
+const deny = (reason: string) => ({ hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: reason } });
+const GUARD_ERROR = 'Связист не смог проверить команду, она не выполнена. Сообщи владельцу через owner_report, что связист дал ошибку, и заверши ход.';
+
+/** The context of the decision is complete: `table` with everything the decision needs. */
+const gated = (ctx: GuardRunCtx): ctx is GuardRunCtx & Required<Pick<GuardRunCtx, 'decideDeps' | 'ownerAsk' | 'setDecision' | 'final'>> =>
+  ctx.mode === 'table' && !!ctx.decideDeps && !!ctx.ownerAsk && !!ctx.setDecision && !!ctx.final;
+
+/**
+ * The SDK's `PreToolUse` callback for `Bash`. Writes the row; in `current` (or without what the decision needs) lets
+ * the call go on as it is; in `table` decides by the final class and stops a level-1 command that no grant covers.
+ */
+export function guardHook(ctx: GuardRunCtx): HookCallback {
   return async (input, toolUseID, opts) => {
+    const gate = gated(ctx);
+    let checkId: string | null = null;
     try {
       const i = input as PreToolUseHookInput;
-      const cmd = (i.tool_input as { command?: unknown } | null | undefined)?.command;
-      const { row, verdict, levels, compare } = await check(typeof cmd === 'string' ? cmd : String(cmd ?? ''), ctx, i.tool_use_id ?? toolUseID ?? null);
+      const ti = i.tool_input as { command?: unknown; description?: unknown } | null | undefined;
+      const command = typeof ti?.command === 'string' ? ti.command : String(ti?.command ?? '');
+      // the hosts the classifier looked up: what the card shows as the host
+      const seen = new Set<string>();
+      const hosts: HostProvider = { ...ctx.hosts, place: (h) => { seen.add(normalizeHost(h)); return ctx.hosts.place(h); } };
+      const run = { ...ctx, hosts };
+      const { row, verdict, levels, compare } = await check(command, run, i.tool_use_id ?? toolUseID ?? null);
+      if (gate) row.decision = 'pending';
       ctx.record(row);
+      checkId = row.id;
       const model = ctx.model;
       if (model && verdict.parts.some((p) => p.class === 'unknown')) {
         const step = modelStep(verdict, { model, cache: ctx.modelCache, compare, timeoutMs: ctx.modelTimeoutMs ?? MODEL_TIMEOUT_MS, secrets: ctx.secrets })
           .then((v) => { if (v) ctx.record(modelRow(row, v, ctx, levels)); })
           .catch((e: unknown) => { console.warn(`[aya] guard model log failed: ${e instanceof Error ? e.message : String(e)}`); });
         // `current`: the call goes on at once and the model's row is added later; `table`: the class is waited for
-        // (at most the model's timeout), for the decision of part 4, unless the turn is aborted meanwhile: the row is
-        // then added later, as in `current`
+        // (at most the model's timeout), unless the turn is aborted meanwhile: the decision then goes by what is
+        // written so far and the model's row is added later, as in `current`
         if (ctx.mode === 'table') await untilAborted(step, opts?.signal);
       }
+      if (!gate) return { continue: true };
+      const description = typeof ti?.description === 'string' && ti.description.trim() ? mask(ti.description.trim(), ctx.secrets) : null;
+      return await decideShell(ctx, row, command, { description, hosts: [...seen], levels });
     } catch (e) {
-      console.warn(`[aya] guard log failed: ${e instanceof Error ? e.message : String(e)}`);
+      console.warn(`[aya] guard ${gate ? 'decision' : 'log'} failed: ${e instanceof Error ? e.message : String(e)}`);
+      // in `table` a command the guard could not decide on does not run
+      if (gate) { if (checkId) { try { ctx.setDecision(checkId, 'refuse'); } catch { /* stays pending */ } } return deny(GUARD_ERROR); }
     }
     return { continue: true };
   };
 }
+
+/** The decision on a written parser row in `table`: run, run with a mark, pass by a grant, or stop and open a card. */
+async function decideShell(ctx: GuardRunCtx & Required<Pick<GuardRunCtx, 'decideDeps' | 'ownerAsk' | 'setDecision' | 'final'>>, row: GuardCheckRow, command: string,
+  extra: { description: string | null; hosts: string[]; levels: Levels }) {
+  const final = ctx.final(row.id) ?? row;
+  // the model's own answer on the parts it was asked about: an irreversible one keeps the card to "once"
+  const opinions = (final.source === 'model' ? final.parts : []).map((p) => p.model?.class).filter((c): c is ClassId => !!c);
+  const modelClass = opinions.length ? strictest(opinions, compareByLevels(extra.levels)) : null;
+  const call = { kind: 'shell' as const, command };
+  const dctx: DecideCtx = {
+    agentId: ctx.agentId, role: ctx.role, projectId: ctx.projectId, taskId: ctx.taskId, mode: ctx.mode, klass: final.class, call, hash: callHash(call, ctx.secrets),
+    checkId: row.id, modelClass, classBy: final.source, description: extra.description, hosts: extra.hosts, repo: ctx.repo ?? null,
+  };
+  const tx = ctx.tx ?? (<T>(fn: () => T) => fn());
+  const d = tx(() => {
+    const out = decide(dctx, ctx.decideDeps);
+    if (out.action === 'run' && out.grant) {
+      // a grant taken by somebody else meanwhile (a `once` used twice at the same time) is no grant: the owner decides
+      if (!ctx.decideDeps.grants?.consume(out.grant, row.id)) return { ...out, action: 'ask_owner' as const, grant: undefined };
+      ctx.setDecision(row.id, out.grant.kind === 'once' ? 'passed_once' : 'passed_task');
+      return out;
+    }
+    if (out.action === 'run' || out.action === 'run_review') ctx.setDecision(row.id, out.action);
+    return out;
+  });
+  if (d.action === 'run' || d.action === 'run_review') return { continue: true };
+  if (d.action === 'refuse') { ctx.setDecision(row.id, 'refuse'); return deny(d.reason); }
+  const { requestId } = await ctx.ownerAsk.ask(dctx, { why: d.reason, guardRowId: row.id });
+  ctx.setDecision(row.id, 'ask_owner');
+  return deny(stopText(requestId));
+}
+
+/** The hook as it was named while it only logged. */
+export const shadowHook = guardHook;

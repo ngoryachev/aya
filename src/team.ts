@@ -13,6 +13,10 @@ import { KnowledgeBase } from './knowledge.js';
 import { Goals } from './goals.js';
 import { GuardTable } from './guard/table.js';
 import { GuardHosts } from './guard/hosts.js';
+import { GuardGrants } from './guard/grants.js';
+import { GuardCards, guardOwnerAsk } from './guard/cards.js';
+import { GuardDigest } from './guard/digest.js';
+import { approvalsAsk, type OwnerAsk } from './approvals.js';
 
 export class TeamError extends Error { constructor(message: string, public status = 400) { super(message); } }
 
@@ -55,6 +59,13 @@ export class Team {
   /** The guard's class table and the hosts it knows. */
   readonly guardTable: GuardTable;
   readonly guardHosts: GuardHosts;
+  /** The owner's grants on stopped commands: what `decide()` looks up. */
+  readonly guardGrants: GuardGrants;
+  /** The cards of stopped commands, and the guard's daily digest for the PMs. */
+  readonly guardCards: GuardCards;
+  readonly guardDigest: GuardDigest;
+  /** Where a stopped call goes to the owner: a guard card for a shell command, part 5's approvals for the rest. */
+  ownerAsk: OwnerAsk;
   readonly auditRate: number;
   readonly random: () => number;
   private listeners = new Set<(e: TeamEvent) => void>();
@@ -73,6 +84,10 @@ export class Team {
     this.goals = new Goals(this);
     this.guardTable = new GuardTable(this);
     this.guardHosts = new GuardHosts(this);
+    this.guardGrants = new GuardGrants(this);
+    this.guardCards = new GuardCards(this);
+    this.guardDigest = new GuardDigest(this);
+    this.ownerAsk = guardOwnerAsk(this, approvalsAsk(this));
   }
 
   // ------------------------------------------------------------------ events
@@ -347,6 +362,8 @@ export class Team {
       this.releaseDependents(t.id);
     }
     if ((status === 'done' || status === 'obsolete' || status === 'cancelled') && t.parentId) this.closeUmbrella(t.parentId);
+    // the owner's "for this task" grants end with the task
+    if (status === 'done' || status === 'obsolete' || status === 'cancelled') this.guardGrants.revokeTask(t.id, `задача: ${status}`);
     // a finished task went back to rework: whatever was started from its branch is now behind
     if (t.status === 'verify' && (status === 'open' || status === 'in_progress' || status === 'blocked')) {
       for (const d of this.db.all<Task>('tasks', "base_task_id = ? AND status NOT IN ('done','obsolete','cancelled')", t.id)) {

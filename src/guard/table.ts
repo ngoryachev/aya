@@ -1,7 +1,7 @@
 import { now as nowIso } from '../db.js';
 import { OWNER, TeamError, type Team } from '../team.js';
 import { byStrictness, CLASSES, isIrreversible, type ClassId, type CompareClasses } from './axes.js';
-import type { GuardCheckRow } from './hook.js';
+import type { GuardCheckRow, GuardDecisionValue } from './hook.js';
 
 /**
  * The guard's class table: what the table would decide for a command of a class, run by a role in a project. The
@@ -9,8 +9,8 @@ import type { GuardCheckRow } from './hook.js';
  * a project's own level per role). The hard limits live here, in code, and apply to whatever the database holds.
  *
  * Level 1: a card for every command. Level 2: runs at once, its log row is for review. Level 3: runs at once, a spot
- * check of 2% of the rows (at most 10 a day across the whole aya). In this part nothing is blocked: the level is only
- * written to the log.
+ * check of 2% of the rows (at most 10 a day across the whole aya). With `guard=current` nothing is blocked: the level is
+ * only written to the log; with `guard=table` the shell hook acts on it (`decide.ts`).
  */
 
 export type Level = 1 | 2 | 3;
@@ -154,6 +154,13 @@ export class GuardTable {
     const out = { ...row, sample };
     this.team.db.insert('guard_checks', out);
     return out;
+  }
+  /**
+   * What became of a command in `table`: set once on its parser row, which was written `pending`. Only this column,
+   * and only from `pending`: a second call, a model row or a row of `current` (`shadow`) is left as it is.
+   */
+  setDecision(id: string, value: GuardDecisionValue): boolean {
+    return Number(this.team.db.run("UPDATE guard_checks SET decision = ? WHERE id = ? AND decision = 'pending'", value, id).changes) === 1;
   }
   /** The owner looked at a row for review or in the sample (or takes the mark back). */
   markReviewed(id: string, reviewed = true) {
