@@ -581,3 +581,61 @@ describe('memory compression: edge cases (unknown provenance of a retold line)',
     expect(`${r.status}: ${r.reason ?? ''}`, m.team.memory.topics('project', m.p.id)[0]!.text).toMatch(/^rejected: withdrawn_ignored/);
   });
 });
+
+describe('memory compression: edge cases (provenance taken from a withdrawn citation)', () => {
+  // A change on a topic of several entries that cites `withdrawn:<hash>` and names no `from` records no provenance (the
+  // citation says what refutes the text, not where it came from). When the model takes out, with that citation, a line that came from ANOTHER entry, the owner
+  // restores the line; when he later withdraws the entry the line really came from, some answer must still pass.
+  it('a line wrongly removed under another withdrawn entry, restored, then its own entry withdrawn: the next pass is not stuck', async () => {
+    const m = memTeam();
+    m.note('Выкладка по пятницам.');
+    m.note('Склад в Твери.');
+    await goLive(m, 'project', m.p.id, (input) => ({ ...plainAnswer(input),
+      topics: [{ slug: 'notes', title: 'Заметки', summary: 'Разное', place: 'body', text: 'Склад в Твери.\nВыкладку делаем по пятницам.' }] }));
+    const withdraw = (part: string) => {
+      const before = m.project().memory;
+      const after = before.split('\n').filter((l) => !l.includes(part)).join('\n');
+      m.team.memory.journalEdited('project', m.p.id, before, after);
+      m.db.update('projects', m.p.id, { memory: after });
+    };
+    // the owner withdraws the warehouse entry; the pass takes out the warehouse AND (wrongly) the Friday line, both
+    // citing the withdrawn warehouse entry, without `from`
+    withdraw('Твери');
+    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
+      topics: [{ slug: 'notes', text: '—' }],
+      changes: [
+        { kind: 'removed', topic: 'notes', before: 'Склад в Твери.', after: '', reason: 'запись снята', source_ref: `withdrawn:${input.withdrawn[0]!.hash}` },
+        { kind: 'removed', topic: 'notes', before: 'Выкладку делаем по пятницам.', after: '', reason: 'запись снята', source_ref: `withdrawn:${input.withdrawn[0]!.hash}` },
+      ],
+    }) }));
+    expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
+    // the owner puts the Friday line back ...
+    const friday = m.team.memory.changes('project', m.p.id).find((c) => c.before.includes('пятницам'))!;
+    m.team.memory.restoreChange(friday.id);
+    expect(m.team.memory.topics('project', m.p.id)[0]!.text).toContain('Выкладку делаем по пятницам.');
+    await new Promise((r) => setTimeout(r, 5));
+    // ... and later withdraws the Friday entry itself
+    withdraw('пятницам');
+    expect(m.team.memory.section('project', m.p.id).withdrawn).toHaveLength(1);
+    // a bare citation of the withdrawn entry does not say where the restored line came from: not enough to take it away
+    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
+      topics: [{ slug: 'notes', text: '—' }],
+      changes: [{ kind: 'removed', topic: 'notes', before: 'Выкладку делаем по пятницам.', after: '', reason: 'запись снята владельцем', source_ref: `withdrawn:${input.withdrawn[0]!.hash}` }],
+    }) }));
+    const bare = await m.comp.run('project', m.p.id, { trigger: 'now' });
+    expect(`${bare.status}: ${bare.reason ?? ''}`).toMatch(/^rejected: repeat_restored/);
+    // leaving the Friday line in place is rejected as withdrawn_ignored (the withdrawal is the owner's later word) ...
+    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input) }));
+    const keep = await m.comp.run('project', m.p.id, { trigger: 'now' });
+    expect(`${keep.status}: ${keep.reason ?? ''}`).toMatch(/^rejected: withdrawn_ignored/);
+    // ... and the pass that does what withdrawn_ignored asks for, naming the right source, passes: not stuck.
+    // (Run after the keep attempt: an accepted pass clears the withdrawn list, so nothing would be left to ignore.)
+    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
+      topics: [{ slug: 'notes', text: '—' }],
+      changes: [{ kind: 'removed', topic: 'notes', before: 'Выкладку делаем по пятницам.', after: '', reason: 'запись снята владельцем',
+        source_ref: `withdrawn:${input.withdrawn[0]!.hash}`, from: [input.withdrawn[0]!.hash] }],
+    }) }));
+    const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
+    expect(`${r.status}: ${r.reason ?? ''}`).toBe('live: ');
+  });
+});
