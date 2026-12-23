@@ -427,7 +427,9 @@ export interface MemoryVersion {
 }
 export interface MemoryChange {
   id: string; versionId: string; scope: MemoryScope; ownerId: string; kind: 'removed' | 'merged' | 'resolved' | 'disputed';
-  topic: string; before: string; after: string; reason: string; sourceRef: string | null; createdAt: string; restoredAt: string | null;
+  topic: string; before: string; after: string; reason: string; sourceRef: string | null;
+  /** The journal entries the removed text came from, when known: what ties a restore to a withdrawal. */
+  fromHashes: string[]; createdAt: string; restoredAt: string | null;
 }
 export interface MemorySettings {
   mode: 'compressed' | 'full'; compressAt: string; compressModel: string; tailMax: number; bodyMaxProject: number; bodyMaxAgent: number;

@@ -25,6 +25,8 @@ export const compressAnswer = z.object({
   changes: z.array(z.object({
     kind: z.enum(['removed', 'resolved']), topic: slug, before: z.string().trim().min(1).max(4000),
     after: z.string().max(4000), reason: z.string().trim().min(1).max(500), source_ref: sourceRef,
+    /** The entries the removed text came from (hashes of entries used in this topic before). */
+    from: z.array(hash).max(50).optional(),
   }).strict()).max(200),
   merges: z.array(z.object({ from: z.array(slug).min(1).max(10), to: slug, reason: z.string().trim().min(1).max(500) }).strict()).max(50),
   disputes: z.array(z.object({ topic: slug, question: line(300), a: version, b: version }).strict()).max(20),
@@ -55,7 +57,8 @@ export interface PassInput {
   /** Rules the owner took away: not to be proposed again. */
   rules_removed: string[];
   dispute_answers: { topic: string; choice: 'a' | 'b' | 'both'; note: string }[];
-  restored_changes: { kind: string; topic: string; before: string; after: string; restored_at: string }[];
+  /** `from`: the entries the restored text came from, as recorded when the pass removed it. */
+  restored_changes: { kind: string; topic: string; before: string; after: string; restored_at: string; from?: string[] }[];
   limits: { body_max: number; index_max: number };
   retry?: { body_chars: number; body_max: number };
 }
@@ -66,6 +69,8 @@ export interface ValidateCtx {
   current: MemoryTopic[];
   /** Hashes of the journal as it is now. */
   journalHashes: Set<string>;
+  /** What each entry went into, in the version the pass started from: the provenance of the topics' text. */
+  consumedBase?: Record<string, string>;
   /** Texts of the section's approved and proposed rules, normalized. */
   ruleTexts: Set<string>;
   /** Texts of the rules the owner took away, normalized: one proposed again is not a rule. */
@@ -79,7 +84,8 @@ export interface Accepted {
   /** What each input tail entry went into. */
   consumed: Record<string, string>;
   rulesNew: { text: string; sourceHash: string }[];
-  changes: CompressAnswer['changes'];
+  /** `from_hashes`: where the removed text came from: given by the model, or the only entry of the topic. */
+  changes: (CompressAnswer['changes'][number] & { from_hashes: string[] })[];
   merges: CompressAnswer['merges'];
   disputes: CompressAnswer['disputes'];
   ruleConflicts: CompressAnswer['rule_conflicts'];
@@ -92,23 +98,6 @@ export interface Accepted {
 export type Verdict = { ok: true; result: Accepted } | { ok: false; code: string; detail: string };
 
 const norm = (s: string) => s.replace(/\s+/g, ' ').trim().toLowerCase();
-/** The text of a journal entry without its `- YYYY-MM-DD [topic]: ` start. */
-const entryBody = (text: string) => text.replace(/^- \d{4}-\d{2}-\d{2}(?: \[[^\]\n]*\])?: /, '');
-/** Word stems of a text: the first five letters of each word of three letters or more (ё read as е). */
-const stems = (text: string) => new Set((text.toLowerCase().replace(/ё/g, 'е').match(/[\p{L}\p{N}]{3,}/gu) ?? []).map((w) => w.slice(0, 5)));
-/**
- * Whether a text of a topic came from a journal entry: one contains the other, or most word stems of the shorter one
- * are in the longer one. Topics retell entries in other words, so a plain substring is not enough.
- */
-export function cameFrom(topicText: string, entryText: string): boolean {
-  const a = norm(topicText); const b = norm(entryBody(entryText));
-  if (!a || !b) return false;
-  if (a.includes(b) || b.includes(a)) return true;
-  const x = stems(a); const y = stems(b);
-  if (!x.size || !y.size) return false;
-  let common = 0; for (const t of x) if (y.has(t)) common++;
-  return common / Math.min(x.size, y.size) >= 0.6;
-}
 const fail = (code: string, detail: string): Verdict => ({ ok: false, code, detail: detail.slice(0, 500) });
 
 /** Body characters of a set of topics: the text of the live topics shown in full. */
@@ -219,6 +208,15 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
   const hops = new Map(input.redirects.map((r) => [r.from, r.to]));
   /** A slug as it is now, after the merges that moved it. */
   const follow = (slug: string) => { let x = slug; for (let i = 0; i < 5 && hops.has(x); i++) x = hops.get(x)!; return x; };
+  // ---- where the removed text came from: entries used in that topic before; without it, the topic's only entry
+  const base = ctx.consumedBase ?? {};
+  const entriesOf = (topic: string) => Object.entries(base).filter(([h, to]) => follow(to) === topic && ctx.journalHashes.has(h) || follow(to) === topic && withdrawn.has(h)).map(([h]) => h);
+  const changes: Accepted['changes'] = [];
+  for (const c of a.changes) {
+    const own = entriesOf(c.topic);
+    if (c.from) for (const h of c.from) if (!own.includes(h)) return fail('change_from', `${c.topic}: запись ${h.slice(0, 12)} не попадала в эту тему`);
+    changes.push({ ...c, from_hashes: c.from ? [...new Set(c.from)] : own.length === 1 ? own : [] });
+  }
   // ---- what the owner put back is not taken away again without a newer refutation
   for (const r of input.restored_changes) {
     if (r.kind === 'merged') {
@@ -230,10 +228,10 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
       if (c.topic !== r.topic) continue;
       const x = norm(c.before); const y = norm(r.before);
       if (!x.includes(y) && !y.includes(x)) continue;
-      // taking out the entry the restored text came from is the owner's own word against that text, whenever he did
-      // it; a withdrawn entry the text did not come from refutes nothing (otherwise withdraw, then restore, deadlocks)
+      // the owner taking out, after the restore, the very entry the restored text came from (as recorded when the
+      // pass removed it) is his own newer word against it; any other withdrawn entry refutes nothing here
       const w = c.source_ref.startsWith('withdrawn:') ? withdrawn.get(c.source_ref.slice(10)) : undefined;
-      if (w && follow(w.to) === c.topic && cameFrom(r.before, w.text)) continue;
+      if (w && w.at && w.at >= r.restored_at && (r.from ?? []).includes(w.hash)) continue;
       const h = c.source_ref.startsWith('entry:') ? c.source_ref.slice(6) : null;
       const date = h && tailHashes.has(h) ? tailDate.get(h) : null;
       if (!date || date < r.restored_at.slice(0, 10)) return fail('repeat_restored', `${c.topic}: владелец вернул это ${r.restored_at.slice(0, 10)}, новой записи, которая это опровергает, нет`);
@@ -245,9 +243,9 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
     const s = follow(w.to);
     if (!live.has(s)) continue;
     if (deleted.has(s) || mergedFrom.has(s)) continue;
-    // the owner put back, after taking the entry out, the very text that came from it: his later word keeps it.
-    // Only a removal or resolution whose text overlaps the entry's counts; a merge or another fact of the topic does not
-    if (w.at && input.restored_changes.some((r) => r.topic === s && r.kind !== 'merged' && r.restored_at >= w.at! && cameFrom(r.before, w.text))) continue;
+    // the owner put back, after taking the entry out, the text that came from that entry (by the provenance recorded
+    // with the change): his later word keeps it. A merge, or text that came from other entries, does not count
+    if (w.at && input.restored_changes.some((r) => r.topic === s && r.kind !== 'merged' && r.restored_at >= w.at! && (r.from ?? []).includes(w.hash))) continue;
     if (!a.changes.some((c) => c.source_ref === `withdrawn:${w.hash}`)) return fail('withdrawn_ignored', `${s}: не убрано то, что пришло из снятой записи «${w.text.slice(0, 80)}»`);
   }
   // ---- disputes and the owner's answers
@@ -278,7 +276,7 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
   return {
     ok: true,
     result: {
-      topics: result, consumed, rulesNew, changes: a.changes, merges: a.merges, disputes: a.disputes, ruleConflicts: a.rule_conflicts,
+      topics: result, consumed, rulesNew, changes, merges: a.merges, disputes: a.disputes, ruleConflicts: a.rule_conflicts,
       deleted: [...deleted], bodyChars: bodyChars(result), indexCount: result.filter((t) => !t.redirectTo && t.place === 'index').length,
     },
   };

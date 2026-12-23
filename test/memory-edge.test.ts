@@ -301,4 +301,36 @@ describe('memory compression: edge cases', () => {
     expect(`${r.status}: ${r.reason ?? ''}`).toMatch(/^rejected: repeat_restored/);
     expect(m.team.memory.topics('project', m.p.id)[0]!.text).toContain('Выкладка по пятницам.');
   });
+  it('a withdrawn entry of the same topic that only shares words with a restored line does not let the pass take that line away', async () => {
+    const m = memTeam();
+    m.note('Склад в Твери закрыт по понедельникам.');
+    m.note('Склад в Твери закрыт по субботам.');
+    await goLive(m);
+    m.note('Склад в Твери теперь работает по понедельникам.');
+    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
+      topics: [{ slug: 'notes', text: 'Склад в Твери закрыт по субботам.\nСклад в Твери теперь работает по понедельникам.' }],
+      changes: [{ kind: 'removed', topic: 'notes', before: 'Склад в Твери закрыт по понедельникам.', after: '', reason: 'сменилось', source_ref: `entry:${input.tail[0]!.hash}` }],
+    }) }));
+    expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
+    // the owner takes the Saturday entry out of the journal ...
+    const before = m.project().memory;
+    const after = before.split('\n').filter((l) => !l.includes('субботам')).join('\n');
+    m.team.memory.journalEdited('project', m.p.id, before, after);
+    m.db.update('projects', m.p.id, { memory: after });
+    await new Promise((r) => setTimeout(r, 5));
+    // ... and puts back the Monday line: a different fact that merely shares most words with the Saturday one
+    m.team.memory.restoreChange(m.team.memory.changes('project', m.p.id)[0]!.id);
+    expect(m.team.memory.topics('project', m.p.id)[0]!.text).toContain('закрыт по понедельникам.');
+    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
+      topics: [{ slug: 'notes', text: 'Склад в Твери теперь работает по понедельникам.' }],
+      changes: [
+        { kind: 'removed', topic: 'notes', before: 'Склад в Твери закрыт по субботам.', after: '', reason: 'запись снята', source_ref: `withdrawn:${input.withdrawn[0]!.hash}` },
+        { kind: 'removed', topic: 'notes', before: 'Склад в Твери закрыт по понедельникам.', after: '', reason: 'запись снята', source_ref: `withdrawn:${input.withdrawn[0]!.hash}` },
+      ],
+    }) }));
+    const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
+    // taking out the Saturday entry refutes nothing about Mondays: the owner's restore must hold
+    expect(`${r.status}: ${r.reason ?? ''}`).toMatch(/^rejected: repeat_restored/);
+    expect(m.team.memory.topics('project', m.p.id)[0]!.text).toContain('закрыт по понедельникам.');
+  });
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cameFrom, compressAnswer, validate, type PassInput, type ValidateCtx } from '../src/memory/schema.js';
+import { compressAnswer, validate, type PassInput, type ValidateCtx } from '../src/memory/schema.js';
 import type { MemoryTopic } from '../src/types.js';
 import { plainAnswer } from './fakes.js';
 import { memTeam, goLive } from './memory-fixture.js';
@@ -172,11 +172,19 @@ describe('memory pass answer: checks in code', () => {
     expect(v.ok && v.result.topics.find((t) => t.slug === 'ids')!.disputed).toBeNull();
   });
 
-  it('cameFrom ties a topic text to the journal entry it retells, and not to an unrelated one', () => {
-    expect(cameFrom('Выкладка по пятницам.', '- 2026-03-02 [выкладка]: Выкладка по пятницам.')).toBe(true);
-    expect(cameFrom('Выкладку делаем по пятницам.', '- 2026-03-02: Выкладка по пятницам.')).toBe(true);
-    expect(cameFrom('Выкладка по пятницам.', '- 2026-03-02: Склад в Твери.')).toBe(false);
-    expect(cameFrom('', '- 2026-03-02: Склад в Твери.')).toBe(false);
+  it('a change records where the removed text came from: the entries named by the model, or the topic\'s only entry', () => {
+    // deploy holds entries H(3) and H(4), ids only H(6); the provenance is the version the pass started from
+    const withBase = (c: ValidateCtx) => ({ ...c, consumedBase: { [H(3)]: 'deploy', [H(4)]: 'deploy', [H(6)]: 'old' }, journalHashes: new Set([...c.journalHashes, H(4), H(6)]) });
+    const v = validate(mut((a) => { a.changes[0].from = [H(3)]; }), withBase(ctxOf()));
+    expect(v.ok && v.result.changes[0]!.from_hashes).toEqual([H(3)]);
+    // without `from`, two entries in the topic: unknown, not guessed
+    const unknown = validate(good(), withBase(ctxOf()));
+    expect(unknown.ok && unknown.result.changes[0]!.from_hashes).toEqual([]);
+    // the only entry of a topic (through the redirect old → ids) is taken as the source
+    const only = validate(mut((a) => { a.changes = [{ kind: 'removed', topic: 'ids', before: 'UUID v7.', after: 'UUID v4.', reason: 'сменилось', source_ref: `entry:${H(1)}` }]; a.topics[1] = { slug: 'ids', text: 'UUID v4.' }; }), withBase(ctxOf()));
+    expect(only.ok && only.result.changes[0]!.from_hashes).toEqual([H(6)]);
+    // an entry that never went into that topic cannot be named
+    expect(code(mut((a) => { a.changes[0].from = [H(6)]; }), withBase(ctxOf()))).toBe('change_from');
   });
 
   it('the JSON schema the model is held to is the zod schema', () => {

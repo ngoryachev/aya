@@ -351,7 +351,7 @@ const MIGRATIONS: string[] = [
   CREATE TABLE memory_changes (
     id TEXT PRIMARY KEY, version_id TEXT NOT NULL, scope TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL,
     topic TEXT NOT NULL, before TEXT NOT NULL DEFAULT '', after TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
-    source_ref TEXT, created_at TEXT NOT NULL, restored_at TEXT);
+    source_ref TEXT, from_hashes TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, restored_at TEXT);
   CREATE INDEX memory_changes_section ON memory_changes(scope, owner_id, created_at);
   CREATE INDEX memory_changes_version ON memory_changes(version_id);
   CREATE VIRTUAL TABLE memory_fts USING fts5(
@@ -372,7 +372,7 @@ const JSON_COLS: Record<string, string[]> = {
   messages: ['violations', 'action', 'attachment'], checkpoints: ['payload', 'allowed', 'response'],
   packages: ['task_ids'], wakeups: ['payload'], tracker_issues: ['comments'], events: ['payload'], schedules: ['days', 'sources'], goals: ['layout'], watch_state: ['state'],
   guard_checks: ['parts'],
-  memory_sections: ['withdrawn'], memory_topics: ['disputed'], memory_versions: ['snapshot', 'consumed', 'notes'],
+  memory_sections: ['withdrawn'], memory_topics: ['disputed'], memory_versions: ['snapshot', 'consumed', 'notes'], memory_changes: ['from_hashes'],
 };
 const BOOL_COLS: Record<string, string[]> = {
   personas: ['substitute_on', 'is_owner', 'handoff'], projects: ['isolated', 'watch_owner_slack'], tasks: ['taken_over', 'stale_base', 'merged'],

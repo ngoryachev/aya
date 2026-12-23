@@ -192,7 +192,7 @@ export class MemoryCompressor {
       rules_removed: this.store.rules(scope, id, ['removed']).slice(-50).map((r) => r.text),
       dispute_answers: live.filter((t) => t.disputed?.answer).map((t) => ({ topic: t.slug, choice: t.disputed!.answer!.choice, note: t.disputed!.answer!.note })),
       restored_changes: this.db.all<MemoryChange>('memory_changes', 'scope = ? AND owner_id = ? AND restored_at IS NOT NULL ORDER BY restored_at DESC LIMIT 50', scope, id)
-        .map((c) => ({ kind: c.kind, topic: c.topic, before: c.kind === 'merged' ? '' : c.before, after: c.after, restored_at: c.restoredAt! })),
+        .map((c) => ({ kind: c.kind, topic: c.topic, before: c.kind === 'merged' ? '' : c.before, after: c.after, restored_at: c.restoredAt!, from: c.fromHashes ?? [] })),
       limits: { body_max: scope === 'project' ? s.bodyMaxProject : s.bodyMaxAgent, index_max: s.indexMax },
     };
   }
@@ -227,7 +227,7 @@ export class MemoryCompressor {
     const norm = (t: string) => t.replace(/\s+/g, ' ').trim().toLowerCase();
     const ruleTexts = new Set(store.rules(scope, id, ['proposed', 'approved']).map((r) => norm(r.text)));
     const removedRuleTexts = new Set(store.rules(scope, id, ['removed']).map((r) => norm(r.text)));
-    const ctx = () => ({ input, current: base?.snapshot.topics ?? [], journalHashes: new Set(entries(store.journal(scope, id)).map((e) => e.hash)), ruleTexts, removedRuleTexts, now: this.iso() });
+    const ctx = () => ({ input, current: base?.snapshot.topics ?? [], consumedBase: base?.consumed ?? {}, journalHashes: new Set(entries(store.journal(scope, id)).map((e) => e.hash)), ruleTexts, removedRuleTexts, now: this.iso() });
     const system = this.system();
     let cost = 0; const notes: string[] = [];
 
@@ -297,8 +297,8 @@ export class MemoryCompressor {
       db.insert('memory_versions', v);
       for (const rule of r.rulesNew) db.insert('memory_rules', { id: newId('mr'), scope, ownerId: id, text: rule.text, status: firstPass ? 'proposed' : 'approved', sourceHash: rule.sourceHash, origin: 'model', replaces: null, versionId: v.id, createdAt: at, decidedAt: firstPass ? null : at } satisfies MemoryRule);
       for (const rc of r.ruleConflicts) db.insert('memory_rules', { id: newId('mr'), scope, ownerId: id, text: rc.new_text, status: 'proposed', sourceHash: rc.source_ref.startsWith('entry:') ? rc.source_ref.slice(6) : null, origin: 'model', replaces: rc.rule_id, versionId: v.id, createdAt: at, decidedAt: null } satisfies MemoryRule);
-      const change = (c: Omit<MemoryChange, 'id' | 'versionId' | 'scope' | 'ownerId' | 'createdAt' | 'restoredAt'>) => db.insert('memory_changes', { id: newId('mc'), versionId: v.id, scope, ownerId: id, ...c, createdAt: at, restoredAt: null } satisfies MemoryChange);
-      for (const c of r.changes) change({ kind: c.kind, topic: c.topic, before: c.before, after: c.after, reason: c.reason, sourceRef: c.source_ref });
+      const change = (c: Omit<MemoryChange, 'id' | 'versionId' | 'scope' | 'ownerId' | 'createdAt' | 'restoredAt' | 'fromHashes'> & { fromHashes?: string[] }) => db.insert('memory_changes', { id: newId('mc'), versionId: v.id, scope, ownerId: id, ...c, fromHashes: c.fromHashes ?? [], createdAt: at, restoredAt: null } satisfies MemoryChange);
+      for (const c of r.changes) change({ kind: c.kind, topic: c.topic, before: c.before, after: c.after, reason: c.reason, sourceRef: c.source_ref, fromHashes: c.from_hashes });
       for (const m of r.merges) for (const f of m.from) { const old = before.get(f); change({ kind: 'merged', topic: f, before: JSON.stringify(old ? { ...old, redirectTo: null } : { slug: f }), after: m.to, reason: m.reason, sourceRef: `topic:${m.to}` }); }
       for (const d of r.disputes) change({ kind: 'disputed', topic: d.topic, before: d.a.text, after: d.b.text, reason: d.question, sourceRef: d.a.source_ref });
       if (!firstPass) store.writeTopics(scope, id, r.topics);
