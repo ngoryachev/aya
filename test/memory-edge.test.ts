@@ -690,3 +690,64 @@ describe('memory compression: edge cases (restore after the withdrawal, provenan
     expect(m.team.memory.topics('project', m.p.id)[0]!.text).toContain('Выкладку делаем по пятницам.');
   });
 });
+
+describe('memory compression: edge cases (bare withdrawn citation, provenance taken from the restored change)', () => {
+  // A change citing `withdrawn:X` without `from` on a topic of several entries is accepted when the owner restored that
+  // text earlier and the provenance recorded with the restore names X. The time order still decides: a withdrawal after
+  // the restore removes the line, a withdrawal before it keeps the line.
+  const setup = async () => {
+    const m = memTeam();
+    m.note('Выкладка по пятницам.');
+    m.note('Склад в Твери.');
+    await goLive(m, 'project', m.p.id, (input) => ({ ...plainAnswer(input),
+      topics: [{ slug: 'notes', title: 'Заметки', summary: 'Разное', place: 'body', text: 'Склад в Твери.\nВыкладку делаем по пятницам.' }] }));
+    const withdraw = (part: string) => {
+      const before = m.project().memory;
+      const after = before.split('\n').filter((l) => !l.includes(part)).join('\n');
+      m.team.memory.journalEdited('project', m.p.id, before, after);
+      m.db.update('projects', m.p.id, { memory: after });
+    };
+    // the Friday line is resolved by the model (recorded provenance: the Friday entry), then restored by the owner
+    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
+      topics: [{ slug: 'notes', text: 'Склад в Твери.' }],
+      changes: [{ kind: 'removed', topic: 'notes', before: 'Выкладку делаем по пятницам.', after: '', reason: 'устарело', source_ref: 'topic:notes',
+        from: fromOf(input, 'пятницам') }],
+    }) }));
+    expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
+    const friday = m.team.memory.changes('project', m.p.id).find((c) => c.before.includes('пятницам'))!;
+    expect(friday.fromHashes).toHaveLength(1);
+    return { m, withdraw, friday };
+  };
+  const bareRemoval = (input: PassInput) => ({ output: plainAnswer(input, {
+    topics: [{ slug: 'notes', text: 'Склад в Твери.' }],
+    changes: [{ kind: 'removed', topic: 'notes', before: 'Выкладку делаем по пятницам.', after: '', reason: 'запись снята владельцем',
+      source_ref: `withdrawn:${input.withdrawn[0]!.hash}` }],
+  }) });
+
+  it('restore, then withdraw: a bare citation of the withdrawn entry removes the line', async () => {
+    const { m, withdraw, friday } = await setup();
+    m.team.memory.restoreChange(friday.id);
+    await new Promise((r) => setTimeout(r, 5));
+    withdraw('пятницам');
+    m.model.answers.push(bareRemoval);
+    const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
+    expect(`${r.status}: ${r.reason ?? ''}`).toBe('live: ');
+    expect(m.team.memory.topics('project', m.p.id)[0]!.text).not.toContain('пятницам');
+    const again = m.team.memory.changes('project', m.p.id).filter((c) => c.before.includes('пятницам'));
+    expect(again.some((c) => c.id !== friday.id && c.fromHashes.length === 1)).toBe(true);
+  });
+
+  it('withdraw, then restore: a bare citation is rejected and keeping the line passes', async () => {
+    const { m, withdraw, friday } = await setup();
+    withdraw('пятницам');
+    await new Promise((r) => setTimeout(r, 5));
+    m.team.memory.restoreChange(friday.id);
+    m.model.answers.push(bareRemoval);
+    const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
+    expect(`${r.status}: ${r.reason ?? ''}`).toMatch(/^rejected: repeat_restored/);
+    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input) }));
+    const keep = await m.comp.run('project', m.p.id, { trigger: 'now' });
+    expect(`${keep.status}: ${keep.reason ?? ''}`).toBe('live: ');
+    expect(m.team.memory.topics('project', m.p.id)[0]!.text).toContain('Выкладку делаем по пятницам.');
+  });
+});
