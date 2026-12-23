@@ -423,3 +423,52 @@ describe('memory compression: edge cases (retold topics)', () => {
     });
   }
 });
+
+describe('memory compression: edge cases (a line built from two entries)', () => {
+  // A coherent topic line often joins two facts of one topic. The removal guess then picks the entry with more shared
+  // words, which may not be the one the owner later withdraws; the restore must still not deadlock the passes.
+  for (const order of ['withdraw-then-restore', 'restore-then-withdraw'] as const) {
+    it(`a line joining two entries: ${order} of one of them does not deadlock the passes`, async () => {
+      const m = memTeam();
+      m.note('Релизы выкладываем по пятницам после обеда.');
+      m.note('Релизы выкладываем через GitHub Actions.');
+      const line = 'Релизы по пятницам через GitHub Actions.';
+      await goLive(m, 'project', m.p.id, (input) => ({ ...plainAnswer(input),
+        topics: [{ slug: 'notes', title: 'Релизы', summary: 'Как выкладываем', place: 'body', text: line }] }));
+      expect(m.team.memory.topics('project', m.p.id)[0]!.text).toBe(line);
+      m.note('Релизы теперь по вторникам.');
+      m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
+        topics: [{ slug: 'notes', text: 'Релизы по вторникам через GitHub Actions.' }],
+        changes: [{ kind: 'removed', topic: 'notes', before: line, after: 'Релизы по вторникам через GitHub Actions.', reason: 'сменился день', source_ref: `entry:${input.tail[0]!.hash}` }],
+      }) }));
+      expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
+      const withdraw = () => {
+        const before = m.project().memory;
+        const after = before.split('\n').filter((l) => !l.includes('пятницам')).join('\n');
+        m.team.memory.journalEdited('project', m.p.id, before, after);
+        m.db.update('projects', m.p.id, { memory: after });
+        expect(m.team.memory.section('project', m.p.id).withdrawn).toHaveLength(1);
+      };
+      const restore = () => m.team.memory.restoreChange(m.team.memory.changes('project', m.p.id)[0]!.id);
+      if (order === 'withdraw-then-restore') { withdraw(); await new Promise((r) => setTimeout(r, 5)); restore(); }
+      else { restore(); await new Promise((r) => setTimeout(r, 5)); withdraw(); }
+      const now = m.team.memory.topics('project', m.p.id)[0]!.text;
+      expect(now).toContain(line);
+      const tries: ((input: PassInput) => unknown)[] = [
+        // drop what the withdrawn entry gave, keep the rest of the line
+        (input) => plainAnswer(input, { topics: [{ slug: 'notes', text: now.replace(line, 'Релизы через GitHub Actions.') }],
+          changes: [{ kind: 'removed', topic: 'notes', before: line, after: 'Релизы через GitHub Actions.', reason: 'запись снята', source_ref: `withdrawn:${input.withdrawn[0]!.hash}` }] }),
+        // keep the restored line as it is
+        (input) => plainAnswer(input),
+      ];
+      const results: string[] = [];
+      for (const t of tries) {
+        m.model.answers.push((input: PassInput) => ({ output: t(input) }));
+        const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
+        results.push(`${r.status}: ${r.reason ?? ''}`);
+        if (r.status === 'live') break;
+      }
+      expect(results.some((x) => x.startsWith('live')), results.join('\n')).toBe(true);
+    });
+  }
+});

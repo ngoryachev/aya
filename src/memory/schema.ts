@@ -109,6 +109,17 @@ const norm = (s: string) => s.replace(/\s+/g, ' ').trim().toLowerCase();
 const stems = (text: string) => new Set((text.toLowerCase().replace(/ё/g, 'е').match(/[\p{L}\p{N}]{3,}/gu) ?? []).map((w) => w.slice(0, 5)));
 const entryBody = (text: string) => text.replace(/^- \d{4}-\d{2}-\d{2}(?: \[[^\]\n]*\])?: /, '');
 /**
+ * Which of a topic's entries a removed text came from, when the model did not say: every entry that put into it
+ * something of its own, i.e. the text has a word stem found in that entry and in no other entry of the topic. Words the
+ * topic's facts share (its subject) prove nothing; a line joining two facts names both entries. Recorded once, when
+ * the pass removes the text; nothing found records nothing.
+ */
+export function sourcesOf(removed: string, candidates: { hash: string; text: string }[]): string[] {
+  const line = stems(removed); if (!line.size) return [];
+  const sets = candidates.map((c) => ({ hash: c.hash, s: stems(entryBody(c.text)) }));
+  return sets.filter((c) => [...c.s].some((t) => line.has(t) && !sets.some((o) => o !== c && o.s.has(t)))).map((c) => c.hash);
+}
+/**
  * Which of a topic's entries a removed text came from, when the model did not say: the entry that shares the most
  * word stems with it, only if it shares at least half of the text's stems and clearly more than any other entry of the
  * topic. Facts of one topic share their subject words, so the decision is relative to the topic's other entries; a tie
@@ -244,7 +255,7 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
   for (const c of a.changes) {
     const own = entriesOf(c.topic);
     if (c.from) for (const h of c.from) if (!own.includes(h)) return fail('change_from', `${c.topic}: запись ${h.slice(0, 12)} не попадала в эту тему`);
-    const guess = () => likelySource(c.before, own.filter((h) => ctx.entryTexts?.has(h)).map((h) => ({ hash: h, text: ctx.entryTexts!.get(h)! })));
+    const guess = () => sourcesOf(c.before, own.filter((h) => ctx.entryTexts?.has(h)).map((h) => ({ hash: h, text: ctx.entryTexts!.get(h)! })));
     changes.push({ ...c, from_hashes: c.from ? [...new Set(c.from)] : own.length === 1 ? own : guess() });
   }
   // ---- what the owner put back is not taken away again without a newer refutation

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { compressAnswer, likelySource, restoredFrom, validate, type PassInput, type ValidateCtx } from '../src/memory/schema.js';
+import { compressAnswer, restoredFrom, sourcesOf, validate, type PassInput, type ValidateCtx } from '../src/memory/schema.js';
 import type { MemoryTopic } from '../src/types.js';
 import { plainAnswer } from './fakes.js';
 import { memTeam, goLive } from './memory-fixture.js';
@@ -196,15 +196,17 @@ describe('memory pass answer: checks in code', () => {
     expect(restoredFrom({ before: 'Выкладку делаем по пятницам.' }, fri)).toBe(false);   // a retelling needs recorded provenance
   });
 
-  it('likelySource picks the entry of the topic a removed line clearly came from, and nothing on a tie or a weak match', () => {
+  it('sourcesOf names every entry of the topic that put something of its own into a removed line', () => {
     const e = (n: number, text: string) => ({ hash: H(n), text: `- 2026-03-02: ${text}` });
     // a retelling goes to the entry it retells, not to the other fact of the topic
-    expect(likelySource('Выкладка по пятницам.', [e(1, 'Релизы выкладываем по пятницам после обеда.'), e(2, 'Склад находится в Твери.')])).toEqual([H(1)]);
-    // facts sharing their subject words: the distinctive word decides
-    expect(likelySource('Склад в Твери закрыт по понедельникам.', [e(3, 'Склад в Твери закрыт по субботам.'), e(4, 'Склад в Твери закрыт по понедельникам.')])).toEqual([H(4)]);
-    // a tie (the negation is too short to count) or a weak match records nothing
-    expect(likelySource('Выкладка по пятницам не разрешена.', [e(5, 'Выкладка по пятницам разрешена.'), e(6, 'Выкладка по пятницам не разрешена.')])).toEqual([]);
-    expect(likelySource('Чайники только белые.', [e(7, 'Склад находится в Твери.'), e(8, 'Релизы по средам.')])).toEqual([]);
+    expect(sourcesOf('Выкладка по пятницам.', [e(1, 'Релизы выкладываем по пятницам после обеда.'), e(2, 'Склад находится в Твери.')])).toEqual([H(1)]);
+    // facts sharing their subject words: only the distinctive word counts
+    expect(sourcesOf('Склад в Твери закрыт по понедельникам.', [e(3, 'Склад в Твери закрыт по субботам.'), e(4, 'Склад в Твери закрыт по понедельникам.')])).toEqual([H(4)]);
+    // a line joining two facts came from both entries
+    expect(sourcesOf('Релизы по пятницам через GitHub Actions.', [e(5, 'Релизы выкладываем по пятницам после обеда.'), e(6, 'Релизы выкладываем через GitHub Actions.')])).toEqual([H(5), H(6)]);
+    // nothing distinctive (the negation is too short to count), or nothing in common: nothing recorded
+    expect(sourcesOf('Выкладка по пятницам не разрешена.', [e(7, 'Выкладка по пятницам разрешена.'), e(8, 'Выкладка по пятницам не разрешена.')])).toEqual([]);
+    expect(sourcesOf('Чайники только белые.', [e(9, 'Склад находится в Твери.'), e(10, 'Релизы по средам.')])).toEqual([]);
   });
 
   it('the JSON schema the model is held to is the zod schema', () => {
