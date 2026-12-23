@@ -83,7 +83,7 @@ export class GuardCards {
     const final = finalVerdict(db, req.guardRowId) ?? parser;
     const modelClass = typeof ctx.modelClass === 'string' ? ctx.modelClass as ClassId : null;
     const snapshot = {
-      checkId: parser.id, command: parser.command, class: final.class, parserClass: parser.class, modelClass, classBy: final.source,
+      checkId: parser.id, command: parser.command, class: final.class, parserClass: parser.class, modelClass, classBy: (final.source === 'model' ? 'model' : 'parser') as GuardCardRow['classBy'],
       parts: final.parts ?? [], description: typeof ctx.description === 'string' ? ctx.description : null,
       hosts: Array.isArray(ctx.hosts) ? (ctx.hosts as unknown[]).filter((h): h is string => typeof h === 'string') : [],
       repo: typeof ctx.repo === 'string' ? ctx.repo : null,
@@ -138,12 +138,12 @@ export class GuardCards {
     const text = comment?.trim() || null;
     let status: CardStatus;
     this.team.db.tx(() => {
-      if (action === 'once') { this.team.guardGrants.issue(card, 'once'); status = 'once'; }
-      else if (action === 'task') { this.team.guardGrants.issue(card, 'task'); status = 'task'; }
+      if (action === 'once') { this.team.guardGrantStore.issue(card, 'once'); status = 'once'; }
+      else if (action === 'task') { this.team.guardGrantStore.issue(card, 'task'); status = 'task'; }
       else if (action === 'always') {
         this.team.guardTable.setAllowAlways(card.class, true);
         // the repeat passes even where a project's own level keeps the class at 1
-        this.team.guardGrants.issue(card, 'once'); status = 'always';
+        this.team.guardGrantStore.issue(card, 'once'); status = 'always';
       } else status = 'rejected';
       this.team.db.update('guard_cards', card.id, { status, comment: action === 'reject' ? (text ?? 'Владелец отклонил без комментария.') : text, resolvedAt: now(), resolvedBy: 'owner' });
     });
@@ -185,13 +185,13 @@ export class GuardCards {
 }
 
 /**
- * The owner's card as the answer to a stopped call: shell commands open a guard card; every other kind of call
- * (outside calls, people) goes on to `fallback` (part 5's `approvalsAsk`).
+ * The owner's card as the answer to a stopped shell command: `Team.ownerAsks.shell`. Other kinds of call have their
+ * own ask (an outside call: part 5's `approvalsAsk`).
  */
-export function guardOwnerAsk(team: Team, fallback: OwnerAsk): OwnerAsk {
+export function guardShellAsk(team: Team): OwnerAsk {
   return {
     async ask(ctx, req) {
-      if (ctx.call.kind !== 'shell') return fallback.ask(ctx, req);
+      if (ctx.call.kind !== 'shell') throw new TeamError(`карточка связиста только для команд shell, не для «${ctx.call.kind}»`);
       return { requestId: team.guardCards.open(ctx, req).id };
     },
   };

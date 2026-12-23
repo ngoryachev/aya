@@ -39,11 +39,15 @@ export type GuardDecisionValue = 'shadow' | 'pending' | GuardAction | 'passed_on
  */
 export interface GuardCheckRow {
   id: string; at: string; toolUseId: string | null; command: string; class: ClassId; parts: Part[];
-  source: 'parser' | 'model'; checkId: string | null; decision: GuardDecisionValue; mode: GuardMode;
+  source: 'parser' | 'model' | 'hand'; checkId: string | null; decision: GuardDecisionValue; mode: GuardMode;
   agentId: string; role: string; projectId: string; taskId: string | null;
   why: string | null; parserVersion: string; classesVersion: number;
   level: Level; sample: boolean; reviewedBy?: string | null; reviewedAt?: string | null;
+  /** Hand rows only (source 'hand'): the connector server and tool, what came of the call, the masked error, the approval's message. */
+  server?: string | null; tool?: string | null; outcome?: HandOutcome | null; error?: string | null; requestId?: string | null;
 }
+/** What came of a hand call, as its log row says. */
+export type HandOutcome = 'ok' | 'error' | 'pending' | 'refused' | 'hand_off';
 
 /** What a turn hands the hook: who runs the commands, where, what to mask, and where the rows go. */
 export interface GuardRunCtx {
@@ -177,8 +181,8 @@ const gated = (ctx: GuardRunCtx): ctx is GuardRunCtx & Required<Pick<GuardRunCtx
   ctx.mode === 'table' && !!ctx.decideDeps && !!ctx.ownerAsk && !!ctx.setDecision && !!ctx.final;
 
 /**
- * The SDK's `PreToolUse` callback for `Bash`. Writes the row; in `current` (or without what the decision needs) lets
- * the call go on as it is; in `table` decides by the final class and stops a level-1 command that no grant covers.
+ * The SDK's `PreToolUse` callback for `Bash`. Writes the row; in `current` lets the call go on as it is; in `table`
+ * without what the decision needs refuses it (a wiring fault, never a silent shadow); otherwise in `table` decides by the final class and stops a level-1 command that no grant covers.
  */
 export function guardHook(ctx: GuardRunCtx): HookCallback {
   return async (input, toolUseID, opts) => {
@@ -193,7 +197,8 @@ export function guardHook(ctx: GuardRunCtx): HookCallback {
       const hosts: HostProvider = { ...ctx.hosts, place: (h) => { seen.add(normalizeHost(h)); return ctx.hosts.place(h); } };
       const run = { ...ctx, hosts };
       const { row, verdict, levels, compare } = await check(command, run, i.tool_use_id ?? toolUseID ?? null);
-      if (gate) row.decision = 'pending';
+      // `table` without what the decision needs (a wiring fault): the command does not run, never a silent shadow
+      if (gate) row.decision = 'pending'; else if (ctx.mode === 'table') row.decision = 'refuse';
       ctx.record(row);
       checkId = row.id;
       const model = ctx.model;
@@ -206,13 +211,18 @@ export function guardHook(ctx: GuardRunCtx): HookCallback {
         // written so far and the model's row is added later, as in `current`
         if (ctx.mode === 'table') await untilAborted(step, opts?.signal);
       }
-      if (!gate) return { continue: true };
+      if (!gate) {
+        if (ctx.mode !== 'table') return { continue: true };
+        console.warn('[aya] guard: table mode without the decision deps, command refused');
+        return deny(GUARD_ERROR);
+      }
       const description = typeof ti?.description === 'string' && ti.description.trim() ? mask(ti.description.trim(), ctx.secrets) : null;
       return await decideShell(ctx, row, command, { description, hosts: [...seen].map((h) => mask(h, ctx.secrets)), levels });
     } catch (e) {
       console.warn(`[aya] guard ${gate ? 'decision' : 'log'} failed: ${e instanceof Error ? e.message : String(e)}`);
       // in `table` a command the guard could not decide on does not run
       if (gate) { if (checkId) { try { ctx.setDecision(checkId, 'refuse'); } catch { /* stays pending */ } } return deny(GUARD_ERROR); }
+      if (ctx.mode === 'table') return deny(GUARD_ERROR);
     }
     return { continue: true };
   };

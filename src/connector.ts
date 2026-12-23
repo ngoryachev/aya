@@ -9,9 +9,9 @@ import type { CanUseTool, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
  *  - reading: read tools only, and the caller gets the raw tool output, not the model's retelling;
  *  - sending: one tool, and the call runs only if the address and the text equal the approved ones to the character.
  */
-const SERVER = 'claude.ai Slack';
-const SLACK = 'mcp__claude_ai_Slack__';
-const READ = ['read_channel', 'read_thread', 'read_canvas', 'read_file', 'read_user_profile', 'search_channels', 'search_public', 'search_public_and_private', 'search_users', 'get_reactions', 'list_channel_members', 'list_user_channels', 'read_list', 'read_list_comments', 'search_emojis'].map((t) => `${SLACK}slack_${t}`);
+export const SERVER = 'claude.ai Slack';
+export const SLACK = 'mcp__claude_ai_Slack__';
+export const READ = ['read_channel', 'read_thread', 'read_canvas', 'read_file', 'read_user_profile', 'search_channels', 'search_public', 'search_public_and_private', 'search_users', 'get_reactions', 'list_channel_members', 'list_user_channels', 'read_list', 'read_list_comments', 'search_emojis'].map((t) => `${SLACK}slack_${t}`);
 const SEND = `${SLACK}slack_send_message`;
 const WRITE = ['send_message', 'send_message_draft', 'schedule_message', 'add_reaction', 'create_canvas', 'create_conversation', 'create_list', 'update_canvas', 'update_list', 'update_list_record', 'update_list_comment', 'add_list_record', 'add_list_comment', 'complete_file_upload', 'get_file_upload_url'].map((t) => `${SLACK}slack_${t}`);
 const OTHER_CONNECTORS = ['Gmail', 'Google_Drive', 'Google_Calendar', 'Google_Docs', 'Google_Sheets', 'Claude_Docs', 'Sentry'].map((n) => `mcp__claude_ai_${n}`);
@@ -35,7 +35,7 @@ export function cleanEnv(): Record<string, string | undefined> {
 const userMessage = (text: string): SDKUserMessage => ({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null } as SDKUserMessage);
 const joined = (content: unknown): string => typeof content === 'string' ? content : Array.isArray(content) ? content.map((b) => (b && typeof b === 'object' && 'text' in b ? String((b as { text: unknown }).text) : JSON.stringify(b))).join('\n') : JSON.stringify(content ?? '');
 /** The connector wraps its answer in JSON with escaped non-ASCII: unwrap it, so the reader gets plain text. */
-const flat = (content: unknown): string => {
+export const flat = (content: unknown): string => {
   const s = joined(content);
   try {
     const v: unknown = JSON.parse(s);
@@ -100,13 +100,13 @@ async function session(o: SessionOpts): Promise<{ calls: OutsideCall[]; error?: 
   return { calls, error: failure };
 }
 
-const MAX_READ_CHARS = 60_000;
+export const MAX_READ_CHARS = 60_000;
 
 /** A Slack address the connector can post to: a user, a channel or a conversation id. */
-const SLACK_ID = /^[UWCDG][A-Z0-9]{6,}$/;
+export const SLACK_ID = /^[UWCDG][A-Z0-9]{6,}$/;
 /** A thread is known to the gateway as `<conversation id>:<ts of its first message>`: both are needed to read it or to reply in it. */
-const threadKey = (conversation: string, ts: string) => `${conversation}:${ts}`;
-const splitThread = (threadId: string): { conversation: string; ts: string } | null => { const m = /^([CDG][A-Z0-9]+):(\d+\.\d+)$/.exec(threadId); return m ? { conversation: m[1]!, ts: m[2]! } : null; };
+export const threadKey = (conversation: string, ts: string) => `${conversation}:${ts}`;
+export const splitThread = (threadId: string): { conversation: string; ts: string } | null => { const m = /^([CDG][A-Z0-9]+):(\d+\.\d+)$/.exec(threadId); return m ? { conversation: m[1]!, ts: m[2]! } : null; };
 
 /** Messages of a thread as the connector prints them: a header per message, the text as quoted lines. */
 export function parseThread(output: string): { ts: string; author: string; authorId: string; text: string }[] {
@@ -203,7 +203,7 @@ export function pickSentFile(items: { ts: string; text: string }[], text: string
   return items.filter((m) => Number(m.ts) > Number(after) && m.text.trim() === want).sort((a, b) => Number(b.ts) - Number(a.ts))[0]?.ts ?? null;
 }
 
-const MIME: Record<string, string> = {
+export const MIME: Record<string, string> = {
   '.txt': 'text/plain', '.md': 'text/markdown', '.csv': 'text/csv', '.json': 'application/json', '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
   '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml', '.zip': 'application/zip', '.html': 'text/html', '.log': 'text/plain', '.xml': 'application/xml', '.yaml': 'text/yaml', '.yml': 'text/yaml',
 };

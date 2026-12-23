@@ -83,7 +83,7 @@ export class KnowledgeBase {
       const p = e.payload ?? {};
       if (e.type === 'gateway.rejected' || e.type === 'gateway.approved') {
         const m = team.db.get<Message>('messages', String(p.messageId ?? '')); if (!m || m.kind === 'read') continue;
-        const what = m.action ? `запись в трекере` : 'сообщение человеку';
+        const what = m.kind === 'outside_call' ? 'вызов коннектора' : m.action ? `запись в трекере` : 'сообщение человеку';
         if (e.type === 'gateway.rejected') out.push({ eventId: e.id, projectId: e.projectId, text: `${where(e.projectId, m.agentId)}. Владелец отклонил ${what}. Причина: ${cut(m.rejectReason, 700)}\nТекст агента был: ${cut(m.draftText, 700)}` });
         else if (p.edited && m.finalText) out.push({ eventId: e.id, projectId: e.projectId, text: `${where(e.projectId, m.agentId)}. Владелец поправил ${what} перед отправкой.\nБыло: ${cut(m.draftText, 600)}\nСтало: ${cut(m.finalText, 600)}` });
       } else if (e.type === 'intervention.note') {

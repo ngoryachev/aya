@@ -18,6 +18,7 @@ import { JiraTracker } from './jira.js';
 import { Workspaces } from './workspace.js';
 import { CommandChannel } from './command-channel.js';
 import { scheduleArchive } from './archive.js';
+import { handFor, sdkHandSession } from './hand.js';
 
 function arg(name: string, def?: string): string | undefined { const i = process.argv.indexOf(`--${name}`); return i >= 0 ? process.argv[i + 1] : def; }
 
@@ -42,6 +43,8 @@ async function main() {
   // the gateway reads and writes Slack through the owner's own connector, in a service session
   const slack = new SlackConnector({ model: arg('model', process.env.AYA_MODEL) ?? null, serviceModel: process.env.AYA_SERVICE_MODEL || 'claude-haiku-5-5' });
   team.gateway.reader = slack;
+  // the guard's connector hand: one service session, started on the first call, calling connector tools without a model
+  team.hand = handFor(team, sdkHandSession);
   // the company tracker: Jira with the account sdlc already uses (--jira sdlc), or its own (AYA_JIRA_BASE_URL, AYA_JIRA_EMAIL, AYA_JIRA_TOKEN)
   const jira = arg('jira', process.env.AYA_JIRA);
   try {
@@ -103,7 +106,7 @@ async function main() {
     console.log(`[aya] data: ${home}`);
     console.log(`[aya] open: http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${port}/?t=${ensureToken(team)}`);
   });
-  const stop = () => { stopArchive(); runtime.stop(); team.exec.stopTicker(); team.schedules.stop(); team.knowledge.stop(); process.exit(0); };
+  const stop = () => { team.hand?.close(); stopArchive(); runtime.stop(); team.exec.stopTicker(); team.schedules.stop(); team.knowledge.stop(); process.exit(0); };
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
 }
 

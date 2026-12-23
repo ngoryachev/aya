@@ -274,11 +274,14 @@ describe('the hook decides in table mode, with what the decision needs', () => {
     expect(f.lastParser().decision).toBe(mode === 'current' ? 'shadow' : 'ask_owner');
   });
 
-  it('without what the decision needs, table mode only logs (as the shadow did)', async () => {
+  it('without what the decision needs, table mode refuses the command (never a silent shadow)', async () => {
     const { gateFixture } = await import('./guard-fixture.js');
     const f = gateFixture();
-    expect(await f.run('sync-cache --all', { decideDeps: undefined })).toEqual({ continue: true });
-    expect(f.lastParser()).toMatchObject({ decision: 'shadow', mode: 'table' });
+    for (const missing of [{ decideDeps: undefined }, { ownerAsk: undefined }]) {
+      const out = await f.run('ls', missing) as { hookSpecificOutput?: { permissionDecision?: string } };
+      expect(out.hookSpecificOutput?.permissionDecision).toBe('deny');
+      expect(f.lastParser()).toMatchObject({ decision: 'refuse', mode: 'table' });
+    }
   });
 
   it('the runner with the deciding hook keeps the permission mode and the refused commands', async () => {

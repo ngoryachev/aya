@@ -14,8 +14,10 @@ import { Goals } from './goals.js';
 import { GuardTable } from './guard/table.js';
 import { GuardHosts } from './guard/hosts.js';
 import { GuardGrants } from './guard/grants.js';
-import { GuardCards, guardOwnerAsk } from './guard/cards.js';
+import { GuardCards, guardShellAsk } from './guard/cards.js';
 import { GuardDigest } from './guard/digest.js';
+import type { DecideCtx, GrantLookup, GuardCall } from './guard/decide.js';
+import type { Hand } from './hand.js';
 import { approvalsAsk, type OwnerAsk } from './approvals.js';
 
 export class TeamError extends Error { constructor(message: string, public status = 400) { super(message); } }
@@ -59,13 +61,20 @@ export class Team {
   /** The guard's class table and the hosts it knows. */
   readonly guardTable: GuardTable;
   readonly guardHosts: GuardHosts;
-  /** The owner's grants on stopped commands: what `decide()` looks up. */
-  readonly guardGrants: GuardGrants;
+  /** The owner's grants on stopped commands: issued from the cards, revoked when the task closes. */
+  readonly guardGrantStore: GuardGrants;
+  /** Permissions the owner already gave, looked up by the guard's decision point (the store above; tests swap it). */
+  guardGrants: GrantLookup;
   /** The cards of stopped commands, and the guard's daily digest for the PMs. */
   readonly guardCards: GuardCards;
   readonly guardDigest: GuardDigest;
-  /** Where a stopped call goes to the owner: a guard card for a shell command, part 5's approvals for the rest. */
-  ownerAsk: OwnerAsk;
+  /** The connector hand: null where it is not assembled (tests, a service without connectors). */
+  hand: Hand | null = null;
+  /**
+   * How the guard asks the owner at level 1, by the kind of call: a `shell` command opens a guard card (part 4), an
+   * `outside_call` becomes a gateway message with the approval card (part 5).
+   */
+  ownerAsks: Partial<Record<GuardCall['kind'], OwnerAsk>>;
   readonly auditRate: number;
   readonly random: () => number;
   private listeners = new Set<(e: TeamEvent) => void>();
@@ -84,10 +93,11 @@ export class Team {
     this.goals = new Goals(this);
     this.guardTable = new GuardTable(this);
     this.guardHosts = new GuardHosts(this);
-    this.guardGrants = new GuardGrants(this);
+    this.guardGrantStore = new GuardGrants(this);
+    this.guardGrants = this.guardGrantStore;
     this.guardCards = new GuardCards(this);
     this.guardDigest = new GuardDigest(this);
-    this.ownerAsk = guardOwnerAsk(this, approvalsAsk(this));
+    this.ownerAsks = { shell: guardShellAsk(this), outside_call: approvalsAsk(this) };
   }
 
   // ------------------------------------------------------------------ events
@@ -363,7 +373,7 @@ export class Team {
     }
     if ((status === 'done' || status === 'obsolete' || status === 'cancelled') && t.parentId) this.closeUmbrella(t.parentId);
     // the owner's "for this task" grants end with the task
-    if (status === 'done' || status === 'obsolete' || status === 'cancelled') this.guardGrants.revokeTask(t.id, `задача: ${status}`);
+    if (status === 'done' || status === 'obsolete' || status === 'cancelled') this.guardGrantStore.revokeTask(t.id, `задача: ${status}`);
     // a finished task went back to rework: whatever was started from its branch is now behind
     if (t.status === 'verify' && (status === 'open' || status === 'in_progress' || status === 'blocked')) {
       for (const d of this.db.all<Task>('tasks', "base_task_id = ? AND status NOT IN ('done','obsolete','cancelled')", t.id)) {
@@ -513,6 +523,22 @@ export class Team {
     }
     const id = this.emit({ type: 'agent.report', projectId: a.projectId, actor: { kind: 'agent', id: a.id }, taskId, summary: `${a.alias}: ${text.replace(/\s+/g, ' ').slice(0, 600)}`, payload: { text } }).id;
     return { sent: true, reportId: id };
+  }
+  /** Asks the owner about a call the guard's decision point put to him, the way set for the call's kind. */
+  askOwner(ctx: DecideCtx, req: { why: string; guardRowId: string }): Promise<{ requestId: string }> {
+    const ask = this.ownerAsks[ctx.call.kind];
+    if (!ask) throw new TeamError(`одобрение владельца для «${ctx.call.kind}» не подключено`);
+    return ask.ask(ctx, req);
+  }
+  /**
+   * A word to the owner from aya itself (no agent, no project): shown with the team's reports and sent where they go.
+   * `key` names the matter: while the setting `slot` holds the same key it is not said again. Returns whether it went out.
+   */
+  systemReport(text: string, key: string, slot = 'system.reported'): boolean {
+    if (this.db.setting(slot) === key) return false;
+    this.db.setSetting(slot, key);
+    this.emit({ type: 'agent.report', actor: SYSTEM, summary: `aya: ${text.replace(/\s+/g, ' ').slice(0, 600)}`, payload: { text, system: key } });
+    return true;
   }
   /** Takes a report off the owner's list: he dealt with it himself, or the agent saw that the matter is closed. */
   settleReport(eventId: number, by: Actor, why = ''): void {

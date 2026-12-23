@@ -178,7 +178,7 @@ describe('an irreversible class: only Once', () => {
     expect(f.team.guardCards.options(card)).toEqual({ once: true, task: false, always: false, reject: true });
     expect(() => f.team.guardCards.press(card.id, 'task')).toThrow(expect.objectContaining({ status: 400 }));
     expect(() => f.team.guardCards.press(card.id, 'always')).toThrow(expect.objectContaining({ status: 400 }));
-    expect(() => f.team.guardGrants.issue(card, 'task')).toThrow(/только «один раз»/);
+    expect(() => f.team.guardGrantStore.issue(card, 'task')).toThrow(/только «один раз»/);
     expect(f.db.all('guard_grants')).toHaveLength(0);
     expect(f.team.guardCards.press(card.id, 'once').status).toBe('once');
     expect(await f.run('drop-branch old')).toEqual({ continue: true });

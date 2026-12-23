@@ -43,7 +43,7 @@ export function gateFixture(mode: 'table' | 'current' = 'table') {
     agentId: dev.id, role: 'developer', projectId: p.id, taskId: task.id, protectedBranches: ['main'], cwd: '/opt/demo/wc', secrets: ['demo-secret-value-123'],
     mode: guardMode(c.db), hosts: EMPTY_HOSTS, table: { levels: () => c.team.guardTable.levels('developer', p.id) },
     record: (row) => { c.team.guardTable.record(row); }, classify, branchOf: async () => 'feat', model: opinion.model,
-    decideDeps: { table: c.team.guardTable, grants: c.team.guardGrants }, ownerAsk: c.team.ownerAsk,
+    decideDeps: { table: c.team.guardTable, grants: c.team.guardGrants }, ownerAsk: c.team.ownerAsks.shell,
     tx: (fn) => c.db.tx(fn), setDecision: (id, v) => { c.team.guardTable.setDecision(id, v); }, final: (id) => finalVerdict(c.db, id), repo: 'app',
     ...o,
   });

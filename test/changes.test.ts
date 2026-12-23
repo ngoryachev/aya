@@ -230,6 +230,7 @@ describe('changed', () => {
         try { return await as(pm, 'artifact_read', { url: 'https://claude.ai/artifact/Fix1' })(); } finally { globalThis.fetch = real; }
       }, want: 'none' },
       { tool: 'outside_read', run: as(pm, 'outside_read', { request: 'прочитай канал', reason: 'нужно для задачи' }), want: [{ kind: 'message', projectId: P }] },
+      { tool: 'outside_call', run: as(pm, 'outside_call', { server: 'Acme Notes', tool: 'notes_search', params: { q: 'релиз' }, why: 'нужно для задачи' }), want: 'none', note: 'no hand in tests: hand_off; its log row is not a change the console is told about, as for every new log row' },
       { tool: 'agent_message', run: as(pm, 'agent_message', { to: 'Тимур', text: 'посмотри задачу' }), want: [{ kind: 'agent', id: lead.id, projectId: P }] },
       { tool: 'memory_append', run: async () => { await as(pm, 'memory_append', { scope: 'agent', text: 'своё' })(); await as(pm, 'memory_append', { scope: 'project', text: 'общее' })(); await as(pm, 'memory_append', { scope: 'role', text: 'роли' })(); }, want: [{ kind: 'agent', id: pm.id, projectId: P }, { kind: 'project', id: P }, { kind: 'meta', id: pm.roleId }] },
       { tool: 'tracker_list', run: as(pm, 'tracker_list', {}), want: 'none' },

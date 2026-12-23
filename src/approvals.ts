@@ -6,6 +6,25 @@ import type { DecideCtx } from './guard/decide.js';
 import type { CardAction } from './guard/cards.js';
 import { grantKindsFor } from './guard/grants.js';
 
+/**
+ * How the guard asks the owner about an action at level 1 (the single decision point's `ask_owner`). Today: a gateway
+ * message with the approval card and the Telegram buttons; part 4 replaces it with its own card. `guardRowId`: the id
+ * of the log row the ask is written under.
+ */
+export interface OwnerAsk { ask(ctx: DecideCtx, req: { why: string; guardRowId: string }): Promise<{ requestId: string }> }
+
+/** Today's owner ask: an `outside_call` becomes a gateway message waiting for approval; on approval the hand runs it. */
+export function approvalsAsk(team: Team): OwnerAsk {
+  return {
+    async ask(ctx, req) {
+      if (ctx.call.kind !== 'outside_call') throw new TeamError(`одобрение владельца для «${ctx.call.kind}» идёт своим путём, не через вызов коннектора`);
+      const params = (ctx.call.params && typeof ctx.call.params === 'object' ? ctx.call.params : {}) as Record<string, unknown>;
+      const m = await team.gateway.submitOutsideCall({ agentId: ctx.agentId, taskId: ctx.taskId, server: ctx.call.server, tool: ctx.call.tool, params, klass: ctx.klass, hash: ctx.hash, guardRowId: req.guardRowId, why: req.why });
+      return { requestId: m.id };
+    },
+  };
+}
+
 /** A button under a chat message: what it says and what pressing it sends back. */
 export interface Button { text: string; data: string }
 /** A chat message the owner can act on right there: the text and its buttons. */
@@ -30,6 +49,7 @@ const clip = (t: string, n: number) => (t.length > n ? `${t.slice(0, n)}…\n[д
 function whereTo(team: Team, m: Message): string {
   const who = m.personaId ? team.persona(m.personaId).name : null;
   const a = m.action;
+  if (a?.type === 'outside_call') return `коннектор ${a.server}, инструмент ${a.tool} (${a.klass})`;
   if (a?.type === 'tracker_update') return `трекер ${a.key}`;
   if (a?.type === 'tracker_create') return `трекер ${a.project}, новая задача`;
   if (a?.type === 'review_mark' || a?.type === 'review_request') return 'канал ревью';
@@ -51,7 +71,7 @@ export function approvalCard(team: Team, e: TeamEvent, publicUrl: string): Card 
     const m = team.gateway.message(p.messageId);
     if (m.status !== 'pending_approval') return null;
     const who = m.agentId ? team.agent(m.agentId).alias : 'команда';
-    const title = m.kind === 'read' ? `Запрос на чтение Slack ждёт одобрения: ${who}` : `Сообщение ждёт одобрения: ${who} → ${whereTo(team, m)}`;
+    const title = m.kind === 'read' ? `Запрос на чтение Slack ждёт одобрения: ${who}` : m.kind === 'outside_call' ? `Вызов коннектора ждёт одобрения: ${who} → ${whereTo(team, m)}` : `Сообщение ждёт одобрения: ${who} → ${whereTo(team, m)}`;
     return {
       text: `${head}\n${title}\n\n${clip(m.draftText.trim(), DRAFT)}${m.replyToExternal ? `\n\n↩ ответом на сообщение ${m.replyToExternal}` : ''}${m.attachment ? `\n\n📎 С этим текстом уйдёт файл: ${attachmentLabel(m.attachment)}\n${m.attachment.path}` : ''}\n\nОтветь на это сообщение текстом, чтобы отклонить его с этой причиной. Поправить текст можно в консоли: ${consoleLink(team, publicUrl, 'messages', m.projectId)}`,
       buttons: [[{ text: '✅ Одобрить', data: `m+:${m.id}` }, { text: '❌ Отклонить', data: `m-:${m.id}` }]],
@@ -187,18 +207,6 @@ export async function act(team: Team, data: string, reason?: string): Promise<Ou
 export const rejectOf = (datas: string[]): string | null => datas.find((x) => x.startsWith('m-:') || x.startsWith('gr:')) ?? null;
 
 // ------------------------------------------------------------------ the guard's stopped commands
-
-/**
- * Where a stopped call goes to the owner (the contract with part 5). `requestId`: what the agent is told to wait for.
- */
-export interface OwnerAsk { ask(ctx: DecideCtx, req: { why: string; guardRowId: string }): Promise<{ requestId: string }> }
-/**
- * Part 5's way of asking the owner about a call that is not a shell command (an outside call). Not part of this
- * change: until part 5 is merged it refuses, and the guard denies such a call. Dropped at the merge with part 5.
- */
-export function approvalsAsk(_team: Team): OwnerAsk {
-  return { ask: async (ctx) => { throw new TeamError(`связист: вызов «${ctx.call.kind}» владельцу пока не передаётся`, 501); } };
-}
 
 const AXIS_RU: Record<string, string> = { action: 'действие', place: 'место', reversibility: 'обратимость', scope: 'охват' };
 const BY_RU = { parser: 'парсер', model: 'служебная модель' };
