@@ -244,9 +244,15 @@ export class Schedules {
     const s = this.team.db.get<Schedule>('schedules', id);
     if (!s?.sources?.length) return;
     const st = this.state(id); const prev = st?.state ?? {};
-    // a Slack source the owner has not let it read is never read, whatever switched the watcher on
-    const unlet = new Set(this.needApproval(this.team.project(s.projectId), s.sources, prev).map(sourceKey));
-    const res = await this.pollAll(s, s.sources.filter((x) => !unlet.has(sourceKey(x))), prev, at);
+    // a Slack source the owner has not let it read is never read, whatever switched the watcher on: the watcher goes
+    // off and asks him, as when the source was added; nothing is polled, so nothing counts as quiet
+    const unlet = this.needApproval(this.team.project(s.projectId), s.sources, prev);
+    if (unlet.length) {
+      this.team.db.update('schedules', id, { enabled: false });
+      if (!this.team.gateway.pendingWatch(id)) this.askWatch(this.get(id), unlet);
+      return;
+    }
+    const res = await this.pollAll(s, s.sources, prev, at);
     // the watcher may have been changed or removed while its sources were read
     const cur = this.team.db.get<Schedule>('schedules', id);
     if (!cur?.sources?.length) return;

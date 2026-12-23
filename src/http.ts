@@ -448,7 +448,9 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
     if (Object.keys(patch).length) team.schedules.validateUpdate(id, patch);
     if (sources) team.schedules.checkSources(team.project(team.schedules.get(id).projectId), sources);
     if (sources !== undefined) await team.schedules.watch(id, (sources as WatchSource[] | null) ?? null);
-    return c.json(Object.keys(patch).length ? team.schedules.update(id, patch) : team.schedules.get(id));
+    // new Slack sources that wait for the owner's yes keep the watcher off: it comes on by the approval, not by this patch
+    const timing = sources !== undefined && patch.enabled === true && team.gateway.pendingWatch(id) ? (({ enabled: _, ...rest }) => rest)(patch) : patch;
+    return c.json(Object.keys(timing).length ? team.schedules.update(id, timing) : team.schedules.get(id));
   });
   app.delete('/api/schedules/:id', (c) => { team.schedules.remove(c.req.param('id')); return c.json({ ok: true }); });
 

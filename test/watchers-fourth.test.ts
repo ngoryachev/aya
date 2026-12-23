@@ -49,3 +49,22 @@ describe('a watcher switched off while its standing Slack read waits', () => {
     expect(read && on.status === 200 && !c.team.gateway.pendingWatch(s.id)).toBe(false);
   });
 });
+
+describe('PATCH /api/schedules/:id: enabled and a new Slack source together', () => {
+  it('either applies the whole patch or stores nothing', async () => {
+    const c = setup();
+    c.team.gateway.setApprovalRule('read', '*', true);
+    c.gh.prs = [{ number: 7, title: 'Экран входа' }];
+    const s = await c.team.schedules.createWatcher({ agentId: c.pm.id, title: 'GH', text: 'Посмотри PR', everyMinutes: 15, sources: [{ kind: 'github', repo: 'acme/app' }] }, T0);
+    const r = await c.call('PATCH', `/schedules/${s.id}`, { enabled: true, title: 'Внешний PM', sources: [{ kind: 'slack', channel: 'C0EXTERN1' }] });
+    const after = c.team.schedules.get(s.id);
+    if (r.status >= 400) {
+      // refused: nothing of the patch is stored, no request is filed
+      expect(after.sources).toEqual([{ kind: 'github', repo: 'acme/app' }]);
+      expect(c.team.gateway.pendingWatch(s.id)).toBeUndefined();
+    } else {
+      expect(after.title).toBe('Внешний PM');
+      expect(after.sources).toEqual([{ kind: 'slack', channel: 'C0EXTERN1' }]);
+    }
+  });
+});

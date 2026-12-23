@@ -373,6 +373,17 @@ describe('Slack sources and the owner\'s approval', () => {
     expect(c.slack.batches).toHaveLength(0);
   });
 
+  it('a Slack source never let, met at a poll, switches the watcher off and asks the owner instead of passing for quiet', async () => {
+    const c = setup();
+    const s = c.team.schedules.create({ agentId: c.pm.id, title: 'Внешний PM', text: 'Ответь внешнему PM', everyMinutes: 15, sources: [{ kind: 'slack', channel: 'C0EXTERN1' }] }, T0);
+    c.team.gateway.setApprovalRule('read', '*', true);   // switched on after the source was added, before its first poll
+    await c.tick(min(15));
+    expect(c.slack.batches).toHaveLength(0);
+    expect(c.team.schedules.get(s.id).enabled).toBe(false);
+    expect(c.team.gateway.pendingWatch(s.id)).toBeDefined();
+    expect(c.team.schedules.state(s.id)?.quiet ?? 0).toBe(0);
+  });
+
   it('a channel not opened to the team waits for the owner; the approval takes the start; a changed author asks again', async () => {
     const c = setup();
     c.team.gateway.setApprovalRule('read', '*', true);
