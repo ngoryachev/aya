@@ -12,8 +12,10 @@ vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
 }));
 
 import { Db, now } from '../src/db.js';
-import { guardMode, shadowHook, type GuardCheckRow, type GuardRunCtx } from '../src/guard/hook.js';
-import { EMPTY_HOSTS } from '../src/guard/classify.js';
+import { finalVerdict, guardMode, shadowHook, type GuardCheckRow, type GuardRunCtx } from '../src/guard/hook.js';
+import { EMPTY_HOSTS, unknownVerdict } from '../src/guard/classify.js';
+import { dbModelCache, type ServiceClassifier } from '../src/guard/model.js';
+import type { ClassId } from '../src/guard/axes.js';
 import { CLASSES_VERSION } from '../src/guard/axes.js';
 import { PARSER_VERSION } from '../src/guard/classify.js';
 import { SdkRunner } from '../src/sdk-runner.js';
@@ -22,8 +24,16 @@ import type { RunSpec } from '../src/runtime.js';
 const input = (command: unknown, toolUseId?: string) => ({ hook_event_name: 'PreToolUse', session_id: 's', transcript_path: '/tmp/x', cwd: '/opt/demo/wc', tool_name: 'Bash', tool_input: { command, description: 'demo' }, ...(toolUseId ? { tool_use_id: toolUseId } : {}) }) as any;
 const signal = { signal: new AbortController().signal };
 
+/** A model whose answers the test gives by hand: each call waits until `answer` is called. */
+function pendingModel() {
+  const texts: string[] = []; const waiting: ((c: ClassId | null) => void)[] = [];
+  const model: ServiceClassifier = { model: 'stub-model', classify: (text) => { texts.push(text); return new Promise((r) => { waiting.push(r); }); } };
+  return { model, texts, answer: (c: ClassId | null) => { for (const r of waiting.splice(0)) r(c); } };
+}
+const settled = async (p: Promise<unknown>) => { let done = false; void p.then(() => { done = true; }); for (let i = 0; i < 20; i++) await Promise.resolve(); return done; };
+
 describe.each(['current', 'table'] as const)('shadow hook with guard=%s', (setting) => {
-  afterEach(() => { vi.restoreAllMocks(); sdk.options.length = 0; });
+  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); sdk.options.length = 0; });
   const setup = (o: Partial<GuardRunCtx> = {}) => {
     const db = new Db(':memory:');
     db.setSetting('guard', setting);
@@ -46,6 +56,7 @@ describe.each(['current', 'table'] as const)('shadow hook with guard=%s', (setti
     expect(more).toHaveLength(0);
     expect(r).toMatchObject({ toolUseId: 'toolu_demo_1', command: 'git push origin main && echo ***', class: 'repo.deploy', source: 'parser', decision: 'shadow', mode: setting,
       agentId: 'a_demo', role: 'developer', projectId: 'p_demo', taskId: 't_demo', why: 'push to protected branch main', parserVersion: PARSER_VERSION, classesVersion: CLASSES_VERSION });
+    expect(r!.checkId).toBeNull();
     expect(r!.id).toMatch(/^gc_/);
     expect(r!.at).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
     expect(r!.at.length).toBe(now().length);
@@ -74,6 +85,87 @@ describe.each(['current', 'table'] as const)('shadow hook with guard=%s', (setti
     const { ctx } = setup({ record: () => { throw new Error('database is locked'); } });
     expect(await shadowHook(ctx)(input('ls'), 'toolu_y', signal)).toEqual({ continue: true });
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('guard log failed: database is locked'));
+  });
+
+  it(setting === 'current'
+    ? 'the hook does not wait for the model; its late answer reaches the log as a masked model row'
+    : 'the hook waits for the model and writes its masked row before going on', async () => {
+    const m = pendingModel();
+    const { ctx, rows, db } = setup({ model: m.model, modelCache: null });
+    const done = shadowHook(ctx)(input('ls && $DEMO_CMD demo-secret-value-123', 'toolu_m'), 'toolu_m', signal);
+    // the model has been asked and has not answered yet
+    await vi.waitFor(() => expect(m.texts).toEqual(['$DEMO_CMD ***']));
+    if (setting === 'current') {
+      expect(await settled(done)).toBe(true);
+      expect(await done).toEqual({ continue: true });
+    } else {
+      expect(await settled(done)).toBe(false);
+    }
+    expect(rows().map((r) => r.source)).toEqual(['parser']);
+    m.answer('repo.delete');
+    if (setting === 'table') expect(await done).toEqual({ continue: true });
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+    const parser = rows().find((r) => r.source === 'parser')!;
+    const model = rows().find((r) => r.source === 'model')!;
+    expect(parser).toMatchObject({ class: 'unknown', checkId: null });
+    expect(model).toMatchObject({ checkId: parser.id, toolUseId: 'toolu_m', command: 'ls && $DEMO_CMD ***', class: 'repo.delete', source: 'model', decision: 'shadow', mode: setting, agentId: 'a_demo', taskId: 't_demo' });
+    expect(model.id).not.toBe(parser.id);
+    expect(model.parts.map((p) => [p.text, p.class, p.model?.source ?? null])).toEqual([['ls', 'local', null], ['$DEMO_CMD ***', 'repo.delete', 'model']]);
+    expect(JSON.stringify(rows())).not.toContain('demo-secret-value-123');
+    expect(finalVerdict(db, parser.id)).toMatchObject({ id: model.id, class: 'repo.delete' });
+  });
+
+  it('the model never makes the logged class softer than unknown', async () => {
+    const { ctx, rows } = setup({ model: { model: 'stub-model', classify: async () => 'repo.read' } });
+    await shadowHook(ctx)(input('$DEMO_CMD arg'), 'toolu_r', signal);
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+    expect(rows().map((r) => r.class)).toEqual(['unknown', 'unknown']);
+  });
+
+  it(`waits at most 10 s for the model${setting === 'current' ? ' (in the background)' : ''} and logs a timeout`, async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { ctx, rows } = setup({ model: { model: 'stub-model', classify: () => new Promise(() => {}) }, classify: async (c) => unknownVerdict(c, 'demo') });
+    const done = shadowHook(ctx)(input('$DEMO_CMD arg'), 'toolu_t', signal);
+    expect(await settled(done)).toBe(setting === 'current');
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(await settled(done)).toBe(setting === 'current');
+    expect(rows()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await done).toEqual({ continue: true });
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+    expect(rows().find((r) => r.source === 'model')!.parts[0]!.model).toEqual({ class: null, source: 'timeout', modelId: 'stub-model' });
+  });
+
+  it('a command without unknown parts asks nothing and writes no model row', async () => {
+    const m = pendingModel();
+    const { ctx, rows, db } = setup({ model: m.model, modelCache: null });
+    await shadowHook(ctx)(input('ls && cat README.md'), 'toolu_k', signal);
+    expect(m.texts).toEqual([]);
+    const [r, ...more] = rows();
+    expect(more).toHaveLength(0);
+    expect(finalVerdict(db, r!.id)).toMatchObject({ id: r!.id, source: 'parser' });
+    expect(finalVerdict(db, 'gc_missing')).toBeNull();
+  });
+
+  it('the db cache spares the second call of the same command', async () => {
+    const calls: string[] = [];
+    const { ctx, rows, db } = setup();
+    ctx.model = { model: 'stub-model', classify: async (t) => { calls.push(t); return 'prod.change'; } };
+    ctx.modelCache = dbModelCache(db);
+    await shadowHook(ctx)(input('$DEMO_CMD arg'), 'toolu_1', signal);
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+    await shadowHook(ctx)(input('$DEMO_CMD arg'), 'toolu_2', signal);
+    await vi.waitFor(() => expect(rows()).toHaveLength(4));
+    expect(calls).toEqual(['$DEMO_CMD arg']);
+    expect(rows().filter((r) => r.source === 'model').map((r) => r.parts[0]!.model!.source).sort()).toEqual(['cache', 'model']);
+  });
+
+  it('a model row that fails to write is swallowed and logged to the console', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { ctx } = setup({ model: { model: 'stub-model', classify: async () => 'local' } });
+    ctx.record = (row) => { if (row.source === 'model') throw new Error('database is locked'); };
+    expect(await shadowHook(ctx)(input('$DEMO_CMD arg'), 'toolu_w', signal)).toEqual({ continue: true });
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledWith(expect.stringContaining('guard model log failed: database is locked')));
   });
 
   it('the runner adds the hook only with a working copy, and keeps the permission mode and the refused commands', async () => {

@@ -48,6 +48,13 @@ export function strictest(classes: readonly ClassId[], compare: CompareClasses =
   return best ?? 'local';
 }
 
+/**
+ * Classes whose effect cannot be undone. When the service model gives one of them, the "for this task" and "always
+ * allow" answers are not offered (part 4). Derived from the class wherever it is needed: never stored as a flag.
+ */
+export const IRREVERSIBLE_CLASSES = ['local.irreversible', 'repo.delete', 'repo.deploy', 'prod.irreversible', 'ext.irreversible'] as const satisfies readonly ClassId[];
+export const isIrreversible = (c: ClassId | null | undefined): boolean => c != null && (IRREVERSIBLE_CLASSES as readonly ClassId[]).includes(c);
+
 /** The class of a part's axes. Total and pure: evaluated top to bottom. */
 export function classOf(a: Axes): ClassId {
   const { action, place, reversibility, scope } = a;

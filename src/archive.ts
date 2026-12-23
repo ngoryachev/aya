@@ -15,7 +15,7 @@ export const ARCHIVE_POLICY = {
   runDays: 90,
   /** The whole text of a read: its beginning stays with the message. */
   bodyDays: 30,
-  /** The guard's check log: nothing depends on a shadow row, the console shows the last month. */
+  /** The guard's check log: nothing depends on a shadow row, the console shows the last month. A model row moves with its parser row. */
   guardDays: 30,
 };
 
@@ -67,7 +67,13 @@ export function archivable(db: Db, now = Date.now()): Record<'events' | 'agent_r
     agent_runs: { key: 'id', where: "started_at < ? AND status != 'running' AND id NOT IN (SELECT id FROM temp.archive_keep_runs)", params: [ago(now, ARCHIVE_POLICY.runDays)] },
     wakeups: { key: 'id', where: "created_at < ? AND status NOT IN ('queued', 'running') AND reason != 'owner_note'", params: [ago(now, ARCHIVE_POLICY.runDays)] },
     read_bodies: { key: 'message_id', where: 'message_id IN (SELECT id FROM messages WHERE created_at < ?)', params: [ago(now, ARCHIVE_POLICY.bodyDays)] },
-    guard_checks: { key: 'id', where: 'at < ?', params: [ago(now, ARCHIVE_POLICY.guardDays)] },
+    // a model row goes with its parser row, not by its own time: it moves once its parser row is old or already gone,
+    // so a pair is never split between the two databases (a move cut between portions is finished by the next one)
+    guard_checks: {
+      key: 'id',
+      where: 'CASE WHEN check_id IS NULL THEN at < ? ELSE NOT EXISTS (SELECT 1 FROM main.guard_checks p WHERE p.id = guard_checks.check_id AND p.at >= ?) END',
+      params: [ago(now, ARCHIVE_POLICY.guardDays), ago(now, ARCHIVE_POLICY.guardDays)],
+    },
   };
 }
 

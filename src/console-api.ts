@@ -326,7 +326,8 @@ export function consoleApi(team: Team, runtime: Runtime) {
     if (klass && !(CLASSES as readonly string[]).includes(klass)) return { ...empty, agents: projectAgents };
     const where = ['project_id = ?']; const params: SqlValue[] = [projectId];
     if (agentId) { where.push('agent_id = ?'); params.push(agentId); }
-    const counts = Object.fromEntries(db.query<{ k: string; n: number }>(`SELECT class k, COUNT(*) n FROM guard_checks WHERE ${where.join(' AND ')} GROUP BY class`, ...params).map((r) => [r.k, r.n]));
+    // a command counts once: the model's second opinion on it is a row of its own
+    const counts = Object.fromEntries(db.query<{ k: string; n: number }>(`SELECT class k, COUNT(*) n FROM guard_checks WHERE ${where.join(' AND ')} AND source = 'parser' GROUP BY class`, ...params).map((r) => [r.k, r.n]));
     if (klass) { where.push('class = ?'); params.push(klass); }
     const n = limitOf(limit); const k = after(cursor.decode(c), 'at', 'id');
     const rows = db.all<GuardCheckRow>('guard_checks', `${where.join(' AND ')}${k.sql} ORDER BY at DESC, id DESC LIMIT ${n + 1}`, ...params, ...k.params);

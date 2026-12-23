@@ -27,7 +27,7 @@ export interface SendResult { externalId: string; threadId: string }
 /** `fromSender`: written by the account the gateway sends from, i.e. the owner by hand: not an answer to them. */
 export interface ThreadReply { threadId: string; ts: string; author: string; authorId: string; text: string; fromSender?: boolean }
 
-function cleanEnv(): Record<string, string | undefined> {
+export function cleanEnv(): Record<string, string | undefined> {
   const out: Record<string, string | undefined> = {};
   for (const [k, v] of Object.entries(process.env)) { if (k === 'CLAUDECODE' || k === 'CLAUDE_CODE_ENTRYPOINT' || k.startsWith('AYA_')) continue; out[k] = v; }
   return out;

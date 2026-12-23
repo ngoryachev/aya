@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { HookCallback, PreToolUseHookInput } from '@anthropic-ai/claude-agent-sdk';
-import { newId, now } from '../db.js';
-import { CLASSES_VERSION, type ClassId } from './axes.js';
+import { newId, now, type Db } from '../db.js';
+import { CLASSES_VERSION, type ClassId, type CompareClasses } from './axes.js';
 import { classify, defaultTmpDirs, PARSER_VERSION, unknownVerdict, type GuardEnv, type HostProvider, type Part, type Verdict } from './classify.js';
 import { mask } from './mask.js';
+import { MODEL_TIMEOUT_MS, modelStep, type ModelCache, type ServiceClassifier } from './model.js';
 
 const run = promisify(execFile);
 
@@ -17,10 +18,13 @@ const run = promisify(execFile);
 export type GuardMode = 'current' | 'table';
 export const guardMode = (db: { setting(key: string): string | null }): GuardMode => (db.setting('guard') === 'table' ? 'table' : 'current');
 
-/** One row of `guard_checks`, as `Db.insert` takes it. */
+/**
+ * One row of `guard_checks`, as `Db.insert` takes it. A parser row has `checkId` null; the service model's row is a
+ * separate row whose `checkId` is the id of the parser row it reviews, written once and never updated.
+ */
 export interface GuardCheckRow {
   id: string; at: string; toolUseId: string | null; command: string; class: ClassId; parts: Part[];
-  source: 'parser' | 'model'; decision: 'shadow'; mode: GuardMode;
+  source: 'parser' | 'model'; checkId: string | null; decision: 'shadow'; mode: GuardMode;
   agentId: string; role: string; projectId: string; taskId: string | null;
   why: string | null; parserVersion: string; classesVersion: number;
 }
@@ -36,6 +40,13 @@ export interface GuardRunCtx {
   mode: GuardMode;
   hosts: HostProvider;
   record(row: GuardCheckRow): void;
+  /** The service model for the parts the parser leaves `unknown`; without it there is no model step. */
+  model?: ServiceClassifier;
+  modelCache?: ModelCache | null;
+  /** How two classes compare, for the parser and the model step alike; the fixed strictness order by default. */
+  compare?: CompareClasses;
+  /** How long the model may take for one text; 10 s by default. */
+  modelTimeoutMs?: number;
   /** Replaced in tests. */
   classify?: (command: string, env: GuardEnv) => Promise<Verdict>;
   branchOf?: (dir: string) => Promise<string | null>;
@@ -46,20 +57,50 @@ export async function branchOf(dir: string): Promise<string | null> {
   try { return (await run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: dir, timeout: 1500 })).stdout.trim() || null; } catch { return null; }
 }
 
-/** Classifies a command and builds its masked log row. Never throws for a classifier error: that is an unknown row. */
-export async function checkRow(command: string, ctx: GuardRunCtx, toolUseId: string | null = null): Promise<GuardCheckRow> {
-  const env: GuardEnv = { cwd: ctx.cwd, tmpDirs: defaultTmpDirs(), protectedBranches: ctx.protectedBranches, branchOf: ctx.branchOf ?? branchOf, hosts: ctx.hosts };
+const maskParts = (parts: Part[], secrets: readonly string[]): Part[] => parts.map((p) => ({ ...p, text: mask(p.text, secrets), why: mask(p.why, secrets) }));
+
+/** Classifies a command: its masked parser row and the verdict as it is, for the model step. */
+async function check(command: string, ctx: GuardRunCtx, toolUseId: string | null): Promise<{ row: GuardCheckRow; verdict: Verdict }> {
+  const env: GuardEnv = { cwd: ctx.cwd, tmpDirs: defaultTmpDirs(), protectedBranches: ctx.protectedBranches, branchOf: ctx.branchOf ?? branchOf, hosts: ctx.hosts, ...(ctx.compare ? { compare: ctx.compare } : {}) };
   let v: Verdict;
   try { v = await (ctx.classify ?? classify)(command, env); }
   catch (e) { v = unknownVerdict(command, `classifier error: ${e instanceof Error ? e.message : String(e)}`); }
   const m = (t: string) => mask(t, ctx.secrets);
-  return {
+  const row: GuardCheckRow = {
     id: newId('gc'), at: now(), toolUseId, command: m(command), class: v.class,
-    parts: v.parts.map((p) => ({ ...p, text: m(p.text), why: m(p.why) })),
-    source: 'parser', decision: 'shadow', mode: ctx.mode,
+    parts: maskParts(v.parts, ctx.secrets),
+    source: 'parser', checkId: null, decision: 'shadow', mode: ctx.mode,
     agentId: ctx.agentId, role: ctx.role, projectId: ctx.projectId, taskId: ctx.taskId,
     why: v.why === null ? null : m(v.why), parserVersion: PARSER_VERSION, classesVersion: CLASSES_VERSION,
   };
+  return { row, verdict: v };
+}
+
+/** Classifies a command and builds its masked log row. Never throws for a classifier error: that is an unknown row. */
+export async function checkRow(command: string, ctx: GuardRunCtx, toolUseId: string | null = null): Promise<GuardCheckRow> {
+  return (await check(command, ctx, toolUseId)).row;
+}
+
+/** The model's row for a parser row: the same command and who ran it, the tightened verdict, masked the same way. */
+export function modelRow(parser: GuardCheckRow, v: Verdict, ctx: Pick<GuardRunCtx, 'secrets'>): GuardCheckRow {
+  return {
+    ...parser, id: newId('gc'), at: now(), source: 'model', checkId: parser.id, class: v.class,
+    parts: maskParts(v.parts, ctx.secrets), why: v.why === null ? null : mask(v.why, ctx.secrets),
+  };
+}
+
+/**
+ * The final word on a check, by the id of its parser row: the model's row when there is one, otherwise the parser row
+ * itself; null for an id the log does not know. Looks in the working log, then in the archive.
+ */
+export function finalVerdict(db: Db, checkId: string): GuardCheckRow | null {
+  for (const schema of ['main', 'archive']) {
+    const cols = db.columns('guard_checks', schema).join(', ');
+    const [r] = db.rows<GuardCheckRow>('guard_checks',
+      `SELECT ${cols} FROM ${schema}.guard_checks WHERE (check_id = ? AND source = 'model') OR (id = ? AND check_id IS NULL) ORDER BY (check_id IS NULL), at DESC, id DESC LIMIT 1`, checkId, checkId);
+    if (r) return r;
+  }
+  return null;
 }
 
 /** The SDK's `PreToolUse` callback for `Bash`: writes the row and lets the call go on as it is. */
@@ -68,7 +109,17 @@ export function shadowHook(ctx: GuardRunCtx): HookCallback {
     try {
       const i = input as PreToolUseHookInput;
       const cmd = (i.tool_input as { command?: unknown } | null | undefined)?.command;
-      ctx.record(await checkRow(typeof cmd === 'string' ? cmd : String(cmd ?? ''), ctx, i.tool_use_id ?? toolUseID ?? null));
+      const { row, verdict } = await check(typeof cmd === 'string' ? cmd : String(cmd ?? ''), ctx, i.tool_use_id ?? toolUseID ?? null);
+      ctx.record(row);
+      const model = ctx.model;
+      if (model && verdict.parts.some((p) => p.class === 'unknown')) {
+        const step = modelStep(verdict, { model, cache: ctx.modelCache, compare: ctx.compare, timeoutMs: ctx.modelTimeoutMs ?? MODEL_TIMEOUT_MS, secrets: ctx.secrets })
+          .then((v) => { if (v) ctx.record(modelRow(row, v, ctx)); })
+          .catch((e: unknown) => { console.warn(`[aya] guard model log failed: ${e instanceof Error ? e.message : String(e)}`); });
+        // `current`: the call goes on at once and the model's row is added later; `table`: the class is waited for
+        // (at most the model's timeout), for the decision of part 4
+        if (ctx.mode === 'table') await step;
+      }
     } catch (e) {
       console.warn(`[aya] guard log failed: ${e instanceof Error ? e.message : String(e)}`);
     }
