@@ -957,7 +957,8 @@ const PROD_FILE_OPTS: Record<string, string[]> = { grep: ['-f', '--file', '--exc
 const PROD_READ_VAL: Record<string, Set<string>> = {
   tail: new Set(['-n', '-c', '--lines', '--bytes', '-s', '--sleep-interval', '--pid']), head: new Set(['-n', '-c', '--lines', '--bytes']),
   grep: new Set(['-e', '--regexp', '-f', '--file', '-m', '--max-count', '-A', '-B', '-C', '--after-context', '--before-context', '--context', '--include', '--exclude', '--exclude-dir', '--label', '-d', '--directories', '-D', '--devices', '--exclude-from', '--include-from']),
-  journalctl: new Set(['--file', '-D', '--directory', '-u', '--unit', '-n', '--lines', '-p', '--priority', '-S', '--since', '-U', '--until', '-o', '--output', '-t', '--identifier', '-b', '--boot']),
+  // not -n/--lines or -b/--boot: their value is optional, so the next word may be another option (`-b --file X`)
+  journalctl: new Set(['--file', '-D', '--directory', '-u', '--unit', '-p', '--priority', '-S', '--since', '-U', '--until', '-o', '--output', '-t', '--identifier']),
   ls: new Set(['-I', '--ignore', '-w', '--width', '-T', '--tabsize', '--format', '--sort', '--time', '--hide', '--block-size', '--quoting-style', '--time-style', '--indicator-style']),
   cat: new Set(),
 };
@@ -1038,6 +1039,13 @@ function remoteRule(name: string, rest: Arg[], c: Ctx, text: string) {
   const gone = () => push(c, text, ax('delete', 'local', 'irreversible'), `${what} cannot be undone on ${host}`);
   const outside = (action: Action, why: string) => push(c, text, ax(action, null, 'reversible'), `${why} on prod host ${host}`);
   const listed = (units: (string | null)[]) => units.length > 0 && units.every((u) => u !== null && prod!.services.some((s) => unitName(s) === unitName(u)));
+  if (prod && name === 'journalctl') {
+    // journalctl that deletes archived journals, or changes the journal or writes a file, is not a read
+    const opts = rest.map((a) => a.lit?.split('=')[0] ?? '');
+    if (opts.some((o) => o.startsWith('--vacuum-'))) return gone();
+    const w = opts.find((o) => ['--rotate', '--flush', '--sync', '--relinquish-var', '--smart-relinquish-var', '--setup-keys', '--update-catalog', '--cursor-file'].includes(o));
+    if (w) return outside('write', `journalctl ${w} changes the journal or writes a file`);
+  }
   if (prod && PROD_PATH_READ.has(name)) {
     const r = prodPathsInside(name, rest, c, prod.folders);
     return r.ok ? read() : outside('read', `${name} reads outside /var/log and the project folders: ${r.shown}`);
@@ -1094,7 +1102,7 @@ function remoteRule(name: string, rest: Arg[], c: Ctx, text: string) {
     if (['ps', 'logs', 'inspect', 'images'].includes(p1 ?? '')) return read();
     if (['restart', 'start', 'stop'].includes(p1 ?? '')) return prod && !listed(pos.slice(1)) ? outside('write', `${what}: a container the project does not list`) : change();
     // an image pulled on a prod host: its name (without registry and tag) must be a listed service
-    if (p1 === 'pull') return prod && !listed(pos.slice(1).map((im) => im?.replace(/[:@].*$/, '').split('/').pop() ?? null)) ? outside('write', 'docker pull: an image of no service the project lists') : change();
+    if (p1 === 'pull') return prod && !listed(pos.slice(1).map((im) => im?.split('/').pop()!.replace(/[:@].*$/, '') ?? null)) ? outside('write', 'docker pull: an image of no service the project lists') : change();
     if (['rm', 'rmi'].includes(p1 ?? '') || (p1 === 'system' && p2 === 'prune') || (p1 === 'volume' && p2 === 'rm')) return gone();
   }
   push(c, text, ax('write', 'local', null), `what ${name} does on ${host} is not known`);
