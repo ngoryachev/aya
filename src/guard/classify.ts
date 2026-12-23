@@ -1067,10 +1067,14 @@ function remoteRule(name: string, rest: Arg[], c: Ctx, text: string) {
       if (dir === null || !prod.folders.some((f) => inside(dir, f))) return outside('read', `git ${sub} outside the project folders`);
       const args = rest.slice(k + 1);
       if (args.some((a) => a.lit !== null && /^--output(=|$)/.test(a.lit))) return outside('write', `git ${sub} --output writes a file`);
-      // --no-index compares any two files on disk: they must lie in the folders (or be /dev/null)
-      if (args.some((a) => a.lit === '--no-index')) {
-        const files = args.filter((a) => !isOpt(a) && a.lit !== '--');
-        if (!files.every((a) => a.lit === '/dev/null' || prodPathOk(pathText(a), a.pattern !== null, c, prod.folders))) return outside('read', `git ${sub} --no-index reads outside /var/log and the project folders`);
+      // --no-index compares any two files on disk, and `git diff` falls into the same mode by itself for a path outside
+      // the working tree: every operand that is a path (with --no-index, every operand; without it, an absolute one, a
+      // `~` or one that climbs with `..`, or a computed one) must lie in the folders, or be /dev/null
+      if (sub === 'diff') {
+        const noIndex = args.some((a) => a.lit === '--no-index');
+        const reaches = (a: Arg) => noIndex || a.lit === null || /^[/~]/.test(a.lit) || a.lit.split('/').includes('..');
+        const files = args.filter((a) => !isOpt(a) && a.lit !== '--' && a.lit !== '/dev/null' && reaches(a));
+        if (!files.every((a) => prodPathOk(pathText(a), a.pattern !== null, c, prod.folders))) return outside('read', `git diff reads a file outside /var/log and the project folders`);
       }
       return read();
     }

@@ -26,3 +26,11 @@ describe('git on a prod host of the project', () => {
     expect(await cls('ssh 203.0.113.10 "cd /srv/orders && git diff --no-index /etc/shadow /dev/null"')).toBe('unknown');
   });
 });
+
+describe('git diff without --no-index on a prod host', () => {
+  // git diff compares two files on disk on its own (no --no-index needed) when a path lies outside the working tree
+  it('a path outside the working tree is read like --no-index and must lie in the folders', async () => {
+    for (const cmd of ['cd /srv/orders && git diff /etc/shadow /dev/null', 'git -C /srv/orders diff -- /etc/shadow /dev/null'])
+      expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('unknown');
+  });
+});
