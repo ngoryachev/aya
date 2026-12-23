@@ -304,6 +304,52 @@ const MIGRATIONS: string[] = [
   CREATE INDEX guard_checks_at ON guard_checks(at);
   CREATE INDEX guard_checks_class ON guard_checks(class, at);
   `,
+  // the guard's class table. The rows (the classes) are code; stored are only their settings: a level per role name
+  // (a role with no row gets 1), allow_always, and a project's own level per role. Prod hosts per project with their
+  // folders and services (JSON string arrays), and the listed outside hosts (project_id NULL: every project). Hosts are
+  // stored normalized by the code (lower case, no port, no brackets, no trailing dot), so the unique keys are on that.
+  // The log row gets what the table would decide: the level (a snapshot, NULL on older rows), whether the row is in
+  // the spot-check sample, and who looked at it and when. Seeded with the starting levels and the six well-known
+  // listed hosts; no CHECK constraints, the code checks the values
+  `
+  CREATE TABLE guard_classes (klass TEXT PRIMARY KEY, allow_always INTEGER NOT NULL DEFAULT 0);
+  CREATE TABLE guard_levels (klass TEXT NOT NULL, role TEXT NOT NULL, level INTEGER NOT NULL, PRIMARY KEY (klass, role));
+  CREATE TABLE guard_project_levels (project_id TEXT NOT NULL, klass TEXT NOT NULL, role TEXT NOT NULL, level INTEGER NOT NULL, PRIMARY KEY (project_id, klass, role));
+  CREATE TABLE guard_prod_hosts (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, host TEXT NOT NULL,
+    folders TEXT NOT NULL DEFAULT '[]', services TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, UNIQUE (project_id, host));
+  CREATE INDEX guard_prod_hosts_host ON guard_prod_hosts(host);
+  CREATE TABLE guard_listed_hosts (id TEXT PRIMARY KEY, host TEXT NOT NULL, project_id TEXT, created_at TEXT NOT NULL);
+  CREATE UNIQUE INDEX guard_listed_hosts_key ON guard_listed_hosts(host, COALESCE(project_id, ''));
+  ALTER TABLE guard_checks ADD COLUMN level INTEGER;
+  ALTER TABLE guard_checks ADD COLUMN sample INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE guard_checks ADD COLUMN reviewed_by TEXT;
+  ALTER TABLE guard_checks ADD COLUMN reviewed_at TEXT;
+  CREATE INDEX guard_checks_sample ON guard_checks(sample, at);
+  CREATE INDEX guard_checks_level ON guard_checks(level, at);
+  INSERT INTO guard_classes (klass) VALUES ('local'), ('local.irreversible'), ('repo.read'), ('repo.write'), ('repo.write.bulk'), ('repo.delete'), ('repo.deploy'),
+    ('prod.read'), ('prod.change'), ('prod.irreversible'), ('ext.read'), ('ext.read.other'), ('ext.send'), ('ext.irreversible'), ('unknown');
+  INSERT INTO guard_levels (klass, role, level) VALUES
+    ('local', 'pm', 3), ('local', 'techlead', 3), ('local', 'developer', 3), ('local', 'architect', 3), ('local', 'tester', 3),
+    ('local.irreversible', 'pm', 1), ('local.irreversible', 'techlead', 1), ('local.irreversible', 'developer', 1), ('local.irreversible', 'architect', 1), ('local.irreversible', 'tester', 1),
+    ('repo.read', 'pm', 3), ('repo.read', 'techlead', 3), ('repo.read', 'developer', 3), ('repo.read', 'architect', 3), ('repo.read', 'tester', 3),
+    ('repo.write', 'pm', 1), ('repo.write', 'techlead', 2), ('repo.write', 'developer', 2), ('repo.write', 'architect', 1), ('repo.write', 'tester', 1),
+    ('repo.write.bulk', 'pm', 1), ('repo.write.bulk', 'techlead', 1), ('repo.write.bulk', 'developer', 1), ('repo.write.bulk', 'architect', 1), ('repo.write.bulk', 'tester', 1),
+    ('repo.delete', 'pm', 1), ('repo.delete', 'techlead', 1), ('repo.delete', 'developer', 1), ('repo.delete', 'architect', 1), ('repo.delete', 'tester', 1),
+    ('repo.deploy', 'pm', 1), ('repo.deploy', 'techlead', 1), ('repo.deploy', 'developer', 1), ('repo.deploy', 'architect', 1), ('repo.deploy', 'tester', 1),
+    ('prod.read', 'pm', 1), ('prod.read', 'techlead', 3), ('prod.read', 'developer', 3), ('prod.read', 'architect', 2), ('prod.read', 'tester', 2),
+    ('prod.change', 'pm', 1), ('prod.change', 'techlead', 1), ('prod.change', 'developer', 1), ('prod.change', 'architect', 1), ('prod.change', 'tester', 1),
+    ('prod.irreversible', 'pm', 1), ('prod.irreversible', 'techlead', 1), ('prod.irreversible', 'developer', 1), ('prod.irreversible', 'architect', 1), ('prod.irreversible', 'tester', 1),
+    ('ext.read', 'pm', 3), ('ext.read', 'techlead', 3), ('ext.read', 'developer', 3), ('ext.read', 'architect', 3), ('ext.read', 'tester', 3),
+    ('ext.read.other', 'pm', 1), ('ext.read.other', 'techlead', 1), ('ext.read.other', 'developer', 1), ('ext.read.other', 'architect', 1), ('ext.read.other', 'tester', 1),
+    ('ext.send', 'pm', 1), ('ext.send', 'techlead', 2), ('ext.send', 'developer', 2), ('ext.send', 'architect', 1), ('ext.send', 'tester', 1),
+    ('ext.irreversible', 'pm', 1), ('ext.irreversible', 'techlead', 1), ('ext.irreversible', 'developer', 1), ('ext.irreversible', 'architect', 1), ('ext.irreversible', 'tester', 1),
+    ('unknown', 'pm', 1), ('unknown', 'techlead', 1), ('unknown', 'developer', 1), ('unknown', 'architect', 1), ('unknown', 'tester', 1);
+  INSERT INTO guard_listed_hosts (id, host, project_id, created_at) VALUES
+    ('lh_seed_1', 'api.github.com', NULL, '2026-12-23T00:00:00.000Z'), ('lh_seed_2', 'raw.githubusercontent.com', NULL, '2026-12-23T00:00:00.000Z'),
+    ('lh_seed_3', 'api.bitbucket.org', NULL, '2026-12-23T00:00:00.000Z'), ('lh_seed_4', 'localhost', NULL, '2026-12-23T00:00:00.000Z'),
+    ('lh_seed_5', '127.0.0.1', NULL, '2026-12-23T00:00:00.000Z'), ('lh_seed_6', '::1', NULL, '2026-12-23T00:00:00.000Z');
+  `,
 ];
 /** The migration that moved read results out of `messages`: the database is copied aside before it runs. */
 const CONSOLE_MIGRATION = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE read_bodies')) + 1;
@@ -317,12 +363,13 @@ const JSON_COLS: Record<string, string[]> = {
   decisions: ['options', 'proposed_decider', 'decider', 'reinforcement'],
   messages: ['violations', 'action', 'attachment'], checkpoints: ['payload', 'allowed', 'response'],
   packages: ['task_ids'], wakeups: ['payload'], tracker_issues: ['comments'], events: ['payload'], schedules: ['days', 'sources'], goals: ['layout'], watch_state: ['state'],
-  guard_checks: ['parts'],
+  guard_checks: ['parts'], guard_prod_hosts: ['folders', 'services'],
 };
 const BOOL_COLS: Record<string, string[]> = {
   personas: ['substitute_on', 'is_owner', 'handoff'], projects: ['isolated', 'watch_owner_slack'], tasks: ['taken_over', 'stale_base', 'merged'],
   decisions: ['reversible', 'proposed_pivotal', 'pivotal', 'by_substitute', 'needs_review', 'reviewed'],
   messages: ['edited', 'truncated'], style_lessons: ['active'], approval_rules: ['require_approval'], schedules: ['enabled'],
+  guard_classes: ['allow_always'], guard_checks: ['sample'],
 };
 
 const snake = (s: string) => s.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);

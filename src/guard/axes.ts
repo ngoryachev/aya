@@ -6,8 +6,8 @@
 export type Action = 'read' | 'write' | 'delete' | 'send' | 'deploy';
 /**
  * Where the part acts. `local`: the working copy and this machine; `repo`: a git remote by name, and `gh`; `prod`: a
- * host the project marks as production; `ext.listed`: a listed outside host (`LISTED_HOSTS`) or one the project marks
- * as its own; `ext.other`: any other outside host.
+ * host the project marks as production; `ext.listed`: an outside host on the listed-hosts table (global or the
+ * project's own); `ext.other`: any other outside host.
  */
 export type Place = 'local' | 'repo' | 'prod' | 'ext.listed' | 'ext.other';
 export type Reversibility = 'reversible' | 'irreversible';
@@ -37,6 +37,13 @@ export const STRICTNESS = [
   'prod.change', 'repo.write.bulk', 'unknown', 'local.irreversible', 'repo.delete', 'ext.irreversible',
   'repo.deploy', 'prod.irreversible',
 ] as const satisfies readonly ClassId[];
+
+/**
+ * The classes that cannot be undone. Kept here, once: the class table pins them to level 1 and breaks ties with them,
+ * and the model step (part 2) uses the same list.
+ */
+export const IRREVERSIBLE_CLASSES = ['local.irreversible', 'repo.delete', 'repo.deploy', 'prod.irreversible', 'ext.irreversible'] as const satisfies readonly ClassId[];
+export const isIrreversible = (k: ClassId): boolean => (IRREVERSIBLE_CLASSES as readonly ClassId[]).includes(k);
 
 export type CompareClasses = (a: ClassId, b: ClassId) => number;
 export const byStrictness: CompareClasses = (a, b) => STRICTNESS.indexOf(a) - STRICTNESS.indexOf(b);

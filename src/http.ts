@@ -21,6 +21,7 @@ import { consoleApi } from './console-api.js';
 import { watchSourcesSchema } from './watch.js';
 import { eventsWithArchive } from './archive.js';
 import { COOKIE_DAYS, checkPass, ensureToken } from './login-pass.js';
+import { CLASSES } from './guard/axes.js';
 
 const UI_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'ui');
 const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
@@ -205,7 +206,8 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
   app.get('/api/knowledge', read(DEPS.knowledge, () => api.knowledge()));
   app.get('/api/world', read(DEPS.world, (c) => api.world(q(c, 'project'))));
   app.get('/api/packages', read(DEPS.packages, (c) => api.packages(q(c, 'project'))));
-  app.get('/api/guard', read(DEPS.guard, (c) => api.guardChecks(q(c, 'project'), q(c, 'class'), q(c, 'agent'), q(c, 'cursor'), q(c, 'limit'))));
+  app.get('/api/guard', read(DEPS.guard, (c) => api.guardChecks(q(c, 'project'), q(c, 'class'), q(c, 'agent'), q(c, 'cursor'), q(c, 'limit'), { review: q(c, 'review') === '1', sample: q(c, 'sample') === '1' })));
+  app.get('/api/guard/table', read(DEPS.guardTable, (c) => api.guardTable(q(c, 'project'))));
 
   // ------------------------------------------------------------------ everything the UI shows, in one read
   const pins = (): string[] => { try { return JSON.parse(db.setting('assignments.pinned') ?? '[]') as string[]; } catch { return []; } };
@@ -420,6 +422,14 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
   app.post('/api/decisions/:id/postpone', (c) => c.json(team.decisions.postpone(c.req.param('id'))));
   app.post('/api/decisions/:id/resume', (c) => c.json(team.decisions.resume(c.req.param('id'))));
   app.post('/api/decisions/:id/cancel', async (c) => { const b = z.object({ reason: z.string().optional() }).parse(await c.req.json().catch(() => ({}))); return c.json(team.decisions.cancel(c.req.param('id'), OWNER, b.reason)); });
+  // ------------------------------------------------------------------ the guard's class table and hosts (limits are checked by the team: 400)
+  app.post('/api/guard/levels', async (c) => { const b = z.object({ klass: z.enum(CLASSES), role: z.string().min(1), level: z.number().int().min(1).max(3).nullable(), projectId: z.string().nullable().optional() }).parse(await c.req.json()); team.guardTable.setLevel(b.klass, b.role, b.level, b.projectId ?? null); return c.json({ ok: true }); });
+  app.post('/api/guard/allow-always', async (c) => { const b = z.object({ klass: z.enum(CLASSES), on: z.boolean() }).parse(await c.req.json()); team.guardTable.setAllowAlways(b.klass, b.on); return c.json({ ok: true }); });
+  app.post('/api/guard/prod-hosts', async (c) => { const b = z.object({ id: z.string().nullable().optional(), projectId: z.string(), host: z.string().min(1).max(300), folders: z.array(z.string().max(500)).max(50).default([]), services: z.array(z.string().max(200)).max(50).default([]) }).parse(await c.req.json()); return c.json(team.guardHosts.setProdHost(b), b.id ? 200 : 201); });
+  app.delete('/api/guard/prod-hosts/:id', (c) => { team.guardHosts.removeProdHost(c.req.param('id')); return c.json({ ok: true }); });
+  app.post('/api/guard/listed-hosts', async (c) => { const b = z.object({ host: z.string().min(1).max(300), projectId: z.string().nullable().optional() }).parse(await c.req.json()); return c.json(team.guardHosts.addListed(b), 201); });
+  app.delete('/api/guard/listed-hosts/:id', (c) => { team.guardHosts.removeListed(c.req.param('id')); return c.json({ ok: true }); });
+  app.post('/api/guard/checks/:id/reviewed', async (c) => { const b = z.object({ reviewed: z.boolean().default(true) }).parse(await c.req.json().catch(() => ({}))); return c.json(team.guardTable.markReviewed(c.req.param('id'), b.reviewed)); });
   app.post('/api/autonomy', async (c) => { const b = z.object({ roleId: z.string(), klass, level: z.number().int().min(1).max(3).nullable(), projectId: z.string().nullable().optional() }).parse(await c.req.json()); team.decisions.setLevel(b.roleId, b.klass, b.level, b.projectId ?? null); return c.json({ ok: true }); });
 
   // ------------------------------------------------------------------ gateway

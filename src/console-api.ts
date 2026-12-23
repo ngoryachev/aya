@@ -317,15 +317,23 @@ export function consoleApi(team: Team, runtime: Runtime) {
   const agents = (q?: string | null) => { const projectId = projectIdOf(q); return { projectId, agents: projectId ? agentsOf(projectId, 1500) : [] }; };
 
   // ------------------------------------------------------------------ the guard's check log
-  /** The shadow log of the agents' shell commands, newest first, in pages: filtered by class and agent, with counts by class. Last 30 days (the rest is archived). */
-  function guardChecks(q: string | null | undefined, klass?: string, agentId?: string, c?: string, limit?: string) {
+  /**
+   * The shadow log of the agents' shell commands, newest first, in pages: filtered by class, agent, rows for review
+   * (level 2) and rows in the spot check, with counts by class and of the two flags. Last 30 days (the rest is archived).
+   */
+  function guardChecks(q: string | null | undefined, klass?: string, agentId?: string, c?: string, limit?: string, f: { review?: boolean; sample?: boolean } = {}) {
     const projectId = projectIdOf(q);
-    const empty = { projectId, items: [], next: null, classes: CLASSES, strictness: STRICTNESS, counts: {} as Record<string, number>, agents: [] as { id: string; alias: string }[] };
+    const empty = { projectId, items: [], next: null, classes: CLASSES, strictness: STRICTNESS, counts: {} as Record<string, number>, flags: { review: 0, sample: 0 }, agents: [] as { id: string; alias: string }[] };
     if (!projectId) return empty;
     const projectAgents = team.agents(projectId).map((a) => ({ id: a.id, alias: a.alias }));
     if (klass && !(CLASSES as readonly string[]).includes(klass)) return { ...empty, agents: projectAgents };
     const where = ['project_id = ?']; const params: SqlValue[] = [projectId];
     if (agentId) { where.push('agent_id = ?'); params.push(agentId); }
+    const flagRow = db.query<{ review: number | null; sample: number | null }>(`SELECT SUM(level = 2) review, SUM(sample) sample FROM guard_checks WHERE ${where.join(' AND ')}`, ...params)[0];
+    const flags = { review: flagRow?.review ?? 0, sample: flagRow?.sample ?? 0 };
+    // "for review" is level 2: derived from the level, not stored
+    if (f.review) where.push('level = 2');
+    if (f.sample) where.push('sample = 1');
     const counts = Object.fromEntries(db.query<{ k: string; n: number }>(`SELECT class k, COUNT(*) n FROM guard_checks WHERE ${where.join(' AND ')} GROUP BY class`, ...params).map((r) => [r.k, r.n]));
     if (klass) { where.push('class = ?'); params.push(klass); }
     const n = limitOf(limit); const k = after(cursor.decode(c), 'at', 'id');
@@ -333,12 +341,19 @@ export function consoleApi(team: Team, runtime: Runtime) {
     const page = rows.slice(0, n); const last = page[page.length - 1];
     const alias = new Map(projectAgents.map((a) => [a.id, a.alias]));
     return {
-      projectId, classes: CLASSES, strictness: STRICTNESS, counts, agents: projectAgents,
-      items: page.map((r) => ({ id: r.id, at: r.at, toolUseId: r.toolUseId, command: r.command, class: r.class, parts: r.parts ?? [], why: r.why, mode: r.mode, decision: r.decision, source: r.source, agentId: r.agentId, agent: alias.get(r.agentId) ?? r.agentId, role: r.role, taskId: r.taskId })),
+      projectId, classes: CLASSES, strictness: STRICTNESS, counts, flags, agents: projectAgents,
+      items: page.map((r) => ({ id: r.id, at: r.at, toolUseId: r.toolUseId, command: r.command, class: r.class, parts: r.parts ?? [], why: r.why, mode: r.mode, decision: r.decision, source: r.source, agentId: r.agentId, agent: alias.get(r.agentId) ?? r.agentId, role: r.role, taskId: r.taskId,
+        level: r.level ?? null, sample: !!r.sample, reviewedBy: r.reviewedBy ?? null, reviewedAt: r.reviewedAt ?? null })),
       next: rows.length > n && last ? cursor.encode(last.at, last.id) : null,
     };
   }
 
-  return { projectIdOf, assignmentsOf, exportAll, agentsOf, metrics, meta, summary, tasks, task, decisions, decision, messages, message, thread, messageStats, inbox, assignments, assignment, projectMemory, globalMemory, agentMemory, roleText, lessons, autonomy, knowledge, world, packages, agents, guardChecks };
+  /** The guard's class table with the hosts of the project: what the "Таблица классов" page shows. */
+  function guardTable(q: string | null | undefined) {
+    const projectId = projectIdOf(q);
+    return { ...team.guardTable.view(projectId), prodHosts: projectId ? team.guardHosts.prodHosts(projectId) : [], listedHosts: team.guardHosts.listedHosts(projectId) };
+  }
+
+  return { projectIdOf, assignmentsOf, exportAll, agentsOf, metrics, meta, summary, tasks, task, decisions, decision, messages, message, thread, messageStats, inbox, assignments, assignment, projectMemory, globalMemory, agentMemory, roleText, lessons, autonomy, knowledge, world, packages, agents, guardChecks, guardTable };
 }
 export type ConsoleApi = ReturnType<typeof consoleApi>;

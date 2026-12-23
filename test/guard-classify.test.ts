@@ -1,12 +1,17 @@
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { classify, defaultTmpDirs, EMPTY_HOSTS, MAX_DEPTH, type GuardEnv, type HostProvider } from '../src/guard/classify.js';
+import { classify, defaultTmpDirs, EMPTY_HOSTS, LISTED_HOSTS, MAX_DEPTH, type GuardEnv, type HostProvider } from '../src/guard/classify.js';
+import { staticHosts } from '../src/guard/hosts.js';
 import { byStrictness, type ClassId } from '../src/guard/axes.js';
 import { denyList } from '../src/workspace.js';
 
 const CWD = '/opt/demo/wc';
-const HOSTS: HostProvider = { place: (h) => (h === '203.0.113.10' ? 'prod' : h === 'status.example.com' ? 'ext.listed' : null) };
+// the listed hosts the database is seeded with, one listed of the project's own, and a prod host with its folders and services
+const HOSTS: HostProvider = staticHosts({
+  prod: { '203.0.113.10': { folders: ['/srv/orders'], services: ['orders-api', 'demo', 'nginx.service'] } },
+  listed: [...LISTED_HOSTS, 'status.example.com'], foreign: ['198.51.100.20'],
+});
 const env = (o: Partial<GuardEnv> = {}): GuardEnv => ({ cwd: CWD, tmpDirs: defaultTmpDirs(), protectedBranches: ['main', 'master', 'develop'], branchOf: async () => 'feat', hosts: HOSTS, ...o });
 const cls = async (cmd: string, o: Partial<GuardEnv> = {}) => (await classify(cmd, env(o))).class;
 
@@ -233,5 +238,47 @@ describe('classifier: more cases', () => {
       const c = await cls(cmd!, { protectedBranches: ['main', 'master', 'develop', 'release'] });
       expect(c === 'local.irreversible' || (c.startsWith('repo.') && c !== 'repo.read' && c !== 'repo.write'), `${pattern} → ${cmd} → ${c}`).toBe(true);
     }
+  });
+});
+
+describe('classifier: a prod host of the project, by its folders and services', () => {
+  it('reads under /var/log or a project folder are prod.read; anywhere else is unknown', async () => {
+    for (const cmd of ['tail -n 50 /var/log/syslog', 'cat /srv/orders/config.yml', 'ls -la /srv/orders', 'grep -i error /var/log/nginx/error.log', 'head -c 100 /srv/orders/a.log /var/log/x', 'grep -e x -e y /srv/orders/a', 'cat /srv/orders/*.log'])
+      expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('prod.read');
+    for (const cmd of ['cat /etc/passwd', 'tail x.log', 'ls', 'cat ~/.bashrc', 'cat /srv/orders/../billing/db.yml', 'cat /srv/ordersX/a', 'grep error /etc/shadow', 'cat /srv/orders/.*/x'])
+      expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('unknown');
+    // a known remote cd makes a relative path count
+    expect(await cls('ssh 203.0.113.10 "cd /srv/orders && tail -n 20 app.log"')).toBe('prod.read');
+    expect(await cls('ssh 203.0.113.10 "cd /tmp && tail app.log"')).toBe('unknown');
+    // reads without paths stay prod.read
+    for (const cmd of ['uptime', 'df -h', 'free -m', 'ps aux', 'journalctl -u orders-api -n 50', 'docker ps']) expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('prod.read');
+    // the why says what lay outside
+    expect((await classify('ssh 203.0.113.10 "cat /etc/passwd"', env())).why).toMatch(/outside \/var\/log and the project folders: \/etc\/passwd/);
+  });
+
+  it('a listed service restarted is prod.change; an unlisted one, or none named, is unknown', async () => {
+    for (const cmd of ['systemctl restart orders-api', 'systemctl reload orders-api.service', 'systemctl restart nginx', 'service orders-api restart', 'docker compose restart orders-api', 'docker-compose up -d orders-api', 'docker restart demo'])
+      expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('prod.change');
+    for (const cmd of ['systemctl restart billing', 'systemctl restart', 'service billing restart', 'docker compose restart', 'docker compose up -d orders-api billing', 'docker-compose pull', 'docker stop billing'])
+      expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('unknown');
+    expect(await cls('ssh 203.0.113.10 "systemctl status orders-api"')).toBe('prod.read');
+    expect(await cls('ssh 203.0.113.10 "systemctl status billing"')).toBe('unknown');
+    expect(await cls('ssh 203.0.113.10 "service orders-api status"')).toBe('prod.read');
+    // irreversible rules stay as they are
+    expect(await cls('ssh 203.0.113.10 "docker compose down"')).toBe('prod.irreversible');
+    expect(await cls('ssh 203.0.113.10 "rm -rf /srv/orders/tmp"')).toBe('prod.irreversible');
+  });
+
+  it('a prod host of another project is unknown here, even over a listed entry; a listed host is not prod', async () => {
+    expect(await cls('ssh 198.51.100.20 "uptime"')).toBe('unknown');
+    expect(await cls('curl https://status.example.com/health')).toBe('ext.read');
+    expect(await cls('ssh status.example.com "uptime"')).toBe('ext.read');
+  });
+
+  it('without the provider\'s prod lists a prod host has no folders and no services', async () => {
+    const bare: HostProvider = { place: (h) => (h === '203.0.113.10' ? 'prod' : null) };
+    expect(await cls('ssh 203.0.113.10 "tail /var/log/syslog"', { hosts: bare })).toBe('prod.read');
+    expect(await cls('ssh 203.0.113.10 "cat /srv/orders/a"', { hosts: bare })).toBe('unknown');
+    expect(await cls('ssh 203.0.113.10 "systemctl restart orders-api"', { hosts: bare })).toBe('unknown');
   });
 });

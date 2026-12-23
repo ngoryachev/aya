@@ -6,7 +6,6 @@ import type { Agent, AgentRun, Checkpoint, Decision, Message, Project, Role, Tas
 import type { OwnerMessage } from './gateway.js';
 import { protectedBranches, type Workspace, type Workspaces } from './workspace.js';
 import { guardMode, type GuardRunCtx } from './guard/hook.js';
-import { EMPTY_HOSTS } from './guard/classify.js';
 import { maskValues } from './guard/mask.js';
 import { SYSTEM, type Team } from './team.js';
 import { toolsFor, type ToolCtx, type ToolDef } from './tools.js';
@@ -202,8 +201,10 @@ export class Runtime {
       return {
         agentId: agent.id, role: role.name, projectId: project.id, taskId,
         protectedBranches: protectedBranches(...team.repos(project).map((r) => r.baseBranch)),
-        cwd: workspace.path, secrets: maskValues({ wsEnv: workspace.env, team }), mode: guardMode(team.db), hosts: EMPTY_HOSTS,
-        record: (row) => { team.db.insert('guard_checks', row); },
+        cwd: workspace.path, secrets: maskValues({ wsEnv: workspace.env, team }), mode: guardMode(team.db),
+        hosts: team.guardHosts.provider(project.id),
+        table: { levels: () => team.guardTable.levels(role.name, project.id) },
+        record: (row) => { team.guardTable.record(row); },
       };
     } catch (e) {
       console.warn(`[aya] guard shadow off for this turn: ${e instanceof Error ? e.message : String(e)}`);

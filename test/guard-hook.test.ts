@@ -15,6 +15,9 @@ import { Db, now } from '../src/db.js';
 import { guardMode, shadowHook, type GuardCheckRow, type GuardRunCtx } from '../src/guard/hook.js';
 import { EMPTY_HOSTS } from '../src/guard/classify.js';
 import { CLASSES_VERSION } from '../src/guard/axes.js';
+import { DEFAULT_LEVELS } from '../src/guard/table.js';
+import { makeTeam } from './fakes.js';
+import { createProject } from '../src/seed.js';
 import { PARSER_VERSION } from '../src/guard/classify.js';
 import { SdkRunner } from '../src/sdk-runner.js';
 import type { RunSpec } from '../src/runtime.js';
@@ -46,6 +49,8 @@ describe.each(['current', 'table'] as const)('shadow hook with guard=%s', (setti
     expect(more).toHaveLength(0);
     expect(r).toMatchObject({ toolUseId: 'toolu_demo_1', command: 'git push origin main && echo ***', class: 'repo.deploy', source: 'parser', decision: 'shadow', mode: setting,
       agentId: 'a_demo', role: 'developer', projectId: 'p_demo', taskId: 't_demo', why: 'push to protected branch main', parserVersion: PARSER_VERSION, classesVersion: CLASSES_VERSION });
+    // with no table every class is at 1: the would-be level, not in the sample, nobody looked yet
+    expect(r).toMatchObject({ level: 1, sample: false, reviewedBy: null, reviewedAt: null });
     expect(r!.id).toMatch(/^gc_/);
     expect(r!.at).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
     expect(r!.at.length).toBe(now().length);
@@ -55,11 +60,41 @@ describe.each(['current', 'table'] as const)('shadow hook with guard=%s', (setti
     ]);
   });
 
+  it('the table gives the level and decides which part of a compound command is the strictest', async () => {
+    const levels = { ...DEFAULT_LEVELS, 'repo.write': 2 as const, 'ext.read.other': 3 as const };
+    const { ctx, rows } = setup({ table: { levels: () => levels } });
+    expect(await shadowHook(ctx)(input('git push origin feat && curl https://example.org/a.json'), 'toolu_t', signal)).toEqual({ continue: true });
+    // by the fixed order ext.read.other would win; by the table repo.write (level 2) is stricter than level 3
+    expect(rows()[0]).toMatchObject({ class: 'repo.write', level: 2, sample: false });
+  });
+
+  it('through the team: the role\'s levels in the project, the sample decided on the write, the hook still goes on', async () => {
+    const c = makeTeam(); c.db.setSetting('guard', setting);
+    const p = createProject(c.team, { name: 'Демо', goal: 'цель', executor: 'fake', start: false });
+    let roll = 0;
+    (c.team as any).random = () => (roll++ === 0 ? 0 : 0.99);
+    const ctx: GuardRunCtx = {
+      agentId: 'a_demo', role: 'developer', projectId: p.id, taskId: null, protectedBranches: ['main'], cwd: '/opt/demo/wc', secrets: [], mode: guardMode(c.db),
+      hosts: c.team.guardHosts.provider(p.id), table: { levels: () => c.team.guardTable.levels('developer', p.id) }, record: (row) => { c.team.guardTable.record(row); }, branchOf: async () => 'feat',
+    };
+    for (const [cmd, id] of [['gh pr view 1', 'toolu_1'], ['git push origin feat', 'toolu_2'], ['npm test', 'toolu_3'], ['curl https://api.github.com/user', 'toolu_4']] as const)
+      expect(await shadowHook(ctx)(input(cmd), id, signal)).toEqual({ continue: true });
+    const got = Object.fromEntries(c.db.all<GuardCheckRow>('guard_checks').map((r) => [r.toolUseId, [r.class, r.level, r.sample, r.mode]]));
+    expect(got).toEqual({ toolu_1: ['repo.read', 3, true, setting], toolu_2: ['repo.write', 2, false, setting], toolu_3: ['local', 3, false, setting], toolu_4: ['ext.read', 3, false, setting] });
+  });
+
   it('a missing tool_use_id is NULL; the SDK argument is used when the input has none', async () => {
     const { ctx, rows } = setup();
     await shadowHook(ctx)(input('ls'), undefined, signal);
     await shadowHook(ctx)(input('pwd'), 'toolu_arg', signal);
     expect(rows().map((r) => r.toolUseId).sort()).toEqual([null, 'toolu_arg'].sort());
+  });
+
+  it('a table that cannot be read still gives the row, at level 1', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { ctx, rows } = setup({ table: { levels: () => { throw new Error('database is locked'); } } });
+    expect(await shadowHook(ctx)(input('gh pr view 1'), 'toolu_z', signal)).toEqual({ continue: true });
+    expect(rows()[0]).toMatchObject({ class: 'repo.read', level: 1 });
   });
 
   it('a classifier that throws gives an unknown row with the reason, and the turn goes on', async () => {
