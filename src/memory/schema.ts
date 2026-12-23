@@ -71,6 +71,8 @@ export interface ValidateCtx {
   journalHashes: Set<string>;
   /** What each entry went into, in the version the pass started from: the provenance of the topics' text. */
   consumedBase?: Record<string, string>;
+  /** Texts of the entries by hash (the journal and the withdrawn ones): to tell which entry a removed text came from. */
+  entryTexts?: Map<string, string>;
   /** Texts of the section's approved and proposed rules, normalized. */
   ruleTexts: Set<string>;
   /** Texts of the rules the owner took away, normalized: one proposed again is not a rule. */
@@ -103,9 +105,26 @@ const norm = (s: string) => s.replace(/\s+/g, ' ').trim().toLowerCase();
  * one. Without it (several entries in the topic and the model named none), only a word-for-word match counts: the
  * entry's text, without its date and tag, is in the restored text or the other way round. Similar wording is not enough.
  */
+/** Word stems: the first five letters of each word of three letters or more (ё read as е). */
+const stems = (text: string) => new Set((text.toLowerCase().replace(/ё/g, 'е').match(/[\p{L}\p{N}]{3,}/gu) ?? []).map((w) => w.slice(0, 5)));
+const entryBody = (text: string) => text.replace(/^- \d{4}-\d{2}-\d{2}(?: \[[^\]\n]*\])?: /, '');
+/**
+ * Which of a topic's entries a removed text came from, when the model did not say: the entry that shares the most
+ * word stems with it, only if it shares at least half of the text's stems and clearly more than any other entry of the
+ * topic. Facts of one topic share their subject words, so the decision is relative to the topic's other entries; a tie
+ * or a weak match records nothing. Recorded once, when the pass removes the text.
+ */
+export function likelySource(removed: string, candidates: { hash: string; text: string }[]): string[] {
+  const s = stems(removed); if (!s.size) return [];
+  const scored = candidates.map((c) => { const e = stems(entryBody(c.text)); let n = 0; for (const t of s) if (e.has(t)) n++; return { hash: c.hash, score: n / s.size }; })
+    .sort((a, b) => b.score - a.score);
+  const [best, next] = scored;
+  if (!best || best.score < 0.5 || (next && next.score >= best.score)) return [];
+  return [best.hash];
+}
 export function restoredFrom(r: { before: string; from?: string[] }, w: { hash: string; text: string }): boolean {
   if (r.from?.length) return r.from.includes(w.hash);
-  const a = norm(r.before); const b = norm(w.text.replace(/^- \d{4}-\d{2}-\d{2}(?: \[[^\]\n]*\])?: /, ''));
+  const a = norm(r.before); const b = norm(entryBody(w.text));
   return !!a && !!b && (a.includes(b) || b.includes(a));
 }
 const fail = (code: string, detail: string): Verdict => ({ ok: false, code, detail: detail.slice(0, 500) });
@@ -225,7 +244,8 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
   for (const c of a.changes) {
     const own = entriesOf(c.topic);
     if (c.from) for (const h of c.from) if (!own.includes(h)) return fail('change_from', `${c.topic}: запись ${h.slice(0, 12)} не попадала в эту тему`);
-    changes.push({ ...c, from_hashes: c.from ? [...new Set(c.from)] : own.length === 1 ? own : [] });
+    const guess = () => likelySource(c.before, own.filter((h) => ctx.entryTexts?.has(h)).map((h) => ({ hash: h, text: ctx.entryTexts!.get(h)! })));
+    changes.push({ ...c, from_hashes: c.from ? [...new Set(c.from)] : own.length === 1 ? own : guess() });
   }
   // ---- what the owner put back is not taken away again without a newer refutation
   for (const r of input.restored_changes) {

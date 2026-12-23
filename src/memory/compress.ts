@@ -227,7 +227,7 @@ export class MemoryCompressor {
     const norm = (t: string) => t.replace(/\s+/g, ' ').trim().toLowerCase();
     const ruleTexts = new Set(store.rules(scope, id, ['proposed', 'approved']).map((r) => norm(r.text)));
     const removedRuleTexts = new Set(store.rules(scope, id, ['removed']).map((r) => norm(r.text)));
-    const ctx = () => ({ input, current: base?.snapshot.topics ?? [], consumedBase: base?.consumed ?? {}, journalHashes: new Set(entries(store.journal(scope, id)).map((e) => e.hash)), ruleTexts, removedRuleTexts, now: this.iso() });
+    const ctx = () => ({ input, current: base?.snapshot.topics ?? [], consumedBase: base?.consumed ?? {}, entryTexts: new Map([...store.section(scope, id).withdrawn.map((w) => [w.hash, w.text] as const), ...entries(store.journal(scope, id)).map((e) => [e.hash, e.text] as const)]), journalHashes: new Set(entries(store.journal(scope, id)).map((e) => e.hash)), ruleTexts, removedRuleTexts, now: this.iso() });
     const system = this.system();
     let cost = 0; const notes: string[] = [];
 

@@ -377,3 +377,49 @@ describe('memory compression: edge cases', () => {
     });
   }
 });
+
+describe('memory compression: edge cases (retold topics)', () => {
+  // The pass prompt asks the model to write a topic as coherent text, not to copy entries, so the topic line is usually a
+  // retelling of its entry. With several entries in the topic and no provenance recorded, the restore must still not deadlock.
+  for (const order of ['withdraw-then-restore', 'restore-then-withdraw'] as const) {
+    it(`a retold topic with several entries: ${order} of the entry a removed line came from does not deadlock the passes`, async () => {
+      const m = memTeam();
+      m.note('Релизы выкладываем по пятницам после обеда.');
+      m.note('Склад находится в Твери.');
+      await goLive(m, 'project', m.p.id, (input) => ({ ...plainAnswer(input),
+        topics: [{ slug: 'notes', title: 'Заметки', summary: 'Разное из журнала', place: 'body', text: 'Склад: Тверь.\nВыкладка по пятницам.' }] }));
+      expect(m.team.memory.topics('project', m.p.id)[0]!.text).toBe('Склад: Тверь.\nВыкладка по пятницам.');
+      m.note('Выкладка по вторникам.');
+      m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
+        topics: [{ slug: 'notes', text: 'Склад: Тверь.\nВыкладка по вторникам.' }],
+        changes: [{ kind: 'removed', topic: 'notes', before: 'Выкладка по пятницам.', after: 'Выкладка по вторникам.', reason: 'сменилось', source_ref: `entry:${input.tail[0]!.hash}` }],
+      }) }));
+      expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
+      const withdraw = () => {
+        const before = m.project().memory;
+        const after = before.split('\n').filter((l) => !l.includes('пятницам')).join('\n');
+        m.team.memory.journalEdited('project', m.p.id, before, after);
+        m.db.update('projects', m.p.id, { memory: after });
+        expect(m.team.memory.section('project', m.p.id).withdrawn).toHaveLength(1);
+      };
+      const restore = () => m.team.memory.restoreChange(m.team.memory.changes('project', m.p.id)[0]!.id);
+      if (order === 'withdraw-then-restore') { withdraw(); await new Promise((r) => setTimeout(r, 5)); restore(); }
+      else { restore(); await new Promise((r) => setTimeout(r, 5)); withdraw(); }
+      const now = m.team.memory.topics('project', m.p.id)[0]!.text;
+      expect(now).toContain('Выкладка по пятницам.');
+      const tries: ((input: PassInput) => unknown)[] = [
+        (input) => plainAnswer(input, { topics: [{ slug: 'notes', text: now.replace(/\n?Выкладка по пятницам\./, '') }],
+          changes: [{ kind: 'removed', topic: 'notes', before: 'Выкладка по пятницам.', after: '', reason: 'запись снята', source_ref: `withdrawn:${input.withdrawn[0]!.hash}` }] }),
+        (input) => plainAnswer(input),
+      ];
+      const results: string[] = [];
+      for (const t of tries) {
+        m.model.answers.push((input: PassInput) => ({ output: t(input) }));
+        const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
+        results.push(`${r.status}: ${r.reason ?? ''}`);
+        if (r.status === 'live') break;
+      }
+      expect(results.some((x) => x.startsWith('live')), results.join('\n')).toBe(true);
+    });
+  }
+});

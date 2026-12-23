@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { compressAnswer, restoredFrom, validate, type PassInput, type ValidateCtx } from '../src/memory/schema.js';
+import { compressAnswer, likelySource, restoredFrom, validate, type PassInput, type ValidateCtx } from '../src/memory/schema.js';
 import type { MemoryTopic } from '../src/types.js';
 import { plainAnswer } from './fakes.js';
 import { memTeam, goLive } from './memory-fixture.js';
@@ -194,6 +194,17 @@ describe('memory pass answer: checks in code', () => {
     expect(restoredFrom({ before: 'Выкладка  по пятницам.' }, fri)).toBe(true);
     expect(restoredFrom({ before: 'Склад в Твери закрыт по понедельникам.' }, { hash: H(5), text: '- 2026-03-02: Склад в Твери закрыт по субботам.' })).toBe(false);
     expect(restoredFrom({ before: 'Выкладку делаем по пятницам.' }, fri)).toBe(false);   // a retelling needs recorded provenance
+  });
+
+  it('likelySource picks the entry of the topic a removed line clearly came from, and nothing on a tie or a weak match', () => {
+    const e = (n: number, text: string) => ({ hash: H(n), text: `- 2026-03-02: ${text}` });
+    // a retelling goes to the entry it retells, not to the other fact of the topic
+    expect(likelySource('Выкладка по пятницам.', [e(1, 'Релизы выкладываем по пятницам после обеда.'), e(2, 'Склад находится в Твери.')])).toEqual([H(1)]);
+    // facts sharing their subject words: the distinctive word decides
+    expect(likelySource('Склад в Твери закрыт по понедельникам.', [e(3, 'Склад в Твери закрыт по субботам.'), e(4, 'Склад в Твери закрыт по понедельникам.')])).toEqual([H(4)]);
+    // a tie (the negation is too short to count) or a weak match records nothing
+    expect(likelySource('Выкладка по пятницам не разрешена.', [e(5, 'Выкладка по пятницам разрешена.'), e(6, 'Выкладка по пятницам не разрешена.')])).toEqual([]);
+    expect(likelySource('Чайники только белые.', [e(7, 'Склад находится в Твери.'), e(8, 'Релизы по средам.')])).toEqual([]);
   });
 
   it('the JSON schema the model is held to is the zod schema', () => {
