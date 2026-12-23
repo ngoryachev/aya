@@ -2,7 +2,7 @@ import { createSdkMcpServer, query, tool } from '@anthropic-ai/claude-agent-sdk'
 import type { McpHttpServerConfig, McpStdioServerConfig, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { RoleMcpServer } from './types.js';
 import { callTool, WEB_TOOLS } from './tools.js';
-import type { AgentRunner, RunResult, RunSpec } from './runtime.js';
+import type { AgentRunner, RunResult, RunSpec, TurnUsage } from './runtime.js';
 import { shadowHook } from './guard/hook.js';
 
 const BLOCKED = ['Bash', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'WebFetch', 'WebSearch', 'Agent', 'Task', 'AskUserQuestion', 'TodoWrite'];
@@ -48,6 +48,22 @@ export function roleServers(list: RoleMcpServer[], secret: (name: string) => str
     allowed.push(...m.tools.map((t) => `mcp__${m.name}__${t}`));
   }
   return { servers, allowed };
+}
+
+/**
+ * The tokens of a turn from the `usage` of the SDK's result message (main loop only). A field the SDK did not send
+ * stays null, never 0; the cache write falls back to the sum of its 5-minute and 1-hour parts. No usage at all: undefined.
+ */
+export function usageOf(u: unknown): TurnUsage | undefined {
+  if (!u || typeof u !== 'object') return undefined;
+  const o = u as Record<string, unknown>;
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  let cacheCreation = num(o.cache_creation_input_tokens);
+  if (cacheCreation === null && o.cache_creation && typeof o.cache_creation === 'object') {
+    const c = o.cache_creation as Record<string, unknown>; const m5 = num(c.ephemeral_5m_input_tokens); const h1 = num(c.ephemeral_1h_input_tokens);
+    if (m5 !== null || h1 !== null) cacheCreation = (m5 ?? 0) + (h1 ?? 0);
+  }
+  return { input: num(o.input_tokens), output: num(o.output_tokens), cacheCreation, cacheRead: num(o.cache_read_input_tokens) };
 }
 
 const userMessage = (text: string): SDKUserMessage => ({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null } as SDKUserMessage);
@@ -100,6 +116,7 @@ export class SdkRunner implements AgentRunner {
         }
         if (m.type === 'result') {
           result.sessionId = m.session_id || result.sessionId; result.costUsd = m.total_cost_usd ?? 0; result.turns = m.num_turns ?? 0;
+          result.usage = usageOf(m.usage);
           if (m.subtype === 'success') result.text = m.result ?? '';
           else result.error = `${m.subtype}${'errors' in m && Array.isArray(m.errors) && m.errors.length ? `: ${m.errors.join('; ')}` : ''}`;
           finish();

@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 import { PREVIEW, newId, now } from './db.js';
 import type { Agent, Contact, Decision, Message, MessageKind, Persona, Project, StyleLesson, TrackerIssue } from './types.js';
 import { OWNER, SYSTEM, TeamError, type Team } from './team.js';
-import type { Reader } from './connector.js';
+import type { Reader, WatchRead, WatchReadResult } from './connector.js';
 
 /** A way to reach people. Real adapters (Slack, mail) implement this; the mock one only records. */
 export interface Channel {
@@ -21,6 +21,8 @@ export interface Channel {
   /** Messages written after `after` (unix seconds) in threads and direct conversations the account's owner takes part in, oldest first, and who the owner is. */
   /** `full`: the page holds as many messages as a page can, and more may follow its newest one. */
   ownerConversations?(after: string, self: string | null): Promise<{ self: string | null; items: OwnerMessage[]; full?: boolean }>;
+  /** New messages of channels or threads after the given moments, for the watchers: one result per read. */
+  history?(reads: WatchRead[]): Promise<WatchReadResult[]>;
   /** Puts a reaction on a message of a conversation. */
   react?(conversation: string, ts: string, emoji: string): Promise<void>;
   /** Whether the conversation already has a message with this phrase. */
@@ -81,7 +83,11 @@ export interface Tracker {
   open(input: { project: string; type: string; title: string; description: string; labels: string[]; components?: string[] }): Promise<TrackerIssue>;
   /** What a new issue of this type needs in this project: fields the tracker requires and the components to pick from. Unknown type: an error with the known ones. */
   requirements?(project: string, type: string): Promise<{ required: string[]; components: string[] }>;
+  /** Everything a JQL query finds, closed issues too: what a watcher compares between two looks. More than `max`: an error, not a cut list. */
+  search?(jql: string, max?: number): Promise<TrackerHit[]>;
 }
+/** An issue as a search shows it to a watcher. */
+export interface TrackerHit { key: string; title: string; status: string; updatedAt: string; comments: number }
 /** What a file attached to a tracker issue or to a message may weigh. */
 export const MAX_ATTACHMENT = 10 * 1024 * 1024;
 
@@ -102,6 +108,14 @@ export class MockTracker implements Tracker {
   constructor(private team: Team) {}
   async get(key: string) { return this.team.db.get<TrackerIssue>('tracker_issues', key, 'key') ?? null; }
   async list(project?: string) { return project ? this.team.db.all<TrackerIssue>('tracker_issues', 'project = ? ORDER BY key', project) : this.team.db.all<TrackerIssue>('tracker_issues', '1=1 ORDER BY key'); }
+  /** Understands `project = KEY` and `key in (A-1, B-2)`; any other query finds every issue. */
+  async search(jql: string, max = 1000): Promise<TrackerHit[]> {
+    const project = /\bproject\s*=\s*([A-Z][A-Z0-9]*)/i.exec(jql)?.[1];
+    const keys = /\bkey\s+in\s*\(([^)]*)\)/i.exec(jql)?.[1]?.split(',').map((k) => k.trim().replace(/^["']|["']$/g, ''));
+    const found = (await this.list(project)).filter((i) => !keys || keys.includes(i.key));
+    if (found.length > max) throw new TeamError(`запрос находит больше ${max} задач: сузь его (jql или keys)`);
+    return found.map((i) => ({ key: i.key, title: i.title, status: i.status, updatedAt: i.updatedAt, comments: i.comments.length }));
+  }
   create(input: { key: string; project: string; title: string; description?: string; status?: string }): TrackerIssue {
     const i: TrackerIssue = { key: input.key, project: input.project, title: input.title, description: input.description ?? '', status: input.status ?? 'To Do', comments: [], createdAt: now(), updatedAt: now() };
     this.team.db.insert('tracker_issues', i);
@@ -129,6 +143,19 @@ const SECRET_PATTERNS: [RegExp, string][] = [
   [/\b(?:password|passwd|пароль|secret|token|api[_-]?key)\b\s*[:=]\s*["']?[^\s"']{6,}/i, 'пароль или секрет в открытом виде'],
   [/\bBearer\s+[A-Za-z0-9._~+/-]{20,}/, 'токен авторизации'],
 ];
+
+/**
+ * Text that may go into the log or the console: an error of `gh` or of the tracker can carry a token, a password in a
+ * link or a signed address. What looks like a secret by the gateway's own patterns is replaced, so are credentials in
+ * URLs and secret-looking query parameters.
+ */
+export function maskSecrets(text: string): string {
+  let out = text
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+(?::[^\s/@]*)?@/gi, '$1***@')
+    .replace(/([?&](?:access_token|token|key|api_key|apikey|sig|signature|password|secret|auth|code)=)[^&\s#]+/gi, '$1***');
+  for (const [re] of SECRET_PATTERNS) out = out.replace(new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`), '***');
+  return out;
+}
 
 export interface SubmitInput {
   agentId: string; personaId: string; kind: MessageKind; text: string;
@@ -573,20 +600,101 @@ export class Gateway {
       throw new TeamError(reason);
     }
     team.db.update('messages', m.id, { status: 'sent', finalText: request, threadId: m.id, sentAt: now() });
-    // raw Slack output runs to tens of thousands of characters: the message keeps its beginning, the whole text is kept apart
-    // counted in characters, as the migration's substr() counts them: a cut never splits a character in two
-    let end = 0; for (let n = 0; end < read.text.length && n < PREVIEW; n++) end += read.text.codePointAt(end)! > 0xffff ? 2 : 1;
-    const truncated = end < read.text.length; const preview = truncated ? read.text.slice(0, end) : read.text;
-    const result: Message = {
-      id: newId('m'), projectId: m.projectId, direction: 'in', channel: 'slack', agentId: agent.id, personaId: null, kind: 'read', threadId: m.id, decisionId: null, taskId: m.taskId,
-      draftText: preview, finalText: preview, status: 'received', edited: false, violations: [], externalId: null, rejectReason: null, action: null, createdAt: now(), sentAt: null, truncated,
-    };
-    team.db.tx(() => {
-      team.db.insert('messages', result);
-      if (truncated) team.db.insert('read_bodies', { messageId: result.id, text: read.text });
-    });
+    const result = this.storeReadResult(m, read.text);
     team.emit({ type: 'gateway.read_done', projectId: m.projectId, actor: { kind: 'agent', id: agent.id }, taskId: m.taskId, summary: `Прочитано в Slack для ${agent.alias}: ${read.calls.filter((c) => !c.isError).map((c) => c.tool).join(', ')}`, payload: { messageId: m.id, resultId: result.id, calls: read.calls.map((c) => ({ tool: c.tool, input: c.input, isError: c.isError })) } });
     if (wake) team.wake(agent.id, 'read_result', { messageId: result.id, requestId: m.id });
+    return result;
+  }
+
+  /**
+   * What a read brought back, kept as an incoming message of the request's thread. Raw Slack output runs to tens of
+   * thousands of characters: the message keeps its beginning, the whole text is kept apart.
+   */
+  private storeReadResult(m: Message, text: string): Message {
+    // counted in characters, as the migration's substr() counts them: a cut never splits a character in two
+    let end = 0; for (let n = 0; end < text.length && n < PREVIEW; n++) end += text.codePointAt(end)! > 0xffff ? 2 : 1;
+    const truncated = end < text.length; const preview = truncated ? text.slice(0, end) : text;
+    const result: Message = {
+      id: newId('m'), projectId: m.projectId, direction: 'in', channel: 'slack', agentId: m.agentId, personaId: null, kind: 'read', threadId: m.id, decisionId: null, taskId: m.taskId,
+      draftText: preview, finalText: preview, status: 'received', edited: false, violations: [], externalId: null, rejectReason: null, action: null, createdAt: now(), sentAt: null, truncated,
+    };
+    this.team.db.tx(() => {
+      this.team.db.insert('messages', result);
+      if (truncated) this.team.db.insert('read_bodies', { messageId: result.id, text });
+    });
+    return result;
+  }
+
+  // ------------------------------------------------------------------ standing reads of watchers
+  /** The channel watchers read Slack through: the one that can read a channel's history. */
+  watchChannel(): Channel | undefined { return this.channels.get('slack')?.history ? this.channels.get('slack') : [...this.channels.values()].find((c) => c.history); }
+  /** The standing read of a watcher still waiting for the owner, if there is one. */
+  pendingWatch(scheduleId: string): Message | undefined {
+    return this.team.db.all<Message>('messages', "kind = 'read' AND direction = 'out' AND status = 'pending_approval'").find((m) => m.action?.type === 'watch' && m.action.scheduleId === scheduleId);
+  }
+  /** Whether a Slack source may be read by the clock without the owner's look: a channel opened to the team, or reads let through. */
+  watchFree(project: Project, channel: string): boolean { return this.openChannels(project).includes(channel) || !this.requiresApproval('read', null); }
+
+  /**
+   * A watcher asks to read Slack by the clock. It goes the way of every read request, as one message for the owner
+   * that says what will be read, how often and that it is standing, not one read. Until the owner lets it, the watcher
+   * is off. A request of the same watcher still waiting is replaced: only the latest sources are asked about.
+   */
+  submitWatch(input: { scheduleId: string; agentId: string; title: string; when: string; sources: { channel: string; thread?: string; from?: string }[] }): Message {
+    const { team } = this; const agent = team.agent(input.agentId);
+    const old = this.pendingWatch(input.scheduleId);
+    if (old) team.db.update('messages', old.id, { status: 'rejected', rejectReason: 'Заменён новым запросом того же наблюдения.' });
+    const lines = input.sources.map((x) => `- канал ${x.channel}${x.thread ? `, только тред ${x.thread}` : ', новые сообщения канала (не ответы в тредах)'}${x.from ? `, только сообщения от ${x.from}` : ', от любых авторов'}`);
+    const m: Message = {
+      id: newId('m'), projectId: agent.projectId, direction: 'out', channel: 'slack', agentId: agent.id, personaId: null, kind: 'read', threadId: null, decisionId: null, taskId: null,
+      draftText: `Постоянное наблюдение по расписанию, не разовое чтение: ${agent.alias} просит читать Slack ${input.when} (проверка «${input.title}»). Код aya сам смотрит новое и будит агента, только когда оно есть; каждая находка будет видна здесь как результат чтения.\n${lines.join('\n')}`,
+      finalText: null, status: 'pending_approval', edited: false, violations: [], externalId: null, rejectReason: null, action: { type: 'watch', scheduleId: input.scheduleId }, createdAt: now(), sentAt: null,
+    };
+    team.db.insert('messages', m);
+    team.emit({ type: 'gateway.read_requested', projectId: m.projectId, actor: { kind: 'agent', id: agent.id }, summary: `${agent.alias} просит постоянно читать в Slack: ${input.sources.map((x) => x.channel).join(', ')}, ${input.when}`, payload: { messageId: m.id, scheduleId: input.scheduleId, standing: true } });
+    team.emit({ type: 'gateway.approval_needed', projectId: m.projectId, actor: SYSTEM, summary: 'Запрос на постоянное чтение Slack ждёт одобрения владельца', payload: { messageId: m.id } });
+    return m;
+  }
+
+  private watchQueue: { read: WatchRead; resolve: (r: WatchReadResult) => void; reject: (e: unknown) => void }[] = [];
+  private watchFlushing: NodeJS.Immediate | null = null;
+  /**
+   * One read of a watcher. The reads asked for in the same moment (every watcher due in one tick) go to Slack in one
+   * service session. `key` tells the results apart and must be unique among them.
+   */
+  readWatch(read: WatchRead): Promise<WatchReadResult> {
+    if (!this.watchChannel()) return Promise.reject(new TeamError('чтение Slack для наблюдения не подключено'));
+    return new Promise((resolve, reject) => {
+      this.watchQueue.push({ read, resolve, reject });
+      this.watchFlushing ??= setImmediate(() => { void this.flushWatch(); });
+    });
+  }
+  private async flushWatch() {
+    this.watchFlushing = null;
+    const batch = this.watchQueue.splice(0); const channel = this.watchChannel();
+    if (!batch.length) return;
+    try {
+      if (!channel?.history) throw new TeamError('чтение Slack для наблюдения не подключено');
+      const res = await channel.history(batch.map((b) => b.read));
+      for (const b of batch) b.resolve(res.find((r) => r.key === b.read.key) ?? { key: b.read.key, error: 'Slack не ответил на это чтение' });
+    } catch (e) { for (const b of batch) b.reject(e); }
+  }
+
+  /**
+   * What a watcher found in Slack, shown to the owner as a read: the standing request named once more with what was
+   * read, and the raw output as its result, by the same path as any read. A look that found nothing leaves no trace here.
+   */
+  recordWatchFind(input: { scheduleId: string; agentId: string; title: string; what: string; text: string }): Message {
+    const { team } = this; const agent = team.agent(input.agentId);
+    const id = newId('m');
+    const req: Message = {
+      id, projectId: agent.projectId, direction: 'out', channel: 'slack', agentId: agent.id, personaId: null, kind: 'read', threadId: id, decisionId: null, taskId: null,
+      draftText: `Наблюдение «${input.title}»: ${input.what}`, finalText: `Наблюдение «${input.title}»: ${input.what}`, status: 'sent', edited: false, violations: [], externalId: null, rejectReason: null,
+      action: { type: 'watch', scheduleId: input.scheduleId }, createdAt: now(), sentAt: now(),
+    };
+    team.db.insert('messages', req);
+    const result = this.storeReadResult(req, input.text);
+    team.emit({ type: 'gateway.read_done', projectId: req.projectId, actor: SYSTEM, summary: `Наблюдение «${input.title}» для ${agent.alias}: ${input.what}`, payload: { messageId: req.id, resultId: result.id, scheduleId: input.scheduleId } });
     return result;
   }
 
@@ -693,6 +801,12 @@ export class Gateway {
   }
   private async deliverOnce(id: string, text: string): Promise<Message> {
     const { team } = this; const m = this.message(id);
+    // a standing read: the watcher takes what is there now as its start and comes on; nothing is read for the agent now
+    if (m.kind === 'read' && m.action?.type === 'watch') {
+      await team.schedules.approveWatch(m.action.scheduleId);
+      team.db.update('messages', m.id, { status: 'sent', finalText: m.draftText, threadId: m.id, sentAt: now() });
+      return this.message(m.id);
+    }
     if (m.kind === 'read') { await this.performRead(m.id, text, true); return this.message(m.id); }
     const agent = m.agentId ? team.agent(m.agentId) : null;
     const mode = m.projectId ? team.project(m.projectId).signature : 'full';
@@ -748,7 +862,7 @@ export class Gateway {
       if (m.attachment) {
         externalId = (await this.sendFile(m, channel, mention + signed)).externalId;
       } else {
-        const r = await channel.send({ to: inChannel ? m.action!.conversation : persona.address || persona.name, text: mention + signed, threadId: m.threadId, ...(m.replyToExternal ? { replyTo: m.replyToExternal } : {}) });
+        const r = await channel.send({ to: m.action?.type === 'channel_post' ? m.action.conversation : persona.address || persona.name, text: mention + signed, threadId: m.threadId, ...(m.replyToExternal ? { replyTo: m.replyToExternal } : {}) });
         externalId = r.externalId; threadId = r.threadId;
         noEcho = !!m.replyToExternal && r.replyTo !== m.replyToExternal;
       }

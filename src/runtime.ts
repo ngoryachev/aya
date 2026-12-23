@@ -25,7 +25,9 @@ export interface RunSpec {
   /** With a working copy: what the guard's shadow needs to classify and log the agent's shell commands. */
   guard?: GuardRunCtx;
 }
-export interface RunResult { sessionId: string | null; costUsd: number; turns: number; text: string; error?: string }
+/** Tokens of a turn's main loop as the SDK reports them; a field it did not send is null. */
+export interface TurnUsage { input: number | null; output: number | null; cacheCreation: number | null; cacheRead: number | null }
+export interface RunResult { sessionId: string | null; costUsd: number; turns: number; text: string; error?: string; usage?: TurnUsage }
 /** Runs one turn of an agent. The real one talks to Claude through the Agent SDK; tests use a scripted one. */
 export interface AgentRunner {
   run(spec: RunSpec): Promise<RunResult>;
@@ -149,8 +151,12 @@ export class Runtime {
     // the agent's own servers come with its role's; one of the same name is the agent's
     const own = agent.mcp ?? [];
     const runRole = own.length ? { ...role, mcp: [...role.mcp.filter((m) => !own.some((o) => o.name === m.name)), ...own] } : role;
+    // the system prompt stays the same from turn to turn, so a new session reads it from the prompt cache; what changes
+    // (the digest of the last turns for a session that starts from scratch) goes at the start of the prompt
+    const wake = wakeups.map((w) => this.wakePrompt(w)).join('\n\n---\n\n');
+    const freshPrompt = [this.digest(agent), wake].filter(Boolean).join('\n\n---\n\n');
     const spec: RunSpec = {
-      agent, role: runRole, project, systemPrompt: this.systemPrompt(agent, role, project, !resume), prompt: wakeups.map((w) => this.wakePrompt(w)).join('\n\n---\n\n'),
+      agent, role: runRole, project, systemPrompt: this.systemPrompt(agent, role, project), prompt: resume ? wake : freshPrompt,
       resume, tools: toolsFor(role.name, role.tools), ctx: { team, agent }, cwd: workspace?.path ?? (project.repoPath && fs.existsSync(project.repoPath) ? project.repoPath : process.cwd()),
       model: agent.model ?? role.model ?? this.opts.defaultModel ?? null, signal: abort.signal, wakeups, workspace,
       onAction: (tool, what) => team.emit({ type: 'agent.action', projectId: project.id, actor: { kind: 'agent', id: agent.id }, summary: `${agent.alias} ${tool === 'Bash' ? '$' : `${tool}:`} ${what.replace(/\s+/g, ' ').slice(0, 300)}`, payload: { runId: run.id, tool, what: what.slice(0, 4000) } }),
@@ -160,19 +166,20 @@ export class Runtime {
     try {
       result = await this.runner.run(spec);
       // a session that can no longer be resumed: start a fresh one once
-      if (result.error && spec.resume && !abort.signal.aborted) result = await this.runner.run({ ...spec, resume: null });
+      if (result.error && spec.resume && !abort.signal.aborted) result = await this.runner.run({ ...spec, resume: null, prompt: freshPrompt });
     } catch (e) { result = { sessionId: null, costUsd: 0, turns: 0, text: '', error: e instanceof Error ? e.message : String(e) }; }
 
     const aborted = abort.signal.aborted;
     this.running.delete(agent.id);
     const fresh = team.db.get<Agent>('agents', agent.id);
     team.db.update('agents', agent.id, { status: fresh?.status === 'paused' ? 'paused' : 'idle', sessionId: result.sessionId ?? agent.sessionId });
-    team.db.update('agent_runs', run.id, { status: aborted ? 'aborted' : result.error ? 'failed' : 'done', sessionId: result.sessionId, costUsd: result.costUsd, turns: result.turns, summary: result.text.slice(0, 30_000), error: result.error ?? null, endedAt: now() });
+    team.db.update('agent_runs', run.id, { status: aborted ? 'aborted' : result.error ? 'failed' : 'done', sessionId: result.sessionId, costUsd: result.costUsd, turns: result.turns, summary: result.text.slice(0, 30_000), error: result.error ?? null, endedAt: now(),
+      inputTokens: result.usage?.input ?? null, outputTokens: result.usage?.output ?? null, cacheCreationTokens: result.usage?.cacheCreation ?? null, cacheReadTokens: result.usage?.cacheRead ?? null });
     // counted by the order of events, not by the clock: two turns may start within one millisecond
     // a scheduled check that did something (told someone, wrote something down, asked, created) found something: its schedule speeds up
     if (!aborted && !result.error) {
       const did = team.db.query<{ n: number }>("SELECT COUNT(*) n FROM events WHERE type = 'agent.tool' AND actor_id = ? AND id > (SELECT COALESCE(MAX(id), 0) FROM events WHERE type = 'agent.run_started' AND actor_id = ?) AND (" + ACTIVE_TOOLS.map(() => 'payload LIKE ?').join(' OR ') + ')', agent.id, agent.id, ...ACTIVE_TOOLS.map((t) => `%"tool":"${t}"%`))[0]!.n > 0;
-      for (const w of wakeups) if (w.reason === 'schedule' && w.payload.scheduleId) team.schedules.ran(String(w.payload.scheduleId), did);
+      for (const w of wakeups) if ((w.reason === 'schedule' || w.reason === 'watch') && w.payload.scheduleId) team.schedules.ran(String(w.payload.scheduleId), did);
     }
     // an interrupted turn keeps its work queued, so nothing the agent was told is lost
     for (const w of wakeups) team.db.update('wakeups', w.id, aborted ? { status: 'queued', startedAt: null } : { status: result.error ? 'failed' : 'done', error: result.error ?? null, endedAt: now() });
@@ -207,7 +214,7 @@ export class Runtime {
   /**
    * A session that keeps growing costs more with every turn, and after a pause its cache is cold anyway. The lasting
    * state lives in the team's tools and in memory, so an agent continues a session only while it is recent and short;
-   * otherwise it starts a new one and gets a digest of its last turns instead.
+   * otherwise it starts a new one and gets a digest of its last turns at the start of its prompt instead.
    */
   /** When this runtime came up; replaced in tests. */
   bootAt = Date.now();
@@ -223,7 +230,13 @@ export class Runtime {
   }
 
   // ------------------------------------------------------------------ prompts
-  systemPrompt(agent: Agent, role: Role, project: Project, withDigest = false): string {
+  /**
+   * What the agent knows of itself, its team and its project. It must stay byte for byte the same from turn to turn
+   * while the stored config and memory do not change: a new session then reads it from the prompt cache instead of
+   * writing it again. Nothing volatile goes here (time, counters, "now", the last turns), and every list in it keeps a
+   * fixed order (stored arrays, ordered queries); what changes per turn goes into the prompt.
+   */
+  systemPrompt(agent: Agent, role: Role, project: Project): string {
     const { team } = this;
     const rolePrompt = rolePromptText(role); const repos = team.repos(project);
     const boss = agent.reportsTo ? team.agent(agent.reportsTo).alias : 'владельцу';
@@ -246,12 +259,11 @@ export class Runtime {
       project.memory ? `# Память проекта\n\n${project.memory}` : '',
       agent.mcp?.length ? `# Твои внешние инструменты\n\nКроме инструментов роли, тебе лично подключены:\n${agent.mcp.map((m) => `- ${m.name}: ${m.tools.join(', ')}`).join('\n')}\nДругим агентам команды они не доступны: что нужно им, передавай сам.` : '',
       agent.memory ? `# Твоя память\n\n${agent.memory}` : '',
-      withDigest ? this.digest(agent) : '',
     ].filter(Boolean).join('\n\n');
   }
 
-  /** What the agent did in its last turns, for a session that starts from scratch. */
-  private digest(agent: Agent): string {
+  /** What the agent did in its last turns, for a session that starts from scratch: the start of its prompt. */
+  digest(agent: Agent): string {
     const runs = this.team.db.all<AgentRun>('agent_runs', "agent_id = ? AND status = 'done' AND summary != '' ORDER BY started_at DESC LIMIT 5", agent.id).reverse();
     if (!runs.length) return '';
     return `# Твои последние ходы\n\nЭто новая сессия: подробностей прошлых ходов у тебя нет, только эти итоги. Актуальное состояние смотри инструментами.\n\n${runs.map((r) => `- ${r.startedAt.slice(11, 16)}: ${r.summary.replace(/\s+/g, ' ').slice(0, 500)}`).join('\n')}`;
@@ -303,9 +315,20 @@ export class Runtime {
         const log = ms.map((m) => `[${m.createdAt.slice(0, 16).replace('T', ' ')}] ${m.draftText}`).join('\n\n');
         return `${per.name} — внешний исполнитель: переданную задачу делает сам, целиком. С прошлого раза от исполнителя пришло сообщений: ${ms.length}, после последнего тишина уже ${mins} мин. Ниже они все, это журнал работы.${last?.taskId ? ` Задача: ${last.taskId}.` : ''}\n\nЗакончена ли работа, суди не по его словам, а по трекеру и PR: тикет переведён, PR открыт или влит. Тогда обнови статус задачи и доску цели. Переданное исполнителю сам не делай и команде не поручай. Если в журнале вопрос к тебе или работа застряла, ответь (message_send, reply_to ${last?.id ?? ''}): сообщение уйдёт после одобрения владельца. Если работа просто идёт дальше, ничего не пиши. Этот журнал в следующих ходах у тебя не останется: что важно для задачи (результаты, найденное, что осталось), запиши в задачу (task_update) или в память. Перечитать переписку целиком можно через correspondence.\n\n${external(per.name, log)}`;
       }
-      case 'message_rejected': { const m = team.db.get<Message>('messages', p.messageId)!; if (m.kind === 'read') return `Твой запрос на чтение не выполнен. Причина: ${m.rejectReason}\n\nЗапрос был:\n${m.draftText}`; return `Владелец отклонил твоё сообщение. Причина: ${m.rejectReason}\n\nТвой текст был:\n${m.draftText}\n\nЕсли сообщение всё ещё нужно, перепиши его с учётом причины.`; }
+      case 'message_rejected': { const m = team.db.get<Message>('messages', p.messageId)!; if (m.kind === 'read' && m.action?.type === 'watch') { const s = team.db.get<{ id: string; title: string }>('schedules', m.action.scheduleId); return `Владелец не разрешил постоянное чтение Slack для наблюдения${s ? ` «${s.title}» (${s.id})` : ''}. Причина: ${m.rejectReason}\n\nНаблюдение выключено. Измени его источники (routine_watch, с пустым списком оно станет обычным делом) или отключи его (routine_off).\n\nЗапрос был:\n${m.draftText}`; }
+        if (m.kind === 'read') return `Твой запрос на чтение не выполнен. Причина: ${m.rejectReason}\n\nЗапрос был:\n${m.draftText}`; return `Владелец отклонил твоё сообщение. Причина: ${m.rejectReason}\n\nТвой текст был:\n${m.draftText}\n\nЕсли сообщение всё ещё нужно, перепиши его с учётом причины.`; }
       case 'read_result': { const m = team.db.get<Message>('messages', p.messageId)!; const req = team.db.get<Message>('messages', p.requestId)!; return `Владелец одобрил твой запрос на чтение${m.taskId ? ` (задача ${m.taskId})` : ''}: «${req.finalText ?? req.draftText}».\n\n${external('Slack', team.gateway.readText(m.id))}`; }
       case 'schedule': return `Поручение по расписанию «${p.title}»:\n\n${p.text}`;
+      case 'watch': {
+        // the watcher's code has already looked: the agent is told what changed, or that the look itself keeps failing
+        const changes = (p.changes as string[] | undefined) ?? []; const detail = (p.detail as { who: string; text: string }[] | undefined) ?? [];
+        const parts: string[] = [];
+        // the lines carry titles and names people outside wrote: they are data too
+        if (changes.length) parts.push(`Проверка «${p.title}»: код aya сам посмотрел источники, с прошлой проверки изменилось:\n${external('источники наблюдения', changes.map((l) => `- ${l}`).join('\n'))}${detail.map((d) => `\n\n${external(d.who, d.text)}`).join('')}`);
+        if (p.error) parts.push(`Автоматическая проверка «${p.title}» не работает с ${new Date(String(p.since)).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}, неудачных попыток подряд: ${p.errors}. Ошибка: ${p.error}\nПока она не починится, изменения в этих источниках сами до тебя не дойдут: сделай эту проверку сам, как сказано в поручении. Если сбой не проходит, скажи владельцу (owner_report), что именно не работает.`);
+        parts.push(`Поручение: ${p.text}\n\nЕсли по этим изменениям делать нечего, ничего не делай и коротко заверши ход.`);
+        return parts.join('\n\n');
+      }
       case 'owner_slack': {
         const items = (p.items as OwnerMessage[]).map((m) => `— ${m.author}, ${m.where === 'DM' ? 'в личку владельцу' : `${m.where}${m.threadTs ? ', в треде' : ''}`} (channel_id ${m.conversation}, ts ${m.ts}${m.threadTs ? `, thread_ts ${m.threadTs}` : ''})${m.link ? ` ${m.link}` : ''}:\n${m.text}`).join('\n\n');
         return `Владельцу в Slack написали: в тредах, где он участвовал, или в личку. Это всё, что пришло с прошлой проверки, без разбора, касается ли оно проекта. Реши сам: что касается проекта, учти по своей роли (обнови задачи и доску цели, передай коллегам, сообщи владельцу через owner_report то, что ему нужно знать сейчас). Что не касается, пропусти и ничего не делай. Пароли, ключи и токены из этих сообщений никуда не переписывай и не пересказывай: достаточно сказать, что доступы пришли и где они.\n\n${external('Slack', items)}`;
@@ -350,6 +373,6 @@ export const REASON_TITLES: Record<string, string> = {
   goal_changed: 'изменения по цели',
   project_started: 'старт проекта', external_issue: 'задача из трекера', tasks_to_assign: 'назначение задач', task_assigned: 'новая задача', task_blocked: 'задача заблокирована',
   tasks_to_package: 'сбор пакета', dependents_review: 'пересмотр зависимых задач', decision_to_decide: 'принять решение', decision_send_package: 'пакет решения эксперту',
-  decision_resolved: 'решение принято', decision_cancelled: 'вопрос снят владельцем', decision_postponed: 'решение отложено владельцем', decision_overridden: 'решение изменено владельцем', message_reply: 'ответ эксперта', handoff_pause: 'внешний исполнитель затих', message_rejected: 'сообщение отклонено', read_result: 'прочитанное в Slack', owner_slack: 'владельцу написали в Slack', schedule: 'по расписанию',
+  decision_resolved: 'решение принято', decision_cancelled: 'вопрос снят владельцем', decision_postponed: 'решение отложено владельцем', decision_overridden: 'решение изменено владельцем', message_reply: 'ответ эксперта', handoff_pause: 'внешний исполнитель затих', message_rejected: 'сообщение отклонено', read_result: 'прочитанное в Slack', owner_slack: 'владельцу написали в Slack', schedule: 'по расписанию', watch: 'наблюдение: изменилось',
   agent_message: 'сообщение от коллеги', base_changed: 'базовая ветка изменилась', task_stalled: 'задача стоит без движения', tasks_to_land: 'слияние принятых задач', gap_closed: 'эскалация закрыта', assistant_note: 'ответ ассистента', task_done: 'задача закончена', executor_updated: 'исполнитель обновлён', quota_released: 'квота снова доступна', tasks_to_test: 'приёмка работы', acceptance_failed: 'работу вернули', message_sent: 'сообщение ушло', contact_approved: 'контакт утверждён', decision_made: 'решение в проекте', owner_change: 'правка владельца', agent_failed: 'сбой у коллеги', task_merged: 'задача слита', checkpoint: 'чекпоинт исполнителя', executor_finished: 'исполнитель закончил', executor_failed: 'исполнитель не справился', owner_note: 'сообщение владельца',
 };

@@ -267,6 +267,22 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE projects ADD COLUMN shell_keys TEXT;
   `,
+  // the tokens of a turn as the SDK reports them for the main loop: NULL where they were not recorded (older turns, no usage)
+  `
+  ALTER TABLE agent_runs ADD COLUMN input_tokens INTEGER;
+  ALTER TABLE agent_runs ADD COLUMN output_tokens INTEGER;
+  ALTER TABLE agent_runs ADD COLUMN cache_creation_tokens INTEGER;
+  ALTER TABLE agent_runs ADD COLUMN cache_read_tokens INTEGER;
+  `,
+  // a schedule with sources is a watcher: aya's code polls them and wakes the agent only when they changed; what it
+  // saw last is kept apart, so the list of schedules never carries it
+  `
+  ALTER TABLE schedules ADD COLUMN sources TEXT;
+  CREATE TABLE watch_state (
+    schedule_id TEXT PRIMARY KEY, state TEXT NOT NULL, checked_at TEXT NOT NULL, changed_at TEXT,
+    polls INTEGER NOT NULL DEFAULT 0, quiet INTEGER NOT NULL DEFAULT 0,
+    error TEXT, error_since TEXT, errors INTEGER NOT NULL DEFAULT 0);
+  `,
   // every shell command of an agent with a working copy, classified by the guard's shadow; masked before the write.
   // parts: JSON [{text, axes {action, place, reversibility, scope}, class, why}]; source 'parser' | 'model';
   // decision 'shadow' for now; mode: the `guard` setting at the time; why: the reason of the class, or the error.
@@ -300,7 +316,7 @@ const JSON_COLS: Record<string, string[]> = {
   roles: ['tools', 'can_decide', 'mcp'], agents: ['mcp'], projects: ['policy', 'repos', 'telegram'], tasks: ['intake', 'review_outcome'],
   decisions: ['options', 'proposed_decider', 'decider', 'reinforcement'],
   messages: ['violations', 'action', 'attachment'], checkpoints: ['payload', 'allowed', 'response'],
-  packages: ['task_ids'], wakeups: ['payload'], tracker_issues: ['comments'], events: ['payload'], schedules: ['days'], goals: ['layout'],
+  packages: ['task_ids'], wakeups: ['payload'], tracker_issues: ['comments'], events: ['payload'], schedules: ['days', 'sources'], goals: ['layout'], watch_state: ['state'],
   guard_checks: ['parts'],
 };
 const BOOL_COLS: Record<string, string[]> = {
@@ -342,6 +358,19 @@ export function parseWrite(sql: string, params: SqlValue[]): WriteInfo | null {
     while ((x = re.exec(where[1]!))) { if (x[1]) cols[x[1]] = params[k] ?? null; k++; }
   }
   return { table: (m[1] ?? m[2] ?? m[3])!, id: cols.id != null ? String(cols.id) : null, cols };
+}
+
+/**
+ * Opens a database file read-only, for reports that must not change it: no migration, no archive created. `archive.db`
+ * next to it is attached when it exists; an attached database is opened with the flags of the main connection, read-only too.
+ */
+export function openReadOnly(file: string): { db: DatabaseSync; archive: boolean } {
+  if (!fs.existsSync(file)) throw new Error(`no database at ${file}`);
+  const db = new DatabaseSync(file, { readOnly: true });
+  const archiveFile = path.join(path.dirname(file), 'archive.db');
+  const archive = fs.existsSync(archiveFile);
+  if (archive) db.prepare('ATTACH DATABASE ? AS archive').run(archiveFile);
+  return { db, archive };
 }
 
 export interface DbOptions {

@@ -239,6 +239,8 @@ describe('changed', () => {
       { tool: 'person_propose', run: as(pm, 'person_propose', { name: 'Пётр Новиков', why: 'решает вопросы оплаты', source: 'тред в канале, вчера' }), want: [{ kind: 'meta', projectId: P }] },
       { tool: 'remind_me', run: as(pm, 'remind_me', { when: '2099-01-01T09:00', title: 'Напомнить', text: 'напомнить владельцу про релиз' }), want: [{ kind: 'meta', projectId: P }] },
       { tool: 'routine_set', run: async () => { created.routine = await as(pm, 'routine_set', { title: 'Каждое утро', text: 'присылать сводку владельцу', at: '09:00' })(); }, want: [{ kind: 'meta', projectId: P }] },
+      { tool: 'watch_set', run: as(pm, 'watch_set', { title: 'Доски целей', text: 'обнови доски целей, если они изменились', every_minutes: 60, sources: [{ kind: 'goals' }] }), want: [{ kind: 'meta', projectId: P }] },
+      { tool: 'routine_watch', run: async () => as(pm, 'routine_watch', { id: created.routine.routine, sources: [{ kind: 'goals' }] })(), want: [{ kind: 'meta', projectId: P }] },
       { tool: 'routine_list', run: as(pm, 'routine_list', {}), want: 'none' },
       { tool: 'routine_off', run: async () => { const list = await as(pm, 'routine_list', {})(); return as(pm, 'routine_off', { id: String(list[0]?.id ?? list.routines?.[0]?.id ?? created.routine.id), why: 'не нужно' })(); }, want: [{ kind: 'meta', projectId: P }] },
       { tool: 'owner_report', run: as(pm, 'owner_report', { text: 'Заказчик перенёс срок на неделю' }), want: [{ kind: 'meta', id: 'reports', projectId: P }] },

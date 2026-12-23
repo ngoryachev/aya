@@ -8,7 +8,7 @@ import { compress } from 'hono/compress';
 import { getCookie, setCookie } from 'hono/cookie';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
-import { CLASS_TITLES, DECISION_CLASSES, TASK_STATUSES, type Agent, type AgentRun, type Message, type Package, type Project, type Role } from './types.js';
+import { CLASS_TITLES, DECISION_CLASSES, TASK_STATUSES, type Agent, type AgentRun, type Message, type Package, type Project, type Role, type WatchSource } from './types.js';
 import { OWNER, TeamError, type Team } from './team.js';
 import { newId, now } from './db.js';
 import { MockTracker } from './gateway.js';
@@ -18,6 +18,7 @@ import { REASON_TITLES, rolePromptText, type Runtime } from './runtime.js';
 import { TOOLS, WEB_TOOLS } from './tools.js';
 import { Changes, DEPS, Idempotency } from './changes.js';
 import { consoleApi } from './console-api.js';
+import { watchSourcesSchema } from './watch.js';
 import { eventsWithArchive } from './archive.js';
 import { COOKIE_DAYS, checkPass, ensureToken } from './login-pass.js';
 
@@ -241,7 +242,7 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
       checkpoints: team.exec.checkpoints(projectId).map((cp) => (cp.status === 'open' || cp.status === 'proposed' ? cp : { ...cp, payload: null, response: null })), packages: db.all<Package>('packages', 'project_id = ? ORDER BY created_at DESC', projectId),
       // what the owner asked the agents for, each with the answer of the turn that took it
       assignments: api.assignmentsOf(agents),
-      schedules: team.schedules.list(projectId).map((s) => ({ ...s, when: team.schedules.describe(s) })),
+      schedules: team.schedules.list(projectId).map((s) => ({ ...s, when: team.schedules.describe(s), watch: team.schedules.watchInfo(s) })),
       autonomy: team.decisions.stats(projectId), autonomyLevels: db.query('SELECT role_id roleId, klass, level FROM autonomy'), projectAutonomy: projectId ? db.query('SELECT role_id roleId, klass, level FROM project_autonomy WHERE project_id = ?', projectId) : [], messageStats: team.gateway.stats(projectId),
     });
   });
@@ -433,10 +434,25 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
 
   // ------------------------------------------------------------------ executor
   // ------------------------------------------------------------------ assignments by the clock
-  const scheduleBody = z.object({ agentId: z.string(), title: z.string().min(1), text: z.string().min(1), at: z.string().nullable().optional(), days: z.array(z.number().int()).nullable().optional(), everyMinutes: z.number().int().nullable().optional(), minMinutes: z.number().int().min(1).nullable().optional(), hours: z.string().nullable().optional() });
-  app.get('/api/schedules', read(DEPS.schedules, (c) => ({ schedules: team.schedules.list(c.req.query('project') || undefined).map((s) => ({ ...s, when: team.schedules.describe(s) })) })));
-  app.post('/api/schedules', async (c) => c.json(team.schedules.create(scheduleBody.parse(await c.req.json())), 201));
-  app.patch('/api/schedules/:id', async (c) => c.json(team.schedules.update(c.req.param('id'), scheduleBody.omit({ agentId: true }).partial().extend({ enabled: z.boolean().optional() }).parse(await c.req.json()))));
+  const scheduleBody = z.object({ agentId: z.string(), title: z.string().min(1), text: z.string().min(1), at: z.string().nullable().optional(), days: z.array(z.number().int()).nullable().optional(), everyMinutes: z.number().int().nullable().optional(), minMinutes: z.number().int().min(1).nullable().optional(), hours: z.string().nullable().optional(), sources: watchSourcesSchema.nullable().optional() });
+  app.get('/api/schedules', read(DEPS.schedules, (c) => ({ schedules: team.schedules.list(c.req.query('project') || undefined).map((s) => ({ ...s, when: team.schedules.describe(s), watch: team.schedules.watchInfo(s) })) })));
+  app.post('/api/schedules', async (c) => {
+    const body = scheduleBody.parse(await c.req.json());
+    // a watcher looks at its sources before it is stored: a source that cannot be read is an error here
+    return c.json(body.sources?.length ? await team.schedules.createWatcher({ ...body, sources: body.sources as WatchSource[] }) : team.schedules.create({ ...body, sources: null }), 201);
+  });
+  app.patch('/api/schedules/:id', async (c) => {
+    const { sources, ...patch } = scheduleBody.omit({ agentId: true }).partial().extend({ enabled: z.boolean().optional() }).parse(await c.req.json());
+    // all or nothing: the timing and the sources are checked first, new sources are looked at before anything is stored,
+    // and the timing is written last, when nothing can fail any more
+    const id = c.req.param('id');
+    if (Object.keys(patch).length) team.schedules.validateUpdate(id, patch);
+    if (sources) team.schedules.checkSources(team.project(team.schedules.get(id).projectId), sources);
+    if (sources !== undefined) await team.schedules.watch(id, (sources as WatchSource[] | null) ?? null);
+    // new Slack sources that wait for the owner's yes keep the watcher off: it comes on by the approval, not by this patch
+    const timing = sources !== undefined && patch.enabled === true && team.gateway.pendingWatch(id) ? (({ enabled: _, ...rest }) => rest)(patch) : patch;
+    return c.json(Object.keys(timing).length ? team.schedules.update(id, timing) : team.schedules.get(id));
+  });
   app.delete('/api/schedules/:id', (c) => { team.schedules.remove(c.req.param('id')); return c.json({ ok: true }); });
 
   app.post('/api/sync', async (c) => { await team.exec.sync(); return c.json({ ok: true }); });
