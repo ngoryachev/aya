@@ -268,4 +268,37 @@ describe('memory compression: edge cases', () => {
     }
     expect(results.some((x) => x.startsWith('live')), results.join('\n')).toBe(true);
   });
+  it('a withdrawn entry of the same topic does not let the next pass take away an unrelated change the owner restored', async () => {
+    const m = memTeam();
+    m.note('Выкладка по пятницам.');
+    m.note('Склад в Твери.');
+    await goLive(m);
+    m.note('Выкладка по вторникам.');
+    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
+      topics: [{ slug: 'notes', text: 'Склад в Твери.\nВыкладка по вторникам.' }],
+      changes: [{ kind: 'removed', topic: 'notes', before: 'Выкладка по пятницам.', after: '', reason: 'сменилось', source_ref: `entry:${input.tail[0]!.hash}` }],
+    }) }));
+    expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
+    // the owner takes the warehouse entry out of the journal ...
+    const before = m.project().memory;
+    const after = before.split('\n').filter((l) => !l.includes('Твери')).join('\n');
+    m.team.memory.journalEdited('project', m.p.id, before, after);
+    m.db.update('projects', m.p.id, { memory: after });
+    await new Promise((r) => setTimeout(r, 5));
+    // ... and later puts back the Friday line, which has nothing to do with the warehouse
+    m.team.memory.restoreChange(m.team.memory.changes('project', m.p.id)[0]!.id);
+    expect(m.team.memory.topics('project', m.p.id)[0]!.text).toContain('Выкладка по пятницам.');
+    // the pass removes the warehouse (right) and, citing the same withdrawn warehouse entry, the restored Friday line (wrong)
+    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
+      topics: [{ slug: 'notes', text: 'Выкладка по вторникам.' }],
+      changes: [
+        { kind: 'removed', topic: 'notes', before: 'Склад в Твери.', after: '', reason: 'запись снята', source_ref: `withdrawn:${input.withdrawn[0]!.hash}` },
+        { kind: 'removed', topic: 'notes', before: 'Выкладка по пятницам.', after: '', reason: 'запись снята', source_ref: `withdrawn:${input.withdrawn[0]!.hash}` },
+      ],
+    }) }));
+    const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
+    // the warehouse withdrawal is no newer refutation of the Friday line: the owner's restore must hold
+    expect(`${r.status}: ${r.reason ?? ''}`).toMatch(/^rejected: repeat_restored/);
+    expect(m.team.memory.topics('project', m.p.id)[0]!.text).toContain('Выкладка по пятницам.');
+  });
 });

@@ -92,6 +92,23 @@ export interface Accepted {
 export type Verdict = { ok: true; result: Accepted } | { ok: false; code: string; detail: string };
 
 const norm = (s: string) => s.replace(/\s+/g, ' ').trim().toLowerCase();
+/** The text of a journal entry without its `- YYYY-MM-DD [topic]: ` start. */
+const entryBody = (text: string) => text.replace(/^- \d{4}-\d{2}-\d{2}(?: \[[^\]\n]*\])?: /, '');
+/** Word stems of a text: the first five letters of each word of three letters or more (ё read as е). */
+const stems = (text: string) => new Set((text.toLowerCase().replace(/ё/g, 'е').match(/[\p{L}\p{N}]{3,}/gu) ?? []).map((w) => w.slice(0, 5)));
+/**
+ * Whether a text of a topic came from a journal entry: one contains the other, or most word stems of the shorter one
+ * are in the longer one. Topics retell entries in other words, so a plain substring is not enough.
+ */
+export function cameFrom(topicText: string, entryText: string): boolean {
+  const a = norm(topicText); const b = norm(entryBody(entryText));
+  if (!a || !b) return false;
+  if (a.includes(b) || b.includes(a)) return true;
+  const x = stems(a); const y = stems(b);
+  if (!x.size || !y.size) return false;
+  let common = 0; for (const t of x) if (y.has(t)) common++;
+  return common / Math.min(x.size, y.size) >= 0.6;
+}
 const fail = (code: string, detail: string): Verdict => ({ ok: false, code, detail: detail.slice(0, 500) });
 
 /** Body characters of a set of topics: the text of the live topics shown in full. */
@@ -213,10 +230,10 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
       if (c.topic !== r.topic) continue;
       const x = norm(c.before); const y = norm(r.before);
       if (!x.includes(y) && !y.includes(x)) continue;
-      // taking out the entry the text came from is the owner's own word against it, whenever he did it: a removal
-      // citing a withdrawn entry of this topic always passes (otherwise withdraw, then restore, deadlocks the passes)
+      // taking out the entry the restored text came from is the owner's own word against that text, whenever he did
+      // it; a withdrawn entry the text did not come from refutes nothing (otherwise withdraw, then restore, deadlocks)
       const w = c.source_ref.startsWith('withdrawn:') ? withdrawn.get(c.source_ref.slice(10)) : undefined;
-      if (w && follow(w.to) === c.topic) continue;
+      if (w && follow(w.to) === c.topic && cameFrom(r.before, w.text)) continue;
       const h = c.source_ref.startsWith('entry:') ? c.source_ref.slice(6) : null;
       const date = h && tailHashes.has(h) ? tailDate.get(h) : null;
       if (!date || date < r.restored_at.slice(0, 10)) return fail('repeat_restored', `${c.topic}: владелец вернул это ${r.restored_at.slice(0, 10)}, новой записи, которая это опровергает, нет`);
@@ -230,8 +247,7 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
     if (deleted.has(s) || mergedFrom.has(s)) continue;
     // the owner put back, after taking the entry out, the very text that came from it: his later word keeps it.
     // Only a removal or resolution whose text overlaps the entry's counts; a merge or another fact of the topic does not
-    const body = norm(w.text.replace(/^- \d{4}-\d{2}-\d{2}(?: \[[^\]\n]*\])?: /, ''));
-    if (w.at && body && input.restored_changes.some((r) => r.topic === s && r.kind !== 'merged' && r.restored_at >= w.at! && !!norm(r.before) && (body.includes(norm(r.before)) || norm(r.before).includes(body)))) continue;
+    if (w.at && input.restored_changes.some((r) => r.topic === s && r.kind !== 'merged' && r.restored_at >= w.at! && cameFrom(r.before, w.text))) continue;
     if (!a.changes.some((c) => c.source_ref === `withdrawn:${w.hash}`)) return fail('withdrawn_ignored', `${s}: не убрано то, что пришло из снятой записи «${w.text.slice(0, 80)}»`);
   }
   // ---- disputes and the owner's answers

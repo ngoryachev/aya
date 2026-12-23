@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { compressAnswer, validate, type PassInput, type ValidateCtx } from '../src/memory/schema.js';
+import { cameFrom, compressAnswer, validate, type PassInput, type ValidateCtx } from '../src/memory/schema.js';
 import type { MemoryTopic } from '../src/types.js';
 import { plainAnswer } from './fakes.js';
 import { memTeam, goLive } from './memory-fixture.js';
@@ -170,6 +170,13 @@ describe('memory pass answer: checks in code', () => {
     expect(code(mut((a) => { a.answers_applied = ['deploy']; }))).toBe('answer_ignored');   // no such answer
     const v = validate(mut((a) => { a.answers_applied = ['ids']; a.topics[1] = { slug: 'ids', text: 'UUID v7 (ответ владельца).' }; }), answered);
     expect(v.ok && v.result.topics.find((t) => t.slug === 'ids')!.disputed).toBeNull();
+  });
+
+  it('cameFrom ties a topic text to the journal entry it retells, and not to an unrelated one', () => {
+    expect(cameFrom('Выкладка по пятницам.', '- 2026-03-02 [выкладка]: Выкладка по пятницам.')).toBe(true);
+    expect(cameFrom('Выкладку делаем по пятницам.', '- 2026-03-02: Выкладка по пятницам.')).toBe(true);
+    expect(cameFrom('Выкладка по пятницам.', '- 2026-03-02: Склад в Твери.')).toBe(false);
+    expect(cameFrom('', '- 2026-03-02: Склад в Твери.')).toBe(false);
   });
 
   it('the JSON schema the model is held to is the zod schema', () => {
