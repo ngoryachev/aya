@@ -11,9 +11,11 @@ const PATTERNS: [RegExp, string][] = [
   [/github_pat_[A-Za-z0-9_]+/g, '***'],
   [/gh[opsu]_[A-Za-z0-9]+/g, '***'],
   [/xox[abposr]-[A-Za-z0-9-]+/g, '***'],
-  // inside a quoted header the whole value; unquoted, the scheme and the credential after it, not the rest of the command
-  [/(['"]\s*authorization:)[^'"\n]*/gi, '$1 ***'],
-  [/(authorization:)\s*(?:(?:bearer|basic|token|digest|negotiate|aws4-hmac-sha256)\s+)?[^\s'"]+/gi, '$1 ***'],
+  // a header value that runs to a closing quote (`-H "Proxy-Authorization: ApiKey x"`, `"A: 1, Authorization: x"`) is masked
+  // whole, unless a shell operator comes first: then the header was not quoted and the rest is the command
+  [/(authorization:)[^'"\n;&|<>]*(?=['"])/gi, '$1 ***'],
+  // unquoted: a known scheme and the credential, which runs on over escaped spaces (`Authorization:\ Bearer\ x`)
+  [/(authorization:)\s*(?:(?:bearer|basic|token|digest|negotiate|aws4-hmac-sha256)\s+)?(?:\\\s|[^\s'"])+/gi, '$1 ***'],
   [/\b(bearer)\s+[^\s'"]+/gi, '$1 ***'],
   [/\b(basic)\s+[A-Za-z0-9+/=]+/gi, '$1 ***'],
   [/(password|passwd|token)=[^&\s'"]+/gi, '$1=***'],

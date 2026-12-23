@@ -77,6 +77,16 @@ describe('masking', () => {
     expect(mask('http GET example.org Authorization:Token abc then', [])).toBe('http GET example.org Authorization: *** then');
   });
 
+  it('test phase: an authorization header never leaks its credential, whatever the scheme or quoting', () => {
+    for (const cmd of [
+      'curl "--header=Authorization: ApiKey FAKEcred01" https://example.org/a',
+      'curl -H "Proxy-Authorization: Custom FAKEcred02" https://example.org/a',
+      'curl -H "X-A: 1, Authorization: Custom FAKEcred03" https://example.org/a',
+      'curl -H Authorization:\\ Bearer\\ FAKEcred04 https://example.org/a',
+      'curl -H Authorization:Bearer\\ FAKEcred05 https://example.org/a',
+    ]) expect(mask(cmd, []), cmd).not.toMatch(/FAKEcred/);
+  });
+
   it('a longer value is masked before a shorter one it contains', () => {
     expect(mask('echo secret-value-long', ['secret', 'secret-value-long'])).toBe('echo ***');
   });
