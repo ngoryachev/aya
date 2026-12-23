@@ -154,6 +154,8 @@ export class FakeSlack {
   batches: { key: string; channel: string; thread?: string; oldest: string }[][] = [];
   /** Reads of these conversations fail with this text. */
   failing: Record<string, string> = {};
+  /** Reads of these conversations say more was written than was read. */
+  gaps: Record<string, boolean> = {};
   sent: { to: string; text: string }[] = [];
   async send(msg: { to: string; text: string; threadId: string | null }) { this.sent.push(msg); return { externalId: `${Date.now() / 1000}`, threadId: msg.threadId ?? 'th' }; }
   async history(reads: { key: string; channel: string; thread?: string; oldest: string }[]) {
@@ -162,7 +164,7 @@ export class FakeSlack {
       if (this.failing[r.channel]) return { key: r.key, error: this.failing[r.channel] };
       const all = this.messages[r.thread ? `${r.channel}:${r.thread}` : r.channel] ?? [];
       const messages = all.filter((m) => Number(m.ts) > Number(r.oldest)).sort((a, b) => Number(a.ts) - Number(b.ts));
-      return { key: r.key, messages, output: messages.map((m) => `From: ${m.author} (${m.authorId})\nMessage TS: ${m.ts}\n> ${m.text}`).join('\n---\n') };
+      return { key: r.key, messages, ...(this.gaps[r.channel] ? { gap: true } : {}), output: messages.map((m) => `From: ${m.author} (${m.authorId})\nMessage TS: ${m.ts}\n> ${m.text}`).join('\n---\n') };
     });
   }
   post(where: string, author: string, authorId: string, text: string, at: Date) { (this.messages[where] ??= []).push({ ts: `${Math.floor(at.getTime() / 1000)}.000100`, author, authorId, text }); }

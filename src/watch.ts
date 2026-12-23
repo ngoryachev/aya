@@ -249,13 +249,16 @@ async function pollSlack(ctx: PollCtx, s: Extract<WatchSource, { kind: 'slack' }
   const newest = r.messages.reduce((m, x) => (Number(x.ts) > Number(m) ? x.ts : m), oldest);
   const fresh = r.messages.filter((m) => Number(m.ts) > Number(oldest) && m.text.trim() && (!s.from || m.authorId === s.from));
   const snap: SlackSnap = { newest };
-  if (!prev || !fresh.length) return { snap, changes: [], detail: [] };
   const where = `Slack ${s.channel}${s.thread ? `, тред ${s.thread}` : ''}`;
+  // more was written than one look reads: the newest are read, the older ones are told about, and the next look
+  // starts from the newest, so the watcher does not get stuck on an ever growing range
+  const gap = prev && r.gap ? [`в ${where} с прошлой проверки сообщений больше, чем читается за раз: прочитаны новейшие${r.messages.length ? ` с ${r.messages[0]!.ts}` : ''}, более ранние после ${oldest} не прочитаны; прочитай канал сам (outside_read)`] : [];
+  if (!prev || !fresh.length) return { snap, changes: gap, detail: [] };
   const authors = [...new Set(fresh.map((m) => m.author || m.authorId))].join(', ');
   const what = `${plural(fresh.length, 'новое сообщение', 'новых сообщения', 'новых сообщений')} в ${where} от ${authors}`;
   const found = gw.recordWatchFind({ scheduleId: ctx.schedule.id, agentId: ctx.schedule.agentId, title: ctx.schedule.title, what, text: r.output ?? fresh.map((m) => `${m.ts} ${m.author}: ${m.text}`).join('\n') });
   return {
-    snap, changes: [`${what} (прочитанное: ${found.id})`],
+    snap, changes: [`${what} (прочитанное: ${found.id})`, ...gap],
     detail: [{ who: 'Slack', text: fresh.map((m) => `[${s.channel}${s.thread ? ` тред ${s.thread}` : ''}, ts ${m.ts}] ${m.author || m.authorId}${m.authorId ? ` (${m.authorId})` : ''}:\n${m.text}`).join('\n\n').slice(0, MAX_DETAIL) }],
   };
 }

@@ -335,15 +335,33 @@ describe('the Slack connector\'s reads for watchers', () => {
     expect(s.seen.find((x) => x.input.channel_id === 'C0OTHER01')!.allowed).toBe(false);
     expect(res.C0BROKEN1!.error).toMatch(/not_in_channel/);
     expect(res.C0PAGES01!.messages!.map((m) => m.ts)).toEqual(['1797000100.000100', '1797000200.000100']);
-    expect(res.C0FULL001!.error).toMatch(/прочитано не всё/);
+    expect(res.C0FULL001!.error).toBeUndefined();
+    expect([res.C0FULL001!.gap, res.C0FULL001!.messages!.length]).toEqual([true, 100]);
     expect(res.C0ODD0001!.error).toMatch(/не разобран/);
     expect(res.C0QUIET01!.messages).toEqual([]);
   });
 
-  it('a page announced but not read is an error, not a quiet poll', async () => {
-    const run = async () => ({ calls: [{ tool: 'slack_read_channel', input: { channel_id: 'C0PAGES01', oldest: '1797000000.000000' }, output: `${block('1797000100.000100')}\nnext_cursor: dGVzdDI=`, isError: false }] });
-    const res = await new SlackConnector({ session: run as never }).history([{ key: 'x', channel: 'C0PAGES01', oldest: '1797000000.000000' }]);
-    expect(res[0]!.error).toMatch(/следующая страница/);
+  it('a page announced but not read gives the newest messages and marks the gap; a thread\'s error text is an error', async () => {
+    const run = async () => ({ calls: [
+      { tool: 'slack_read_channel', input: { channel_id: 'C0PAGES01', oldest: '1797000000.000000' }, output: `${block('1797000100.000100')}\nnext_cursor: dGVzdDI=`, isError: false },
+      { tool: 'slack_read_thread', input: { channel_id: 'C0REVIEW1', message_ts: '1796000000.000100', oldest: '1797000000.000000' }, output: 'thread_not_found', isError: false },
+    ] });
+    const res = await new SlackConnector({ session: run as never }).history([{ key: 'x', channel: 'C0PAGES01', oldest: '1797000000.000000' }, { key: 't', channel: 'C0REVIEW1', thread: '1796000000.000100', oldest: '1797000000.000000' }]);
+    expect([res[0]!.gap, res[0]!.messages!.map((m) => m.ts)]).toEqual([true, ['1797000100.000100']]);
+    expect(res[1]!.error).toMatch(/треде не разобран: thread_not_found/);
+  });
+
+  it('a gap wakes the agent with what was read and moves the start on, so the next look is a bounded one', async () => {
+    const c = setup();
+    const s = await c.team.schedules.createWatcher({ agentId: c.lead.id, title: 'Канал', text: 'Разбери канал', everyMinutes: 15, sources: [{ kind: 'slack', channel: 'C0REVIEW1' }] }, T0);
+    c.slack.post('C0REVIEW1', 'Оля', 'U0OLGA001', 'новейшее', min(10));
+    c.slack.gaps.C0REVIEW1 = true;
+    await c.tick(min(15));
+    const changes = (c.watches(c.lead.id)[0]!.payload.changes as string[]).join('\n');
+    expect(changes).toMatch(/1 новое сообщение/);
+    expect(changes).toMatch(/более ранние .* не прочитаны/);
+    expect((c.team.schedules.state(s.id)!.state['slack:C0REVIEW1'] as { newest: string }).newest).toBe(`${Math.floor(min(10).getTime() / 1000)}.000100`);
+    expect(c.team.schedules.state(s.id)!.errors).toBe(0);
   });
 });
 

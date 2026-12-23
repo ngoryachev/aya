@@ -16,7 +16,7 @@ export const WATCH_WAKE_AFTER = 3;
 export const WATCH_WAKE_EVERY_MS = 24 * 3_600_000;
 
 /** What polling several sources of a watcher gave: snapshots of those that answered, the changes, the failures. */
-interface PollAll { state: Record<string, unknown>; changes: string[]; detail: { who: string; text: string }[]; errors: { key: string; label: string; message: string }[] }
+interface PollAll { state: Record<string, unknown>; changedKeys: Set<string>; changes: string[]; detail: { who: string; text: string }[]; errors: { key: string; label: string; message: string }[] }
 
 const HHMM = /^([01]?\d|2[0-3]):([0-5]\d)$/;
 const HOURS = /^([01]?\d|2[0-3]):([0-5]\d)\s*-\s*([01]?\d|2[0-3]):([0-5]\d)$/;
@@ -136,13 +136,13 @@ export class Schedules {
   /** Looks at these sources; one that fails does not hide what the others found. */
   private async pollAll(s: Pick<Schedule, 'id' | 'agentId' | 'projectId' | 'title'>, sources: WatchSource[], prev: Record<string, unknown>, at: Date): Promise<PollAll> {
     const ctx = { team: this.team, schedule: s, project: this.team.project(s.projectId), io: this.io, at };
-    const out: PollAll = { state: {}, changes: [], detail: [], errors: [] };
+    const out: PollAll = { state: {}, changedKeys: new Set(), changes: [], detail: [], errors: [] };
     const res = await Promise.all(sources.map(async (src) => {
       const key = sourceKey(src);
       try { return { key, src, r: await pollSource(ctx, src, prev[key]) }; } catch (e) { return { key, src, e: e instanceof Error ? e.message : String(e) }; }
     }));
     for (const x of res) {
-      if ('r' in x && x.r) { out.state[x.key] = x.r.snap; out.changes.push(...x.r.changes); out.detail.push(...x.r.detail); }
+      if ('r' in x && x.r) { out.state[x.key] = x.r.snap; if (x.r.changes.length) out.changedKeys.add(x.key); out.changes.push(...x.r.changes); out.detail.push(...x.r.detail); }
       else out.errors.push({ key: x.key, label: describeSource(x.src), message: (x as { e: string }).e });
     }
     return out;
@@ -249,6 +249,7 @@ export class Schedules {
     const unlet = this.needApproval(this.team.project(s.projectId), s.sources, prev);
     if (unlet.length) {
       this.team.db.update('schedules', id, { enabled: false });
+      this.team.emit({ type: 'schedule.updated', projectId: s.projectId, actor: SYSTEM, summary: `Наблюдение «${s.title}» ждёт, пока владелец разрешит читать Slack`, payload: { scheduleId: id } });
       if (!this.team.gateway.pendingWatch(id)) this.askWatch(this.get(id), unlet);
       return;
     }
@@ -258,7 +259,10 @@ export class Schedules {
     if (!cur?.sources?.length) return;
     const keys = new Set(cur.sources.map(sourceKey));
     const latest = this.state(id)?.state ?? prev;
-    const state = Object.fromEntries(Object.entries({ ...latest, ...res.state }).filter(([k]) => keys.has(k)));
+    // switched off while it looked: the sources that changed keep their old snapshot, so the first poll after it is on
+    // again still tells the change
+    const fresh = cur.enabled ? res.state : Object.fromEntries(Object.entries(res.state).filter(([k]) => !res.changedKeys.has(k)));
+    const state = Object.fromEntries(Object.entries({ ...latest, ...fresh }).filter(([k]) => keys.has(k)));
     const changed = res.changes.length > 0; const failed = res.errors.length > 0;
     const was = this.state(id);
     const row = { state, checkedAt: at.toISOString(), polls: (was?.polls ?? 0) + 1, quiet: (was?.quiet ?? 0) + (!changed && !failed ? 1 : 0), ...(changed ? { changedAt: at.toISOString() } : {}) };

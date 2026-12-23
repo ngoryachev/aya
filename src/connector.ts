@@ -124,7 +124,8 @@ export function parseThread(output: string): { ts: string; author: string; autho
 export interface WatchRead { key: string; channel: string; thread?: string; oldest: string }
 export interface SlackItem { ts: string; author: string; authorId: string; text: string }
 /** What one read brought: the messages after `oldest`, oldest first, and the output as Slack gave it; or why it failed. */
-export interface WatchReadResult { key: string; messages?: SlackItem[]; output?: string; error?: string }
+/** `gap`: more was written since `oldest` than one session could read; the messages are the newest ones, older were not read. */
+export interface WatchReadResult { key: string; messages?: SlackItem[]; output?: string; error?: string; gap?: boolean }
 
 /**
  * Messages of a channel as the connector prints them. The format of a channel's history is read as leniently as the
@@ -380,17 +381,20 @@ export class SlackConnector implements Reader {
       const ok = mine.filter((c) => !c.isError);
       if (!ok.length || ok.length < mine.length) { done({ error: mine.some((c) => c.isError) ? `Slack ответил ошибкой: ${mine.find((c) => c.isError)!.output.slice(0, 300)}` : r.error ?? 'служебная сессия не прочитала этот источник' }); continue; }
       try {
-        // every page Slack announced has to be read: what is left unread would be skipped for good
+        // a page Slack announced and nobody read, or a full page without a next one: more was written than was read
         const used = new Set(ok.map((c) => String((c.input as { cursor?: unknown }).cursor ?? '')));
-        if (ok.some((c) => { const next = nextCursor(c.output); return next && !used.has(next); })) throw new Error('прочитано не всё: у ответа Slack есть следующая страница, а её не прочитали');
+        let more = ok.some((c) => { const next = nextCursor(c.output); return !!next && !used.has(next); });
         const items = new Map<string, SlackItem>();
         for (const c of ok) {
           const page = u.thread ? parseThread(c.output) : parseChannel(c.output, u.oldest);
-          if (u.thread && !page.length && /\b\d{10}\.\d{6}\b/.test(c.output.replace(u.oldest, '').replace(u.thread, ''))) throw new Error('ответ Slack не разобран: в нём есть сообщения, но не в известном формате');
-          if (page.filter((m) => Number(m.ts) > Number(u.oldest)).length >= WATCH_PAGE && !nextCursor(c.output)) throw new Error(`прочитано не всё: с прошлой проверки больше ${WATCH_PAGE} сообщений, а следующей страницы Slack не назвал`);
+          // a thread always prints its first message: output without any (an error, a notice, nothing) is not a quiet thread
+          if (u.thread && !page.length && !EMPTY_HISTORY.test(c.output)) throw new Error(`ответ Slack о треде не разобран: ${c.output.trim() ? c.output.trim().replace(/\s+/g, ' ').slice(0, 200) : 'пустой ответ'}`);
+          if (page.filter((m) => Number(m.ts) > Number(u.oldest)).length >= WATCH_PAGE && !nextCursor(c.output)) more = true;
           for (const m of page) items.set(m.ts, m);
         }
-        done({ messages: [...items.values()].filter((m) => Number(m.ts) > Number(u.oldest)).sort((a, b) => Number(a.ts) - Number(b.ts)), output: ok.map((c) => c.output).join('\n\n') });
+        // a thread is read oldest first: what was not read comes after the newest read, and the next read starts there.
+        // A channel is read newest first: what was not read is older than what was, and the gap is told
+        done({ messages: [...items.values()].filter((m) => Number(m.ts) > Number(u.oldest)).sort((a, b) => Number(a.ts) - Number(b.ts)), output: ok.map((c) => c.output).join('\n\n'), ...(more && !u.thread ? { gap: true } : {}) });
       } catch (e) { done({ error: e instanceof Error ? e.message : String(e) }); }
     }
     return out;
