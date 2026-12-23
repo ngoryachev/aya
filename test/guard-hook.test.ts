@@ -136,6 +136,18 @@ describe.each(['current', 'table'] as const)('shadow hook with guard=%s', (setti
     expect(rows().find((r) => r.source === 'model')!.parts[0]!.model).toEqual({ class: null, source: 'timeout', modelId: 'stub-model' });
   });
 
+  it('an aborted turn does not keep the hook waiting for the model', async () => {
+    const m = pendingModel();
+    const { ctx, rows } = setup({ model: m.model, modelCache: null });
+    const ac = new AbortController();
+    const done = shadowHook(ctx)(input('$DEMO_CMD arg'), 'toolu_a', { signal: ac.signal });
+    await vi.waitFor(() => expect(m.texts).toHaveLength(1));
+    ac.abort();
+    expect(await done).toEqual({ continue: true });
+    m.answer('local');
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+  });
+
   it('a command without unknown parts asks nothing and writes no model row', async () => {
     const m = pendingModel();
     const { ctx, rows, db } = setup({ model: m.model, modelCache: null });

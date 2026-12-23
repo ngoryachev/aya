@@ -94,18 +94,27 @@ export function modelRow(parser: GuardCheckRow, v: Verdict, ctx: Pick<GuardRunCt
  * itself; null for an id the log does not know. Looks in the working log, then in the archive.
  */
 export function finalVerdict(db: Db, checkId: string): GuardCheckRow | null {
-  for (const schema of ['main', 'archive']) {
-    const cols = db.columns('guard_checks', schema).join(', ');
-    const [r] = db.rows<GuardCheckRow>('guard_checks',
-      `SELECT ${cols} FROM ${schema}.guard_checks WHERE (check_id = ? AND source = 'model') OR (id = ? AND check_id IS NULL) ORDER BY (check_id IS NULL), at DESC, id DESC LIMIT 1`, checkId, checkId);
-    if (r) return r;
-  }
-  return null;
+  const cols = db.columns('guard_checks').join(', ');
+  // the model's row wins wherever it lies: a pair cut by a move that stopped halfway still gives the model's word
+  const [r] = db.rows<GuardCheckRow>('guard_checks',
+    `SELECT * FROM (SELECT ${cols} FROM main.guard_checks WHERE check_id = ? OR id = ? UNION ALL SELECT ${cols} FROM archive.guard_checks WHERE check_id = ? OR id = ?)
+     WHERE (check_id = ? AND source = 'model') OR (id = ? AND check_id IS NULL) ORDER BY (check_id IS NULL), at DESC, id DESC LIMIT 1`,
+    checkId, checkId, checkId, checkId, checkId, checkId);
+  return r ?? null;
+}
+
+/** Waits for `p`, or until the signal aborts, whichever comes first. */
+async function untilAborted(p: Promise<unknown>, signal: AbortSignal | undefined): Promise<void> {
+  if (!signal) { await p; return; }
+  if (signal.aborted) return;
+  let onAbort!: () => void;
+  const aborted = new Promise<void>((r) => { onAbort = r; signal.addEventListener('abort', onAbort, { once: true }); });
+  try { await Promise.race([p, aborted]); } finally { signal.removeEventListener('abort', onAbort); }
 }
 
 /** The SDK's `PreToolUse` callback for `Bash`: writes the row and lets the call go on as it is. */
 export function shadowHook(ctx: GuardRunCtx): HookCallback {
-  return async (input, toolUseID) => {
+  return async (input, toolUseID, opts) => {
     try {
       const i = input as PreToolUseHookInput;
       const cmd = (i.tool_input as { command?: unknown } | null | undefined)?.command;
@@ -117,8 +126,9 @@ export function shadowHook(ctx: GuardRunCtx): HookCallback {
           .then((v) => { if (v) ctx.record(modelRow(row, v, ctx)); })
           .catch((e: unknown) => { console.warn(`[aya] guard model log failed: ${e instanceof Error ? e.message : String(e)}`); });
         // `current`: the call goes on at once and the model's row is added later; `table`: the class is waited for
-        // (at most the model's timeout), for the decision of part 4
-        if (ctx.mode === 'table') await step;
+        // (at most the model's timeout), for the decision of part 4, unless the turn is aborted meanwhile: the row is
+        // then added later, as in `current`
+        if (ctx.mode === 'table') await untilAborted(step, opts?.signal);
       }
     } catch (e) {
       console.warn(`[aya] guard log failed: ${e instanceof Error ? e.message : String(e)}`);

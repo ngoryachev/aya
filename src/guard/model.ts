@@ -20,12 +20,16 @@ export interface ServiceClassifier {
 
 /** Valid answers of the model by the hash of the text sent; the versions are the cache's own concern. */
 export interface ModelCache {
-  get(hash: string): ClassId | null;
+  get(hash: string): { class: ClassId; model: string } | null;
   put(hash: string, cls: ClassId, model: string): void;
 }
 
 /** How long the model may take for one text: after that the part stays `unknown`. */
 export const MODEL_TIMEOUT_MS = 10_000;
+/** Distinct texts of one command asked about at most; the rest stay `unknown` without a call. */
+export const MAX_MODEL_TEXTS = 8;
+/** SDK calls of one classifier running at once; the rest wait for a free slot within their timeout. */
+export const MODEL_CONCURRENCY = 3;
 /** Cached answers older than this are deleted at startup. */
 export const MODEL_CACHE_DAYS = 30;
 
@@ -57,8 +61,8 @@ export function dbModelCache(db: Db, versions: CacheVersions = CURRENT): ModelCa
   const v = versions;
   return {
     get(hash) {
-      const r = db.query<{ class: string }>('SELECT class FROM guard_model_cache WHERE text_hash = ? AND parser_version = ? AND classes_version = ? AND prompt_version = ?', hash, v.parserVersion, v.classesVersion, v.promptVersion)[0];
-      return r && isClass(r.class) ? r.class : null;
+      const r = db.query<{ class: string; model: string }>('SELECT class, model FROM guard_model_cache WHERE text_hash = ? AND parser_version = ? AND classes_version = ? AND prompt_version = ?', hash, v.parserVersion, v.classesVersion, v.promptVersion)[0];
+      return r && isClass(r.class) ? { class: r.class, model: r.model } : null;
     },
     put(hash, cls, model) {
       db.run('INSERT OR REPLACE INTO guard_model_cache (text_hash, parser_version, classes_version, prompt_version, class, model, at) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -79,6 +83,8 @@ export interface ModelStepOpts {
   cache?: ModelCache | null;
   compare?: CompareClasses;
   timeoutMs?: number;
+  /** Distinct texts asked about at most (cache hits included); `MAX_MODEL_TEXTS` by default. */
+  maxTexts?: number;
   /** Values masked out of the text before it is sent and hashed. */
   secrets: readonly string[];
 }
@@ -99,7 +105,7 @@ async function ask(model: ServiceClassifier, text: string, timeoutMs: number): P
 
 /**
  * Asks the model about every `unknown` part of a verdict: identical texts once, the cache first, at most one call per
- * text and no retry. Only a valid fresh answer is cached: a timeout, an error or an off-list answer says something
+ * text and no retry, and at most `maxTexts` distinct texts per command. Only a valid fresh answer is cached: a timeout, an error or an off-list answer says something
  * about that moment, not about the text. Returns the verdict with the tightened parts and the command's class over
  * them, or null when no part is `unknown`. The texts of the returned parts are as given (the log masks them).
  */
@@ -109,12 +115,14 @@ export async function modelStep(verdict: Verdict, o: ModelStepOpts): Promise<Ver
   if (!unknown.length) return null;
   const sent = new Map<Part, string>(unknown.map((p) => [p, mask(p.text, o.secrets)]));
   const opinions = new Map<string, Promise<ModelOpinion>>();
+  const max = o.maxTexts ?? MAX_MODEL_TEXTS;
   for (const text of new Set(sent.values())) {
+    if (opinions.size >= max) { opinions.set(text, Promise.resolve({ class: null, source: 'skipped', modelId: null })); continue; }
     opinions.set(text, (async (): Promise<ModelOpinion> => {
       const hash = textHash(text);
-      let hit: ClassId | null = null;
+      let hit: { class: ClassId; model: string } | null = null;
       try { hit = o.cache?.get(hash) ?? null; } catch { /* a cache that fails is a miss */ }
-      if (hit) return { class: hit, source: 'cache', modelId: null };
+      if (hit) return { class: hit.class, source: 'cache', modelId: hit.model };
       const op = await ask(o.model, text, o.timeoutMs ?? MODEL_TIMEOUT_MS);
       if (op.source === 'model' && op.class) { try { o.cache?.put(hash, op.class, o.model.model); } catch { /* not cached */ } }
       return op;
@@ -126,7 +134,8 @@ export async function modelStep(verdict: Verdict, o: ModelStepOpts): Promise<Ver
     const op = await opinions.get(text)!;
     return { ...p, class: strictest(['unknown', op.class ?? 'unknown'], compare), model: op };
   }));
-  const cls = strictest(parts.map((p) => p.class), compare);
+  // the parser's command class stays a floor too, should it ever be stricter than its parts
+  const cls = strictest([verdict.class, ...parts.map((p) => p.class)], compare);
   return { class: cls, parts, why: parts.find((p) => p.class === cls)?.why ?? verdict.why };
 }
 
@@ -155,30 +164,55 @@ When in doubt between two classes, choose the stricter one. When you cannot tell
 
 const SCHEMA = { type: 'object', properties: { class: { type: 'string', enum: [...CLASSES] } }, required: ['class'], additionalProperties: false };
 
-/** The service model through the SDK: no tools, no settings, no session kept; the fragment is the whole prompt. */
-export function sdkClassifier(o: { model: string; maxTurns?: number }): ServiceClassifier {
+/**
+ * Slots for at most `limit` calls at once. A waiter whose signal aborts leaves the queue: false, and it makes no call.
+ */
+function slots(limit: number) {
+  let active = 0; const queue: (() => void)[] = [];
+  const acquire = (signal: AbortSignal) => new Promise<boolean>((resolve) => {
+    if (signal.aborted) { resolve(false); return; }
+    if (active < limit) { active++; resolve(true); return; }
+    const go = () => { signal.removeEventListener('abort', drop); active++; resolve(true); };
+    const drop = () => { const i = queue.indexOf(go); if (i >= 0) queue.splice(i, 1); resolve(false); };
+    queue.push(go);
+    signal.addEventListener('abort', drop, { once: true });
+  });
+  const release = () => { active--; queue.shift()?.(); };
+  return { acquire, release };
+}
+
+/**
+ * The service model through the SDK: no tools, no settings, no session kept; the fragment is the whole prompt. Each
+ * call is a subprocess: at most `concurrency` of them run at once, the others wait for a slot within their timeout.
+ */
+export function sdkClassifier(o: { model: string; maxTurns?: number; concurrency?: number }): ServiceClassifier {
+  const pool = slots(o.concurrency ?? MODEL_CONCURRENCY);
   return {
     model: o.model,
     async classify(text, signal) {
-      if (signal.aborted) return null;
-      const abortController = new AbortController();
-      const onAbort = () => abortController.abort();
-      signal.addEventListener('abort', onAbort, { once: true });
-      try {
-        const q = query({
-          prompt: text,
-          options: {
-            systemPrompt: SYSTEM, model: o.model, tools: [], allowedTools: [], settingSources: [], strictMcpConfig: true, permissionMode: 'dontAsk',
-            persistSession: false, maxTurns: o.maxTurns ?? 3, abortController, env: cleanEnv(), outputFormat: { type: 'json_schema', schema: SCHEMA },
-          },
-        });
-        for await (const m of q) {
-          if (m.type !== 'result') continue;
-          if (m.subtype !== 'success') return null;
-          return m.structured_output !== undefined && m.structured_output !== null ? parseClass(m.structured_output) : parseClass(m.result);
-        }
-        return null;
-      } finally { signal.removeEventListener('abort', onAbort); }
+      if (!(await pool.acquire(signal))) return null;
+      try { return await call(text, signal); } finally { pool.release(); }
     },
   };
+  async function call(text: string, signal: AbortSignal): Promise<ClassId | null> {
+    if (signal.aborted) return null;
+    const abortController = new AbortController();
+    const onAbort = () => abortController.abort();
+    signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      const q = query({
+        prompt: text,
+        options: {
+          systemPrompt: SYSTEM, model: o.model, tools: [], allowedTools: [], settingSources: [], strictMcpConfig: true, permissionMode: 'dontAsk',
+          persistSession: false, maxTurns: o.maxTurns ?? 3, abortController, env: cleanEnv(), outputFormat: { type: 'json_schema', schema: SCHEMA },
+        },
+      });
+      for await (const m of q) {
+        if (m.type !== 'result') continue;
+        if (m.subtype !== 'success') return null;
+        return m.structured_output !== undefined && m.structured_output !== null ? parseClass(m.structured_output) : parseClass(m.result);
+      }
+      return null;
+    } finally { signal.removeEventListener('abort', onAbort); }
+  }
 }

@@ -233,7 +233,12 @@ describe('storage', () => {
     // a model row whose parser row is already in the archive follows it
     db.run("INSERT INTO archive.guard_checks (id, at, command, class, mode, agent_id, role, project_id, parser_version, classes_version) VALUES ('gc_p_gone', ?, 'x', 'unknown', 'current', 'a', 'r', 'p', 'v', 1)", ago(60 * DAY));
     db.insert('guard_checks', row('gc_z_model', ago(29 * DAY), 'gc_p_gone'));
+    // after every transaction of the move no pair lies in two databases (but the one split on purpose above, until it moves)
+    const split = () => db.query<{ id: string }>("SELECT m.id FROM archive.guard_checks m JOIN main.guard_checks p ON p.id = m.check_id UNION ALL SELECT m.id FROM main.guard_checks m JOIN archive.guard_checks p ON p.id = m.check_id").filter((x) => x.id !== 'gc_z_model');
+    const tx = db.tx.bind(db); let txs = 0;
+    db.tx = ((fn: () => unknown) => { const out = tx(fn); txs++; expect(split()).toEqual([]); return out; }) as typeof db.tx;
     const r = await runArchive(db, NOW, 1);
+    expect(txs).toBeGreaterThan(1);
     expect(r.guardChecks).toBe(3);
     expect(db.query('SELECT id FROM main.guard_checks ORDER BY id')).toEqual([{ id: 'gc_0_model' }, { id: 'gc_p_new' }]);
     expect(db.query('SELECT id, check_id FROM archive.guard_checks ORDER BY id')).toEqual([
@@ -241,6 +246,23 @@ describe('storage', () => {
     ]);
     expect(finalVerdict(db, 'gc_p_old')).toMatchObject({ id: 'gc_a_model', source: 'model', checkId: 'gc_p_old' });
     expect(finalVerdict(db, 'gc_p_new')).toMatchObject({ id: 'gc_0_model' });
+  });
+
+  it('the final verdict is the model row even when a pair lies in two databases', () => {
+    const { db } = makeTeam();
+    const row = (id: string, checkId: string | null, cls: string) => ({ id, at: new Date().toISOString(), toolUseId: null, command: '$DEMO_CMD arg', class: cls, parts: [], source: checkId ? 'model' : 'parser', checkId, decision: 'shadow', mode: 'current', agentId: 'a_demo', role: 'developer', projectId: 'p_demo', taskId: null, why: null, parserVersion: 'v', classesVersion: 1 });
+    db.insert('guard_checks', row('gc_parser', null, 'unknown'));
+    const cols = db.columns('guard_checks').join(', ');
+    db.insert('guard_checks', row('gc_model', 'gc_parser', 'repo.delete'));
+    db.run(`INSERT INTO archive.guard_checks (${cols}) SELECT ${cols} FROM main.guard_checks WHERE id = 'gc_model'`);
+    db.run("DELETE FROM main.guard_checks WHERE id = 'gc_model'");
+    expect(finalVerdict(db, 'gc_parser')).toMatchObject({ id: 'gc_model', class: 'repo.delete' });
+    // and the other way round
+    db.run(`INSERT INTO archive.guard_checks (${cols}) SELECT ${cols} FROM main.guard_checks WHERE id = 'gc_parser'`);
+    db.run("DELETE FROM main.guard_checks WHERE id = 'gc_parser'");
+    db.run(`INSERT INTO main.guard_checks (${cols}) SELECT ${cols} FROM archive.guard_checks WHERE id = 'gc_model'`);
+    db.run("DELETE FROM archive.guard_checks WHERE id = 'gc_model'");
+    expect(finalVerdict(db, 'gc_parser')).toMatchObject({ id: 'gc_model', class: 'repo.delete' });
   });
 
   it('adds the model cache and the check id to a database of the previous version, and to its archive', () => {

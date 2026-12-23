@@ -51,7 +51,13 @@ export function keepAnswers(db: Db): number {
 }
 
 /** Which rows of each table the policy lets go, as a WHERE over the main table. Needs `keepAnswers` run first. */
-export function archivable(db: Db, now = Date.now()): Record<'events' | 'agent_runs' | 'wakeups' | 'read_bodies' | 'guard_checks', { where: string; params: SqlValue[]; key: string }> {
+/**
+ * `follow`: a column of rows that move together with the rows a portion picks: a row whose `follow` is the key of a
+ * picked row goes in the same transaction, whatever its own time.
+ */
+export interface ArchivePlan { where: string; params: SqlValue[]; key: string; follow?: string }
+
+export function archivable(db: Db, now = Date.now()): Record<'events' | 'agent_runs' | 'wakeups' | 'read_bodies' | 'guard_checks', ArchivePlan> {
   const cursor = Number(db.setting('learn.cursor') ?? 0);
   return {
     events: {
@@ -67,12 +73,12 @@ export function archivable(db: Db, now = Date.now()): Record<'events' | 'agent_r
     agent_runs: { key: 'id', where: "started_at < ? AND status != 'running' AND id NOT IN (SELECT id FROM temp.archive_keep_runs)", params: [ago(now, ARCHIVE_POLICY.runDays)] },
     wakeups: { key: 'id', where: "created_at < ? AND status NOT IN ('queued', 'running') AND reason != 'owner_note'", params: [ago(now, ARCHIVE_POLICY.runDays)] },
     read_bodies: { key: 'message_id', where: 'message_id IN (SELECT id FROM messages WHERE created_at < ?)', params: [ago(now, ARCHIVE_POLICY.bodyDays)] },
-    // a model row goes with its parser row, not by its own time: it moves once its parser row is old or already gone,
-    // so a pair is never split between the two databases (a move cut between portions is finished by the next one)
+    // a model row goes with its parser row in the same transaction, not by its own time, so a pair is never split
+    // between the two databases; it is picked by itself only when its parser row is not in the working log at all
     guard_checks: {
-      key: 'id',
-      where: 'CASE WHEN check_id IS NULL THEN at < ? ELSE NOT EXISTS (SELECT 1 FROM main.guard_checks p WHERE p.id = guard_checks.check_id AND p.at >= ?) END',
-      params: [ago(now, ARCHIVE_POLICY.guardDays), ago(now, ARCHIVE_POLICY.guardDays)],
+      key: 'id', follow: 'check_id',
+      where: '(check_id IS NULL AND at < ?) OR (check_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM main.guard_checks p WHERE p.id = guard_checks.check_id))',
+      params: [ago(now, ARCHIVE_POLICY.guardDays)],
     },
   };
 }
@@ -94,11 +100,12 @@ export async function runArchive(db: Db, now = Date.now(), portion = PORTION): P
       const ids = db.query<{ k: SqlValue }>(`SELECT ${p.key} k FROM main.${table} WHERE ${p.where} ORDER BY ${p.key} LIMIT ${portion}`, ...p.params).map((r) => r.k);
       if (!ids.length) break;
       const marks = ids.map(() => '?').join(',');
+      const which = p.follow ? `${p.key} IN (${marks}) OR ${p.follow} IN (${marks})` : `${p.key} IN (${marks})`;
+      const args = p.follow ? [...ids, ...ids] : ids;
       db.quiet(() => db.tx(() => {
-        db.run(`INSERT OR IGNORE INTO archive.${table} (${cols}) SELECT ${cols} FROM main.${table} WHERE ${p.key} IN (${marks})`, ...ids);
-        db.run(`DELETE FROM main.${table} WHERE ${p.key} IN (${marks})`, ...ids);
+        db.run(`INSERT OR IGNORE INTO archive.${table} (${cols}) SELECT ${cols} FROM main.${table} WHERE ${which}`, ...args);
+        moved += Number(db.run(`DELETE FROM main.${table} WHERE ${which}`, ...args).changes);
       }));
-      moved += ids.length;
       if (ids.length < portion) break;
       await new Promise((r) => setImmediate(r));
     }
