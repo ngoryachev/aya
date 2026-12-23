@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import { TeamError, type Team } from './team.js';
+import { maskSecrets } from './gateway.js';
 import type { Project, Schedule, WatchSource, WidgetItem, WidgetTask } from './types.js';
 
 /**
@@ -91,7 +92,7 @@ export const ghGraphql: WatchIo['gh'] = async (query, vars, ghUser) => {
   let stdout: string;
   try { stdout = (await run('gh', args, { timeout: 60_000, maxBuffer: 16 * 1024 * 1024, env })).stdout; } catch (e) {
     const err = e as { stderr?: string; message?: string };
-    throw new Error(`gh: ${(err.stderr || err.message || String(e)).trim().slice(0, 400)}`);
+    throw new Error(`gh: ${maskSecrets((err.stderr || err.message || String(e)).trim()).slice(0, 400)}`);
   }
   const r = JSON.parse(stdout) as { data?: unknown; errors?: { message?: string }[] };
   if (r.errors?.length) throw new Error(`GitHub: ${r.errors.map((x) => x.message).join('; ').slice(0, 400)}`);
@@ -142,11 +143,12 @@ async function pollGithub(ctx: PollCtx, s: Extract<WatchSource, { kind: 'github'
   const [owner, name] = s.repo.split('/') as [string, string];
   const query = s.prs
     ? `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ${s.prs.map((n) => `p${n}: pullRequest(number: ${n}) { ${PR_FIELDS} }`).join(' ')} } }`
-    : `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { pullRequests(states: OPEN, first: 50, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { ${PR_FIELDS} } } } }`;
+    : `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { pullRequests(states: OPEN, first: 100, orderBy: { field: UPDATED_AT, direction: DESC }) { pageInfo { hasNextPage } nodes { ${PR_FIELDS} } } } }`;
   const data = await ctx.io.gh(query, { owner, name }, ctx.project.ghUser) as { repository?: Record<string, unknown> | null } | null;
   const repo = data?.repository;
   if (!repo) throw new Error(`репозиторий ${s.repo} не найден или нет доступа`);
   const list: GhPr[] = s.prs ? s.prs.map((n) => repo[`p${n}`] as GhPr | null).filter((p): p is GhPr => !!p) : ((repo.pullRequests as { nodes?: GhPr[] } | undefined)?.nodes ?? []);
+  if (!s.prs && (repo.pullRequests as { pageInfo?: { hasNextPage?: boolean } } | undefined)?.pageInfo?.hasNextPage) throw new Error(`в ${s.repo} больше 100 открытых PR: сузь наблюдение (author или prs), иначе часть PR не видна`);
   if (s.prs && list.length !== s.prs.length) throw new Error(`в ${s.repo} нет PR ${s.prs.filter((n) => !list.some((p) => p.number === n)).map((n) => `#${n}`).join(', ')}`);
   const snap: GhSnap = { prs: {} };
   for (const p of list) if (!s.author || p.author?.login.toLowerCase() === s.author) snap.prs[String(p.number)] = prSnap(p);
@@ -181,15 +183,20 @@ function trackerQuery(project: Project, s: Extract<WatchSource, { kind: 'tracker
   if (s.keys) return `key in (${s.keys.join(', ')}) ORDER BY updated DESC`;
   const scope = project.trackerProject?.trim();
   if (!scope) throw new TeamError('у проекта не задана область в трекере: укажи jql или keys');
-  return `${/^[A-Z][A-Z0-9]*$/.test(scope) ? `project = ${scope}` : `(${scope})`} ORDER BY updated DESC`;
+  // the project's scope: what is open, and what changed lately, so a closed issue is seen closing instead of piling up
+  return `${/^[A-Z][A-Z0-9]*$/.test(scope) ? `project = ${scope}` : `(${scope})`} AND (statusCategory != Done OR updated >= -${RECENT_DAYS}d) ORDER BY updated DESC`;
 }
+/** How long a done issue of the project's scope stays in a watcher's view after its last change. */
+const RECENT_DAYS = 14;
+/** How many issues a tracker watcher may see at once, and how many of those that left its query it looks up per poll. */
+const MAX_ISSUES = 1000; const MAX_LOOKUPS = 20;
 
 async function pollTracker(ctx: PollCtx, s: Extract<WatchSource, { kind: 'tracker' }>, prev: TrackerSnap | undefined): Promise<SourcePoll> {
   const tracker = ctx.team.gateway.tracker;
   if (!tracker.search) throw new TeamError('трекер не умеет искать: наблюдение за ним не подключено');
-  const hits = await tracker.search(trackerQuery(ctx.project, s), 100);
+  const hits = await tracker.search(trackerQuery(ctx.project, s), MAX_ISSUES);
   const snap: TrackerSnap = {};
-  for (const h of hits) snap[h.key] = { t: h.title, s: h.status, u: h.updatedAt, c: h.comments };
+  for (const h of hits) snap[h.key] = { t: h.title.slice(0, 80), s: h.status, u: h.updatedAt, c: h.comments };
   const changes: string[] = []; const detail: { who: string; text: string }[] = [];
   if (prev) {
     const look: { key: string; since: string }[] = [];
@@ -203,7 +210,19 @@ async function pollTracker(ctx: PollCtx, s: Extract<WatchSource, { kind: 'tracke
       if (what.length) changes.push(`${head}: ${what.join(', ')}`);
       if (a.s !== b.s || b.c > a.c) look.push({ key: k, since: a.u });
     }
-    for (const [k, a] of Object.entries(prev)) if (!snap[k]) changes.push(`${k} «${a.t}»: ушла из выборки (закрыта, перенесена или удалена)`);
+    // an issue that left the query is looked up before anything is said about it: it may only have aged out of the
+    // scope's window, and then there is nothing to tell. Those not looked up this time stay for the next poll.
+    const gone = Object.entries(prev).filter(([k]) => !snap[k]);
+    for (const [k, a] of gone.slice(MAX_LOOKUPS)) snap[k] = a;
+    for (const [k, a] of gone.slice(0, MAX_LOOKUPS)) {
+      const i = await tracker.get(k); const head = `${k} «${a.t}»`;
+      if (!i) { changes.push(`${head}: удалена или больше не доступна`); continue; }
+      const what: string[] = [];
+      if (i.key !== k) what.push(`перенесена, теперь ${i.key}`);
+      if (i.status !== a.s) what.push(`${a.s} → ${i.status}`);
+      if (i.comments.length > a.c) what.push(`+${plural(i.comments.length - a.c, 'комментарий', 'комментария', 'комментариев')}`);
+      if (what.length) { changes.push(`${head}: ${what.join(', ')}, вышла из выборки`); look.push({ key: i.key, since: a.u }); }
+    }
     // who moved it and what was written: the issue itself, only for those that moved, at most ten
     const lines: string[] = [];
     for (const { key, since } of look.slice(0, 10)) {

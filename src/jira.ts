@@ -90,15 +90,23 @@ export class JiraTracker implements Tracker {
   }
 
   /**
-   * What a query finds, closed issues included, with what a watcher compares between two looks: the status, the moment
-   * of the last change and the number of comments. Nothing filters by status here: an issue that leaves the query or
-   * gets closed is a change too.
+   * Everything a query finds, closed issues included, page by page, with what a watcher compares between two looks:
+   * the status, the moment of the last change and the number of comments. Nothing filters by status here. A query
+   * that finds more than `max` issues is an error, never a silently cut list.
    */
-  async search(jql: string, max = MAX_LIST): Promise<TrackerHit[]> {
+  async search(jql: string, max = 1000): Promise<TrackerHit[]> {
     if (!jql.trim()) throw new TeamError('пустой запрос JQL');
-    const r = await this.call<{ issues?: JiraIssue[] }>('POST', '/rest/api/3/search/jql', { jql: jql.trim(), maxResults: Math.min(Math.max(1, max), MAX_LIST), fields: ['summary', 'status', 'updated', 'comment'] });
-    if (!r) throw new TeamError('Jira не нашла адрес поиска');
-    return (r.issues ?? []).map((i) => ({ key: i.key, title: i.fields.summary ?? '', status: i.fields.status?.name ?? '', updatedAt: i.fields.updated ?? '', comments: i.fields.comment?.total ?? i.fields.comment?.comments?.length ?? 0 }));
+    const out: TrackerHit[] = []; let token: string | undefined;
+    for (let page = 0; ; page++) {
+      const r = await this.call<{ issues?: JiraIssue[]; nextPageToken?: string; isLast?: boolean }>('POST', '/rest/api/3/search/jql', { jql: jql.trim(), maxResults: MAX_LIST, fields: ['summary', 'status', 'updated', 'comment'], ...(token ? { nextPageToken: token } : {}) });
+      if (!r) throw new TeamError('Jira не нашла адрес поиска');
+      for (const i of r.issues ?? []) out.push({ key: i.key, title: i.fields.summary ?? '', status: i.fields.status?.name ?? '', updatedAt: i.fields.updated ?? '', comments: i.fields.comment?.total ?? i.fields.comment?.comments?.length ?? 0 });
+      if (out.length > max) throw new TeamError(`запрос находит больше ${max} задач: сузь его (jql или keys)`);
+      token = r.nextPageToken;
+      if (r.isLast === true || (r.isLast === undefined && !token)) return out;
+      if (!token) throw new TeamError('Jira не дала следующую страницу поиска: выборка прочитана не вся');
+      if (page > max / MAX_LIST) throw new TeamError(`запрос находит больше ${max} задач: сузь его (jql или keys)`);
+    }
   }
 
   /** The issue type by its name in English or in the account's language («Task» is «Задача»). */

@@ -500,9 +500,9 @@ export const TOOLS: ToolDef[] = [
   {
     name: 'routine_list', description: 'Твои напоминания, регулярные дела и наблюдения, которые ещё в силе: номер, название, когда сработают; у наблюдения ещё его источники, когда код проверял их в последний раз и ошибка проверки, если она есть.',
     schema: {},
-    handler: ({ team, agent }) => team.schedules.list(agent.projectId).filter((s) => s.agentId === agent.id && (s.enabled || (s.sources?.length && team.gateway.pendingWatch(s.id)))).map((s) => {
+    handler: ({ team, agent }) => team.schedules.list(agent.projectId).filter((s) => s.agentId === agent.id && (s.enabled || (s.sources?.length && (team.gateway.pendingWatch(s.id) || refused(team, s.id))))).map((s) => {
       const w = team.schedules.watchInfo(s); const asked = w ? team.gateway.pendingWatch(s.id)?.id : undefined;
-      return { id: s.id, title: s.title, when: team.schedules.describe(s), next: s.nextRunAt, text: s.text.slice(0, 300), ...(w ? { watch: { sources: w.sources, checkedAt: w.checkedAt, error: w.error, ...(asked ? { pending_approval: asked } : {}) } } : {}) };
+      return { id: s.id, title: s.title, when: team.schedules.describe(s), next: s.nextRunAt, text: s.text.slice(0, 300), ...(w ? { watch: { sources: w.sources, checkedAt: w.checkedAt, error: w.error, ...(asked ? { pending_approval: asked } : {}), ...(!s.enabled && !asked ? { off: 'чтение Slack не разрешено: измени источники (routine_watch) или отключи (routine_off)' } : {}) } } : {}) };
     }),
   },
   {
@@ -605,6 +605,12 @@ export const TOOLS: ToolDef[] = [
 ];
 
 /** The widget as an agent reads it: one short line per item. */
+/** A watcher kept off because its standing Slack read was turned down or withdrawn: its author still has to see it. */
+function refused(team: Team, scheduleId: string): boolean {
+  const last = team.db.all<Message>('messages', "kind = 'read' AND direction = 'out' ORDER BY created_at DESC").find((m) => m.action?.type === 'watch' && m.action.scheduleId === scheduleId);
+  return last?.status === 'rejected';
+}
+
 /** What a watcher tool answers: its timing and what its first look found, or that it waits for the owner. */
 function watchResult(team: Team, id: string) {
   const s = team.schedules.get(id); const w = team.schedules.watchInfo(s)!; const asked = team.gateway.pendingWatch(s.id)?.id;

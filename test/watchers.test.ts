@@ -148,6 +148,40 @@ describe('a watcher: aya polls, the agent wakes only on a change', () => {
     expect(last.payload.changes).toEqual(['acme/app PR #7 «Экран входа»: +5 комментариев']);
   });
 
+  it('an issue that only left the query says nothing; a deleted one is told; a recovered source takes the failure out of a queued wake', async () => {
+    const c = setup();
+    c.tracker.create({ key: 'APP-1', project: 'APP', title: 'Старая', status: 'Done' });
+    c.tracker.create({ key: 'APP-2', project: 'APP', title: 'Удалят', status: 'Open' });
+    c.tracker.create({ key: 'APP-3', project: 'APP', title: 'Живая', status: 'Open' });
+    await c.team.schedules.createWatcher({ agentId: c.pm.id, title: 'Jira', text: 'Разбери задачи', everyMinutes: 15, sources: [{ kind: 'tracker', jql: 'key in (APP-1, APP-2, APP-3)' }] }, T0);
+    // APP-1 drops out of the query untouched (as an old done issue ages out of the window), APP-2 is deleted
+    c.tracker.search = async () => [{ key: 'APP-3', title: 'Живая', status: 'Open', updatedAt: (await c.tracker.get('APP-3'))!.updatedAt, comments: 0 }];
+    c.db.run("DELETE FROM tracker_issues WHERE key = 'APP-2'");
+    await c.tick(min(15));
+    const changes = (c.watches()[0]!.payload.changes as string[]).join('\n');
+    expect(changes).toMatch(/APP-2 «Удалят»: удалена или больше не доступна/);
+    expect(changes).not.toMatch(/APP-1/);
+
+    // GitHub: more open PRs than one page is an error, not a cut list
+    const gh = new FakeGithub(); c.team.schedules.io = { gh: async (q, v, u) => { const r = await gh.gh(q, v, u) as any; if (r.repository.pullRequests) r.repository.pullRequests.pageInfo = { hasNextPage: true }; return r; } };
+    const bad = await callTool(c.tool('techlead', 'watch_set'), { team: c.team, agent: c.lead }, { title: 'GitHub', text: 'Посмотри PR команды', every_minutes: 15, sources: [{ kind: 'github', repo: 'acme/app' }] });
+    expect(bad.isError).toBe(true); expect(bad.text).toMatch(/больше 100 открытых PR/);
+
+    // a failure wake still queued loses its failure when the source works again
+    c.team.schedules.io = { gh: c.gh.gh }; c.gh.prs = [{ number: 7, title: 'Экран входа' }];
+    const w = await c.team.schedules.createWatcher({ agentId: c.lead.id, title: 'GitHub', text: 'Посмотри PR', everyMinutes: 15, sources: [{ kind: 'github', repo: 'acme/app' }] }, T0);
+    c.gh.fail = 'gh: недоступно';
+    for (const m of [15, 30, 45]) await c.tick(min(m));
+    expect(c.watches(c.lead.id)[0]!.payload.error).toBeTruthy();
+    c.gh.fail = null; c.gh.prs[0]!.comments = 1;
+    await c.tick(min(60));
+    const ws = c.watches(c.lead.id);
+    expect(ws).toHaveLength(1);
+    expect(ws[0]!.payload.error).toBeUndefined();
+    expect(ws[0]!.payload.changes).toEqual(['acme/app PR #7 «Экран входа»: +1 комментарий']);
+    expect(c.team.schedules.state(w.id)!.errors).toBe(0);
+  });
+
   it('masks secrets in an error and cuts it', () => {
     const s = maskSecrets('fetch https://user:pa55word@jira.example.test/rest?token=abc123def and xoxb-1234567890-abcdef and Bearer abcdefghijklmnopqrstuvwxyz012345');
     expect(s).not.toMatch(/pa55word|abc123def|xoxb-1234567890|abcdefghijklmnopqrstuvwxyz012345/);
@@ -294,7 +328,12 @@ describe('Slack sources and the owner\'s approval', () => {
     // the owner turns it down: the watcher stays off and its author learns why
     c.team.gateway.reject(JSON.parse(re.text).pending_approval, 'не надо');
     expect(c.team.schedules.get(s.id).enabled).toBe(false);
-    expect(c.db.all<Wakeup>('wakeups', "agent_id = ? AND reason = 'message_rejected'", c.pm.id)).toHaveLength(1);
+    const rejected = c.db.all<Wakeup>('wakeups', "agent_id = ? AND reason = 'message_rejected'", c.pm.id);
+    expect(rejected).toHaveLength(1);
+    expect(c.runtime.wakePrompt(rejected[0]!)).toContain(`(${s.id})`);
+    // still listed for its author, so it can be fixed or dropped
+    const after = JSON.parse((await callTool(c.tool('pm', 'routine_list'), { team: c.team, agent: c.pm }, {})).text);
+    expect(after.find((x: { id: string }) => x.id === s.id).watch.off).toMatch(/не разрешено/);
   });
 
   it('a channel the owner opened to the team needs no approval', async () => {

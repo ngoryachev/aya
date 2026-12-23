@@ -83,7 +83,7 @@ export interface Tracker {
   open(input: { project: string; type: string; title: string; description: string; labels: string[]; components?: string[] }): Promise<TrackerIssue>;
   /** What a new issue of this type needs in this project: fields the tracker requires and the components to pick from. Unknown type: an error with the known ones. */
   requirements?(project: string, type: string): Promise<{ required: string[]; components: string[] }>;
-  /** What a JQL query finds, closed issues too: what a watcher compares between two looks. */
+  /** Everything a JQL query finds, closed issues too: what a watcher compares between two looks. More than `max`: an error, not a cut list. */
   search?(jql: string, max?: number): Promise<TrackerHit[]>;
 }
 /** An issue as a search shows it to a watcher. */
@@ -109,11 +109,12 @@ export class MockTracker implements Tracker {
   async get(key: string) { return this.team.db.get<TrackerIssue>('tracker_issues', key, 'key') ?? null; }
   async list(project?: string) { return project ? this.team.db.all<TrackerIssue>('tracker_issues', 'project = ? ORDER BY key', project) : this.team.db.all<TrackerIssue>('tracker_issues', '1=1 ORDER BY key'); }
   /** Understands `project = KEY` and `key in (A-1, B-2)`; any other query finds every issue. */
-  async search(jql: string, max = 100): Promise<TrackerHit[]> {
+  async search(jql: string, max = 1000): Promise<TrackerHit[]> {
     const project = /\bproject\s*=\s*([A-Z][A-Z0-9]*)/i.exec(jql)?.[1];
     const keys = /\bkey\s+in\s*\(([^)]*)\)/i.exec(jql)?.[1]?.split(',').map((k) => k.trim().replace(/^["']|["']$/g, ''));
-    return (await this.list(project)).filter((i) => !keys || keys.includes(i.key)).slice(0, max)
-      .map((i) => ({ key: i.key, title: i.title, status: i.status, updatedAt: i.updatedAt, comments: i.comments.length }));
+    const found = (await this.list(project)).filter((i) => !keys || keys.includes(i.key));
+    if (found.length > max) throw new TeamError(`запрос находит больше ${max} задач: сузь его (jql или keys)`);
+    return found.map((i) => ({ key: i.key, title: i.title, status: i.status, updatedAt: i.updatedAt, comments: i.comments.length }));
   }
   create(input: { key: string; project: string; title: string; description?: string; status?: string }): TrackerIssue {
     const i: TrackerIssue = { key: input.key, project: input.project, title: input.title, description: input.description ?? '', status: input.status ?? 'To Do', comments: [], createdAt: now(), updatedAt: now() };

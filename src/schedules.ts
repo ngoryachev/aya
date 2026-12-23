@@ -266,6 +266,8 @@ export class Schedules {
       }
     } else {
       this.saveState(id, { ...row, error: null, errorSince: null, errors: 0 });
+      // a wake about the failure the agent has not got to yet no longer tells it to check by hand
+      if (was?.errors) this.team.amendQueuedWake(agent.id, 'watch', `sch:${id}`, ({ error: _e, since: _s, errors: _n, ...p }) => p);
       if (was?.errors) this.team.emit({ type: 'watch.recovered', projectId: cur.projectId, actor: SYSTEM, summary: `Наблюдение «${cur.title}» (${agent.alias}) снова работает после ${was.errors} неудачных проверок`, payload: { scheduleId: id } });
     }
     // switched off while it looked: what it saw is kept, nobody is woken
