@@ -169,3 +169,20 @@ describe('outside_read in table mode', () => {
     expect(s.sessions).toHaveLength(0);
   });
 });
+
+describe('table: lifted approval rules do not let texts to people past the owner (test phase)', () => {
+  it('slack_react and thread_reply stay pending with their rules lifted; the hand is not called', async () => {
+    const s = setup('table');
+    s.team.gateway.setApprovalRule('reaction', '*', false);
+    s.team.gateway.setApprovalRule('thread_reply', '*', false);
+    await s.tool('slack_react', { channel_id: CHAN, ts: THREAD_TS, emoji: 'eyes' });
+    await s.tool('thread_reply', { channel_id: CHAN, thread_ts: THREAD_TS, text: 'Готово' });
+    const st = s.db.all<{ kind: string; status: string }>('messages', "kind IN ('reaction','thread_reply')").map((m) => `${m.kind}:${m.status}`).sort();
+    expect(st).toEqual(['reaction:pending_approval', 'thread_reply:pending_approval']);
+    expect(s.session()?.work() ?? []).toHaveLength(0);
+    expect(s.rows().filter((r) => r.tool === 'slack_add_reaction' || r.tool === 'slack_send_message')).toHaveLength(0);
+    // after the owner's yes the hand reacts and the row is his approval
+    await s.team.gateway.approve(pendingId(s, 'reaction'));
+    expect(s.rows().filter((r) => r.tool === 'slack_add_reaction')).toEqual([expect.objectContaining({ decision: 'ask_owner', reviewedBy: 'owner' })]);
+  });
+});
