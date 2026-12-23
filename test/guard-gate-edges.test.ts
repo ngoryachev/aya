@@ -121,3 +121,45 @@ describe('table-mode gate: edges', () => {
     expect(f.team.guardDigest.tick(local(23, 0))).toBe(0);
   });
 });
+
+describe('card hints after the review fixes', () => {
+  it('a card whose task was closed after it opened: the hint names the task, not the class', async () => {
+    const { guardCard } = await import('../src/approvals.js');
+    const f = gateFixture();
+    await f.run('sync-cache --all');
+    const id = f.cards()[0]!.id;
+    expect(f.team.guardCards.view(f.cards()[0]!).options.task).toBe(true);
+    f.team.setTaskStatus(f.task.id, 'done', { kind: 'owner', id: 'owner' } as never);
+    const card = guardCard(f.team, id, 'https://console.example.test')!;
+    expect(card.text).toContain('Нет открытой задачи');
+    expect(card.text).not.toContain('доступно только «один раз»');
+    expect(card.buttons.flat().map((b) => b.data)).not.toContain(`gt:${id}`);
+    expect(f.team.guardCards.view(f.cards()[0]!).onlyOnce).toBe(false);
+  });
+
+  it('irreversible only by the model: onlyOnce is set and the Telegram card says the class allows only Once', async () => {
+    const { guardCard } = await import('../src/approvals.js');
+    const f = gateFixture();
+    f.classes.set('$DEMO_CMD wipe', 'unknown');
+    f.opinion.model = { model: 'stub-model', classify: async () => 'prod.irreversible' };
+    await f.run('$DEMO_CMD wipe');
+    const c = f.cards()[0]!;
+    const v = f.team.guardCards.view(c);
+    expect(v.onlyOnce).toBe(true);
+    expect(v.options).toMatchObject({ once: true, task: false, always: false });
+    const card = guardCard(f.team, c.id, 'https://console.example.test')!;
+    expect(card.text).toContain('Для этого класса доступно только «один раз».');
+    expect(card.text).not.toContain('Нет открытой задачи');
+  });
+
+  it('a softer model answer cannot lower unknown: the parser row is stopped, the model row is shadow, nothing pending', async () => {
+    const f = gateFixture();
+    f.classes.set('$DEMO_CMD peek', 'unknown');
+    f.opinion.model = { model: 'stub-model', classify: async () => 'repo.read' };
+    await f.run('$DEMO_CMD peek');
+    const rows = f.db.query<{ source: string; decision: string }>('SELECT source, decision FROM guard_checks ORDER BY source');
+    expect(rows.find((r) => r.source === 'model')?.decision).toBe('shadow');
+    expect(rows.find((r) => r.source === 'parser')?.decision).toBe('ask_owner');
+    expect(rows.some((r) => r.decision === 'pending')).toBe(false);
+  });
+});
