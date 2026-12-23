@@ -180,10 +180,13 @@ export class Team {
    * Changes the payload of a notification still queued under this key: news that came while the agent has not got to
    * the previous one is added to it instead of being dropped by the dedupe. False when nothing is queued.
    */
-  amendQueuedWake(agentId: string, reason: string, dedupeKey: string, mutate: (payload: Record<string, unknown>) => Record<string, unknown>): boolean {
+  amendQueuedWake(agentId: string, reason: string, dedupeKey: string, mutate: (payload: Record<string, unknown>) => Record<string, unknown> | null): boolean {
     const w = this.db.all<Wakeup>('wakeups', "agent_id = ? AND reason = ? AND status = 'queued'", agentId, reason).find((x) => x.payload.dedupeKey === dedupeKey);
     if (!w) return false;
-    this.db.update('wakeups', w.id, { payload: { ...mutate(w.payload), dedupeKey } });
+    const payload = mutate(w.payload);
+    // nothing left to tell: the notification goes, the agent gets no turn for it
+    if (!payload) { this.db.update('wakeups', w.id, { status: 'dropped', endedAt: now() }); return true; }
+    this.db.update('wakeups', w.id, { payload: { ...payload, dedupeKey } });
     return true;
   }
 

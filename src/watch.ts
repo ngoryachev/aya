@@ -188,8 +188,8 @@ function trackerQuery(project: Project, s: Extract<WatchSource, { kind: 'tracker
 }
 /** How long a done issue of the project's scope stays in a watcher's view after its last change. */
 const RECENT_DAYS = 14;
-/** How many issues a tracker watcher may see at once, and how many of those that left its query it looks up per poll. */
-const MAX_ISSUES = 1000; const MAX_LOOKUPS = 20;
+/** How many issues a tracker watcher may see at once (their snapshot fits MAX_SNAPSHOT), and how many of those that left its query it looks up per poll. */
+const MAX_ISSUES = 400; const MAX_LOOKUPS = 20;
 
 async function pollTracker(ctx: PollCtx, s: Extract<WatchSource, { kind: 'tracker' }>, prev: TrackerSnap | undefined): Promise<SourcePoll> {
   const tracker = ctx.team.gateway.tracker;
@@ -221,6 +221,8 @@ async function pollTracker(ctx: PollCtx, s: Extract<WatchSource, { kind: 'tracke
       if (i.key !== k) what.push(`перенесена, теперь ${i.key}`);
       if (i.status !== a.s) what.push(`${a.s} → ${i.status}`);
       if (i.comments.length > a.c) what.push(`+${plural(i.comments.length - a.c, 'комментарий', 'комментария', 'комментариев')}`);
+      // edited out of the query (another component, assignee, sprint): a change of its own, not an aging out
+      if (!what.length && i.updatedAt !== a.u) what.push('изменена');
       if (what.length) { changes.push(`${head}: ${what.join(', ')}, вышла из выборки`); look.push({ key: i.key, since: a.u }); }
     }
     // who moved it and what was written: the issue itself, only for those that moved, at most ten

@@ -512,6 +512,9 @@ export const TOOLS: ToolDef[] = [
       const s = team.schedules.list(agent.projectId).find((x) => x.id === a.id);
       if (!s || s.agentId !== agent.id) throw new TeamError('такого твоего напоминания нет, смотри routine_list');
       team.schedules.update(s.id, { enabled: false }, new Date(), { kind: 'agent', id: agent.id });
+      // a watcher kept off by a turned-down Slack read: switched off on purpose now, it leaves the list
+      const refusedRead = s.sources?.length ? lastWatchRead(team, s.id) : undefined;
+      if (refusedRead?.status === 'rejected' && !refusedRead.settled) team.db.update('messages', refusedRead.id, { settled: 'наблюдение отключено автором' });
       return 'Отключено.';
     },
   },
@@ -607,8 +610,12 @@ export const TOOLS: ToolDef[] = [
 /** The widget as an agent reads it: one short line per item. */
 /** A watcher kept off because its standing Slack read was turned down or withdrawn: its author still has to see it. */
 function refused(team: Team, scheduleId: string): boolean {
-  const last = team.db.all<Message>('messages', "kind = 'read' AND direction = 'out' ORDER BY created_at DESC").find((m) => m.action?.type === 'watch' && m.action.scheduleId === scheduleId);
-  return last?.status === 'rejected';
+  const last = lastWatchRead(team, scheduleId);
+  return last?.status === 'rejected' && !last.settled;
+}
+function lastWatchRead(team: Team, scheduleId: string): Message | undefined {
+  const projectId = team.schedules.get(scheduleId).projectId;
+  return team.db.all<Message>('messages', "project_id = ? AND kind = 'read' AND direction = 'out' AND status != 'sent' ORDER BY created_at DESC", projectId).find((m) => m.action?.type === 'watch' && m.action.scheduleId === scheduleId);
 }
 
 /** What a watcher tool answers: its timing and what its first look found, or that it waits for the owner. */
