@@ -22,6 +22,8 @@ import { watchSourcesSchema } from './watch.js';
 import { eventsWithArchive } from './archive.js';
 import { COOKIE_DAYS, checkPass, ensureToken } from './login-pass.js';
 import { CLASSES } from './guard/axes.js';
+import { memorySettings, setMemorySettings } from './memory/settings.js';
+import type { MemoryScope } from './types.js';
 
 const UI_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'ui');
 const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
@@ -206,6 +208,14 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
   app.get('/api/knowledge', read(DEPS.knowledge, () => api.knowledge()));
   app.get('/api/world', read(DEPS.world, (c) => api.world(q(c, 'project'))));
   app.get('/api/packages', read(DEPS.packages, (c) => api.packages(q(c, 'project'))));
+  // compressed memory: a section's state, versions, the change log; the report over every section; the settings
+  const memScope = (c: Context): MemoryScope => z.enum(['project', 'agent']).parse(c.req.param('scope'));
+  app.get('/api/memory-report', read(DEPS.memoryReport, () => team.memory.report()));
+  app.get('/api/memory/settings', read(DEPS.memoryReport, () => memorySettings(db)));
+  app.get('/api/memory/:scope/:id', read(DEPS.memoryState, (c) => team.memory.state(memScope(c), c.req.param('id')!)));
+  app.get('/api/memory/:scope/:id/versions', read(DEPS.memoryState, (c) => ({ versions: team.memory.versions(memScope(c), c.req.param('id')!) })));
+  app.get('/api/memory/:scope/:id/versions/:vid', read(DEPS.memoryState, (c) => team.memory.versionOf(memScope(c), c.req.param('id')!, c.req.param('vid')!)));
+  app.get('/api/memory/:scope/:id/changes', read(DEPS.memoryState, (c) => ({ changes: team.memory.changes(memScope(c), c.req.param('id')!) })));
   app.get('/api/guard', read(DEPS.guard, (c) => api.guardChecks(q(c, 'project'), q(c, 'class'), q(c, 'agent'), q(c, 'cursor'), q(c, 'limit'), { review: q(c, 'review') === '1', sample: q(c, 'sample') === '1' })));
   app.get('/api/guard/table', read(DEPS.guardTable, (c) => api.guardTable(q(c, 'project'))));
   app.get('/api/guard/cards', read(DEPS.guardCards, (c) => api.guardCards(q(c, 'project'), q(c, 'status'))));
@@ -290,6 +300,7 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
       if (rest.repoPath === null) throw new TeamError('репозитории проекта меняются списком (repos)');
       team.db.update('projects', p.id, { repos: [{ ...first!, path: rest.repoPath ?? first!.path, baseBranch: rest.baseBranch === undefined ? first!.baseBranch : rest.baseBranch }, ...others] });
     }
+    if (rest.memory !== undefined && rest.memory !== p.memory) team.memory.journalEdited('project', p.id, p.memory, rest.memory);
     if (Object.keys(rest).length) { team.db.update('projects', p.id, rest); team.emit({ type: 'project.updated', projectId: p.id, actor: OWNER, summary: `Проект изменён: ${Object.keys(rest).join(', ')}`, payload: rest }); const TELL: Record<string, string> = { name: 'название', goal: 'цель', memory: 'память проекта', repoPath: 'репозиторий', baseBranch: 'ветка проекта', trackerProject: 'область в трекере', mergeBy: 'кто сливает', integrationBranches: 'интеграционные ветки', reviewedBranches: 'ветки, куда сливают после одобрения ревьюера', acceptance: 'кто принимает работу', pipeline: 'пайплайн исполнителя' };
       // the PM is told about what changes the team's work; switches of the gateway and the console are not its business
       const told = Object.keys(rest).filter((k) => TELL[k]).map((k) => `${TELL[k]}${['memory', 'goal'].includes(k) ? '' : `: ${String((rest as Record<string, unknown>)[k] ?? 'не задано')}`}`);
@@ -329,7 +340,7 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
     return c.json({ ok: true });
   });
   app.get('/api/agents/:id/runs', (c) => c.json({ runs: team.db.all<AgentRun>('agent_runs', 'agent_id = ? ORDER BY started_at DESC LIMIT 50', c.req.param('id')) }));
-  app.patch('/api/agents/:id/memory', async (c) => { const a = team.agent(c.req.param('id')); const b = z.object({ memory: z.string() }).parse(await c.req.json()); team.db.update('agents', a.id, { memory: b.memory }); team.emit({ type: 'memory.edited', projectId: a.projectId, actor: OWNER, summary: `Владелец поправил память ${a.alias}` }); return c.json({ ok: true }); });
+  app.patch('/api/agents/:id/memory', async (c) => { const a = team.agent(c.req.param('id')); const b = z.object({ memory: z.string() }).parse(await c.req.json()); if (b.memory !== a.memory) team.memory.journalEdited('agent', a.id, a.memory, b.memory); team.db.update('agents', a.id, { memory: b.memory }); team.emit({ type: 'memory.edited', projectId: a.projectId, actor: OWNER, summary: `Владелец поправил память ${a.alias}` }); return c.json({ ok: true }); });
 
   // the owner's keys: names come out, values only go in
   app.get('/api/secrets', (c) => c.json({ names: team.secrets?.names() ?? [], file: !!team.secrets }));
@@ -356,6 +367,27 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
   app.post('/api/projects/:id/branches/close', async (c) => { const b = z.object({ repo: z.string().min(1), branch: z.string().min(1) }).parse(await c.req.json()); team.closeIntegrationBranch(c.req.param('id'), b.repo, b.branch, OWNER); return c.json({ closed: team.closedBranches(c.req.param('id')), integrationBranches: team.integrationBranches(c.req.param('id')) }); });
   app.post('/api/agents/:id/assistant', async (c) => { const b = z.object({ text: z.string().min(1) }).parse(await c.req.json()); return c.json({ wakeup: team.assistantNote(c.req.param('id'), b.text) }); });
   app.post('/api/gaps/:id/close', async (c) => { const b = z.object({ note: z.string().optional() }).parse(await c.req.json().catch(() => ({}))); return c.json(team.closeGap(c.req.param('id'), b.note)); });
+  // ------------------------------------------------------------------ compressed memory: the owner's actions
+  app.put('/api/memory/settings', async (c) => {
+    const next = setMemorySettings(db, await c.req.json());
+    team.emit({ type: 'memory.settings', actor: OWNER, summary: `Владелец изменил настройки сжатия памяти: режим ${next.mode}, сжатие в ${next.compressAt}`, payload: { ...next } });
+    return c.json(next);
+  });
+  app.post('/api/memory/:scope/:id/compress', async (c) => {
+    if (!team.memory.compressor) throw new TeamError('сжатие памяти не подключено', 409);
+    return c.json(await team.memory.compressor.compressNow(memScope(c), c.req.param('id')));
+  });
+  app.post('/api/memory/:scope/:id/rules', async (c) => { const b = z.object({ text: z.string().trim().min(1).max(1000) }).parse(await c.req.json()); return c.json(team.memory.addRule(memScope(c), c.req.param('id'), b.text), 201); });
+  app.post('/api/memory/:scope/:id/rules/review', async (c) => c.json(await team.memory.review(memScope(c), c.req.param('id'))));
+  app.patch('/api/memory-rules/:id', async (c) => {
+    const b = z.object({ text: z.string().trim().min(1).max(1000).optional(), status: z.literal('removed').optional() }).refine((x) => x.text !== undefined || x.status !== undefined, 'нужен text или status').parse(await c.req.json());
+    return c.json(b.status === 'removed' ? team.memory.removeRule(c.req.param('id')) : team.memory.editRule(c.req.param('id'), b.text!));
+  });
+  app.post('/api/memory-rules/:id/conflict', async (c) => { const b = z.object({ accept: z.boolean() }).parse(await c.req.json()); return c.json(team.memory.answerConflict(c.req.param('id'), b.accept)); });
+  app.post('/api/memory/:scope/:id/topics/:slug/pin', async (c) => { const b = z.object({ pin: z.enum(['body', 'index']).nullable() }).parse(await c.req.json()); return c.json(team.memory.pin(memScope(c), c.req.param('id'), c.req.param('slug'), b.pin)); });
+  app.post('/api/memory/:scope/:id/versions/:vid/restore', (c) => c.json(team.memory.restoreVersion(memScope(c), c.req.param('id'), c.req.param('vid'))));
+  app.post('/api/memory-changes/:id/restore', (c) => c.json(team.memory.restoreChange(c.req.param('id'))));
+  app.post('/api/memory/:scope/:id/disputes/:slug/answer', async (c) => { const b = z.object({ choice: z.enum(['a', 'b', 'both']), note: z.string().max(1000).optional() }).parse(await c.req.json()); return c.json(team.memory.answerDispute(memScope(c), c.req.param('id'), c.req.param('slug'), b.choice, b.note ?? '')); });
   app.put('/api/memory', async (c) => { const b = z.object({ memory: z.string() }).parse(await c.req.json()); team.setGlobalMemory(b.memory); return c.json({ ok: true }); });
   app.post('/api/roles', async (c) => {
     const b = roleBody.extend({ name: z.string().regex(/^[a-z][a-z0-9_]{1,30}$/, 'латинские строчные буквы, цифры и «_»'), title: z.string().trim().min(1), prompt: z.string().trim().min(1) }).parse(await c.req.json());

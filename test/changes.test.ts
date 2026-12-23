@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { makeTeam } from './fakes.js';
+import { FakeCompressModel, makeTeam } from './fakes.js';
+import { MemoryCompressor } from '../src/memory/compress.js';
+import type { PassInput } from '../src/memory/schema.js';
 import { createHttpApp, ensureToken } from '../src/http.js';
 import { createPersona, createProject } from '../src/seed.js';
 import { newId, now } from '../src/db.js';
@@ -95,6 +97,23 @@ describe('changed', () => {
     const card = team.guardCards.open({ agentId: dasha.id, role: 'developer', projectId: P, taskId: null, mode: 'table', klass: 'repo.write', call: { kind: 'shell', command: 'git push origin feat' }, hash: 'h_demo' }, { why: 'уровень 1', guardRowId: 'gc_mark' });
     team.guardCards.explainer = { model: 'stub-model', explain: async () => 'Отправляет ветку feat на удалённый репозиторий.' };
 
+    // compressed memory: an agent's section live after two passes, with a change, a dispute and a rule conflict (invented)
+    const memModel = new FakeCompressModel(); team.memory.compressor = new MemoryCompressor(team, memModel);
+    const memNone = { rules_new: [], changes: [], merges: [], disputes: [], answers_applied: [], rule_conflicts: [] };
+    team.appendMemory('agent', dasha.id, 'Владелец: релизы по средам.', OWNER); team.appendMemory('agent', dasha.id, 'Выкладка по пятницам.', OWNER);
+    memModel.answers.push((input: PassInput) => ({ output: { ...memNone, topics: [{ slug: 'deploy', title: 'Выкладка', summary: 's', place: 'body', text: 'Выкладка по пятницам.' }], consumed: input.tail.map((e) => ({ hash: e.hash, to: e.text.includes('Владелец') ? 'rule' : 'deploy' })), rules_new: [{ text: 'Релизы по средам.', source_hash: input.tail.find((e) => e.text.includes('Владелец'))!.hash }] } }));
+    await team.memory.compressor.run('agent', dasha.id, { trigger: 'now' }); await team.memory.review('agent', dasha.id);
+    const memRule = team.memory.rules('agent', dasha.id, ['approved'])[0]!; const memFirst = team.memory.live('agent', dasha.id)!;
+    team.appendMemory('agent', dasha.id, 'Выкладка по вторникам.', OWNER); team.appendMemory('agent', dasha.id, 'Владелец: релизы по четвергам.', OWNER);
+    memModel.answers.push((input: PassInput) => ({ output: { ...memNone, topics: [{ slug: 'deploy', text: 'Выкладка по вторникам.' }], consumed: input.tail.map((e) => ({ hash: e.hash, to: 'deploy' })),
+      changes: [{ kind: 'removed', topic: 'deploy', before: 'по пятницам', after: 'по вторникам', reason: 'сменилось', source_ref: `entry:${input.tail[0]!.hash}` }],
+      disputes: [{ topic: 'deploy', question: 'Кто выкладывает?', a: { text: 'Вера.', source_ref: 'topic:deploy' }, b: { text: 'Олег.', source_ref: `entry:${input.tail[0]!.hash}` } }],
+      rule_conflicts: [{ rule_id: memRule.id, new_text: 'Релизы по четвергам.', source_ref: `entry:${input.tail[1]!.hash}`, reason: 'новое указание' }] } }));
+    await team.memory.compressor.run('agent', dasha.id, { trigger: 'now' });
+    const memChange = team.memory.changes('agent', dasha.id).find((x) => x.kind === 'removed')!;
+    const memConflict = team.memory.rules('agent', dasha.id, ['proposed']).find((r) => r.replaces)!;
+    const memWant = [{ kind: 'meta' as const, id: 'memory', projectId: P }];
+
     const cases: { route: string; run: () => Promise<{ status: number }>; want: Want[] | 'none'; note?: string }[] = [
       { route: 'POST /api/assignments/:id/pin', run: () => call('POST', `/assignments/${assignment.id}/pin`, { pinned: true }), want: [{ kind: 'assignment', id: null }] },
       { route: 'POST /api/projects', run: () => call('POST', '/projects', { name: 'Ещё', goal: 'цель', executor: 'fake', start: false }), want: [{ kind: 'project' }, { kind: 'agent' }] },
@@ -153,6 +172,16 @@ describe('changed', () => {
       { route: 'PATCH /api/schedules/:id', run: () => call('PATCH', `/schedules/${schedule.id}`, { enabled: false }), want: [{ kind: 'meta', id: schedule.id, projectId: P }] },
       { route: 'DELETE /api/schedules/:id', run: () => call('DELETE', `/schedules/${schedule.id}`), want: [{ kind: 'meta', id: schedule.id }] },
       { route: 'POST /api/sync', run: () => call('POST', '/sync', {}), want: 'none', note: 'nothing at the executor changed' },
+      { route: 'PUT /api/memory/settings', run: () => call('PUT', '/memory/settings', { maxUsdDay: 40 }), want: [{ kind: 'meta', id: 'memory.max_usd_day', projectId: null }] },
+      { route: 'POST /api/memory/:scope/:id/compress', run: () => { db.quiet(() => db.run("UPDATE agents SET status = 'idle'")); memModel.answers.push((input: PassInput) => ({ output: { ...memNone, topics: [{ slug: 'notes', title: 'Заметки', summary: 's', place: 'body', text: 'Заметки.' }], consumed: input.tail.map((e) => ({ hash: e.hash, to: 'notes' })) } })); return call('POST', `/memory/project/${P}/compress`, {}); }, want: memWant },
+      { route: 'POST /api/memory/:scope/:id/rules', run: () => call('POST', `/memory/project/${P}/rules`, { text: 'Своё правило.' }), want: memWant },
+      { route: 'POST /api/memory/:scope/:id/rules/review', run: () => call('POST', `/memory/project/${P}/rules/review`, {}), want: memWant },
+      { route: 'PATCH /api/memory-rules/:id', run: () => call('PATCH', `/memory-rules/${memRule.id}`, { text: 'Релизы только по средам.' }), want: memWant },
+      { route: 'POST /api/memory-rules/:id/conflict', run: () => call('POST', `/memory-rules/${memConflict.id}/conflict`, { accept: false }), want: memWant },
+      { route: 'POST /api/memory/:scope/:id/topics/:slug/pin', run: () => call('POST', `/memory/agent/${dasha.id}/topics/deploy/pin`, { pin: 'index' }), want: memWant },
+      { route: 'POST /api/memory/:scope/:id/disputes/:slug/answer', run: () => call('POST', `/memory/agent/${dasha.id}/disputes/deploy/answer`, { choice: 'a' }), want: memWant },
+      { route: 'POST /api/memory-changes/:id/restore', run: () => call('POST', `/memory-changes/${memChange.id}/restore`, {}), want: memWant },
+      { route: 'POST /api/memory/:scope/:id/versions/:vid/restore', run: () => call('POST', `/memory/agent/${dasha.id}/versions/${memFirst.id}/restore`, {}), want: memWant },
       { route: 'POST /api/sim/reply', run: () => call('POST', '/sim/reply', { messageId: mSent.id, text: 'Ответ' }), want: [{ kind: 'message', projectId: P }, { kind: 'agent', id: pm.id }] },
       { route: 'POST /api/sim/tracker', run: () => call('POST', '/sim/tracker', { key: 'DEMO-2', title: 'Новая из трекера', projectId: P }), want: [{ kind: 'meta', id: 'DEMO-2' }, { kind: 'agent', id: pm.id }] },
     ];
@@ -234,6 +263,8 @@ describe('changed', () => {
       { tool: 'outside_call', run: as(pm, 'outside_call', { server: 'Acme Notes', tool: 'notes_search', params: { q: 'релиз' }, why: 'нужно для задачи' }), want: 'none', note: 'no hand in tests: hand_off; its log row is not a change the console is told about, as for every new log row' },
       { tool: 'agent_message', run: as(pm, 'agent_message', { to: 'Тимур', text: 'посмотри задачу' }), want: [{ kind: 'agent', id: lead.id, projectId: P }] },
       { tool: 'memory_append', run: async () => { await as(pm, 'memory_append', { scope: 'agent', text: 'своё' })(); await as(pm, 'memory_append', { scope: 'project', text: 'общее' })(); await as(pm, 'memory_append', { scope: 'role', text: 'роли' })(); }, want: [{ kind: 'agent', id: pm.id, projectId: P }, { kind: 'project', id: P }, { kind: 'meta', id: pm.roleId }] },
+      { tool: 'memory_read', run: as(pm, 'memory_read', { slug: 'notes' }), want: 'none' },
+      { tool: 'memory_search', run: as(pm, 'memory_search', { query: 'общее' }), want: 'none', note: 'the search index is written quietly: nothing the console shows' },
       { tool: 'tracker_list', run: as(pm, 'tracker_list', {}), want: 'none' },
       { tool: 'tracker_get', run: as(pm, 'tracker_get', { key: 'DEMO-1' }), want: 'none' },
       { tool: 'tracker_create', run: as(pm, 'tracker_create', { project: 'DEMO', title: 'Новая задача', description: 'Что сделать' }), want: [{ kind: 'message', projectId: P }], note: 'a new issue waits for the owner like a comment' },

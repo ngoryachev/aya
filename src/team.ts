@@ -19,6 +19,8 @@ import { GuardDigest } from './guard/digest.js';
 import type { DecideCtx, GrantLookup, GuardCall } from './guard/decide.js';
 import type { Hand } from './hand.js';
 import { approvalsAsk, type OwnerAsk } from './approvals.js';
+import { MemoryStore } from './memory/store.js';
+import { splitJournal } from './memory/journal.js';
 
 export class TeamError extends Error { constructor(message: string, public status = 400) { super(message); } }
 
@@ -75,6 +77,8 @@ export class Team {
    * `outside_call` becomes a gateway message with the approval card (part 5).
    */
   ownerAsks: Partial<Record<GuardCall['kind'], OwnerAsk>>;
+  /** The compressed state of project and agent memory; the journals themselves stay in `memory` of their rows. */
+  readonly memory: MemoryStore;
   readonly auditRate: number;
   readonly random: () => number;
   private listeners = new Set<(e: TeamEvent) => void>();
@@ -98,6 +102,7 @@ export class Team {
     this.guardCards = new GuardCards(this);
     this.guardDigest = new GuardDigest(this);
     this.ownerAsks = { shell: guardShellAsk(this), outside_call: approvalsAsk(this) };
+    this.memory = new MemoryStore(this);
   }
 
   // ------------------------------------------------------------------ events
@@ -563,7 +568,7 @@ export class Team {
     const table = scope === 'agent' ? 'agents' : scope === 'role' ? 'roles' : 'projects';
     const cur = this.db.get<{ memory: string }>(table, id)?.memory ?? '';
     const tag = topic?.trim().replace(/[\[\]\n]/g, ' ').trim() || null;
-    const entries = cur ? cur.split(/\n(?=- \d{4}-\d{2}-\d{2}(?: \[[^\]\n]*\])?: )/) : [];
+    const entries = splitJournal(cur);
     const kept = tag ? entries.filter((e) => !e.startsWith('- ') || e.slice(13, 13 + tag.length + 3).toLowerCase() !== `[${tag}]:`.toLowerCase()) : entries;
     const line = `- ${now().slice(0, 10)}${tag ? ` [${tag}]` : ''}: ${text.trim()}`;
     this.db.update(table, id, { memory: [...kept, line].join('\n') });

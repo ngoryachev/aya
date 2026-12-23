@@ -1,5 +1,6 @@
 import type { SqlValue, WriteInfo } from './db.js';
 import type { Team } from './team.js';
+import { MEMORY_KEYS } from './memory/settings.js';
 
 /** What the console keeps by id and refetches when it changes. `meta` is everything else the pages show. */
 export type ChangeKind = 'task' | 'decision' | 'message' | 'assignment' | 'agent' | 'checkpoint' | 'goal' | 'project' | 'meta';
@@ -9,11 +10,17 @@ export interface ChangeBatch { epoch: string; rev: number; items: ChangeItem[] }
 
 /** Tables that are the console's own business but not an entity of their own. */
 const META_TABLES = new Set(['personas', 'roles', 'autonomy', 'project_autonomy', 'style_lessons', 'knowledge', 'schedules', 'packages', 'gaps', 'report_settled', 'person_proposals', 'nodes', 'tracker_issues',
-  'guard_classes', 'guard_levels', 'guard_project_levels', 'guard_prod_hosts', 'guard_listed_hosts']);
+  'guard_classes', 'guard_levels', 'guard_project_levels', 'guard_prod_hosts', 'guard_listed_hosts',
+  'memory_sections', 'memory_topics', 'memory_rules', 'memory_versions', 'memory_changes']);
 /** The guard's class table and hosts: one read of the console, `guard-table`. */
 const GUARD_TABLE = new Set(['guard_classes', 'guard_levels', 'guard_project_levels', 'guard_prod_hosts', 'guard_listed_hosts']);
+/** Compressed memory: one read per section, `memory`, in the section's project. */
+const MEMORY_TABLES = new Set(['memory_sections', 'memory_topics', 'memory_rules', 'memory_versions', 'memory_changes']);
+/** The settings of memory compression. */
+const MEMORY_SETTINGS = Object.values(MEMORY_KEYS);
 /** Settings the owner sees, and what they are to the console. Bot offsets, cursors and the token are nobody's business. */
-const SETTINGS: Record<string, ChangeItem['kind'] | undefined> = { memory: 'meta', 'assignments.pinned': 'assignment', 'learn.last_run': 'meta', 'learn.last_result': 'meta' };
+const SETTINGS: Record<string, ChangeItem['kind'] | undefined> = { memory: 'meta', 'assignments.pinned': 'assignment', 'learn.last_run': 'meta', 'learn.last_result': 'meta',
+  ...Object.fromEntries(MEMORY_SETTINGS.map((k) => [k, 'meta' as const])) };
 
 /**
  * What the console has to refetch after a write: the entities a row of a table is shown as, with their project.
@@ -62,6 +69,12 @@ export function changeItems(team: Team, w: WriteInfo): ChangeItem[] {
     case 'guard_cards': case 'guard_grants': return [{ kind: 'meta', id: 'guard-cards', projectId: own(w.table) }];
     default: {
       if (!META_TABLES.has(w.table)) return [];
+      if (MEMORY_TABLES.has(w.table)) {
+        // the section is in the row, or in the row the statement names by id
+        let scope = col('scope'); let owner = col('owner_id');
+        if ((!scope || !owner) && w.id) { const r = db.query<{ scope: string; owner_id: string }>(`SELECT scope, owner_id FROM ${w.table} WHERE id = ?`, w.id)[0]; scope = r?.scope ?? null; owner = r?.owner_id ?? null; }
+        return [{ kind: 'meta', id: 'memory', projectId: scope === 'project' ? owner : owner ? projectOf('agents', owner) : null }];
+      }
       const hasProject = ['schedules', 'packages', 'gaps', 'person_proposals', 'knowledge', 'project_autonomy', 'guard_project_levels', 'guard_prod_hosts', 'guard_listed_hosts'].includes(w.table);
       const projectId = w.table === 'report_settled' ? (db.query<{ p: string | null }>('SELECT project_id p FROM events WHERE id = ?', col('event_id'))[0]?.p ?? null)
         : hasProject ? (w.table === 'project_autonomy' ? col('project_id') : own(w.table)) : null;
@@ -130,6 +143,8 @@ export const DEPS = {
   guard: ['guard_checks', 'agents', 'roles'],
   guardTable: ['guard_classes', 'guard_levels', 'guard_project_levels', 'guard_prod_hosts', 'guard_listed_hosts', 'guard_checks', 'roles', 'projects', 'settings:guard.digest_at'],
   guardCards: ['guard_cards', 'guard_grants', 'agents', 'tasks', 'guard_classes'],
+  memoryState: ['memory_sections', 'memory_topics', 'memory_rules', 'memory_versions', 'memory_changes', 'projects', 'agents', 'settings:quota.hold', ...MEMORY_SETTINGS.map((k) => `settings:${k}` as const)],
+  memoryReport: ['memory_sections', 'memory_topics', 'memory_rules', 'memory_versions', 'projects', 'agents', ...MEMORY_SETTINGS.map((k) => `settings:${k}` as const)],
 } as const satisfies Record<string, readonly string[]>;
 
 /** What was answered to an action, kept so that the same request sent again is answered the same way and not done twice. */

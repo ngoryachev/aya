@@ -401,3 +401,42 @@ export interface TeamEvent {
   actorKind: 'agent' | 'owner' | 'persona' | 'system'; actorId: string | null;
   taskId: string | null; decisionId: string | null; summary: string; payload: Record<string, unknown>;
 }
+
+// ------------------------------------------------------------------ compressed memory
+/** A section of memory that is compressed: the project's common memory or one agent's own. Role memory and the owner's rules are not. */
+export type MemoryScope = 'project' | 'agent';
+/** An entry the owner took out of the journal (or edited) after a pass had used it: the next pass removes what came from it. */
+export interface MemoryWithdrawn { hash: string; text: string; to: string; at: string }
+export interface MemoryDispute {
+  question: string; a: { text: string; source_ref: string }; b: { text: string; source_ref: string }; asked_at: string;
+  answer: null | { choice: 'a' | 'b' | 'both'; note: string; at: string };
+}
+export interface MemorySection {
+  scope: MemoryScope; ownerId: string; liveVersionId: string | null; rulesReviewedAt: string | null; compressedAt: string | null;
+  attemptedAt: string | null; lastFullCheckAt: string | null; fails: number; withdrawn: MemoryWithdrawn[];
+}
+/** A topic of compressed memory. `place`: in the system prompt in full (body) or as an index line. A row with `redirectTo` is an old slug after a merge. */
+export interface MemoryTopic {
+  slug: string; title: string; summary: string; text: string; place: 'body' | 'index'; pin: 'body' | 'index' | null;
+  redirectTo: string | null; disputed: MemoryDispute | null; updatedAt: string;
+}
+export interface MemoryRule {
+  id: string; scope: MemoryScope; ownerId: string; text: string; status: 'proposed' | 'approved' | 'removed';
+  sourceHash: string | null; origin: 'model' | 'owner'; replaces: string | null; versionId: string | null; createdAt: string; decidedAt: string | null;
+}
+export interface MemoryVersion {
+  id: string; scope: MemoryScope; ownerId: string; createdAt: string; by: 'model' | 'owner' | 'restore';
+  status: 'proposed' | 'live' | 'rejected' | 'superseded'; baseVersionId: string | null;
+  snapshot: { topics: MemoryTopic[] }; consumed: Record<string, string>; rejectReason: string | null; model: string | null; costUsd: number;
+  notes: string[] | null;
+}
+export interface MemoryChange {
+  id: string; versionId: string; scope: MemoryScope; ownerId: string; kind: 'removed' | 'merged' | 'resolved' | 'disputed';
+  topic: string; before: string; after: string; reason: string; sourceRef: string | null;
+  /** The journal entries the removed text came from, when known: what ties a restore to a withdrawal. */
+  fromHashes: string[]; createdAt: string; restoredAt: string | null;
+}
+export interface MemorySettings {
+  mode: 'compressed' | 'full'; compressAt: string; compressModel: string; tailMax: number; bodyMaxProject: number; bodyMaxAgent: number;
+  indexMax: number; maxUsdPass: number; maxUsdDay: number;
+}

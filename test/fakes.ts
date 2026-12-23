@@ -4,6 +4,8 @@ import { Runtime, type AgentRunner, type RunResult, type RunSpec, type TurnUsage
 import { callTool } from '../src/tools.js';
 import { ExecutorHttpError, type CheckpointResponse, type Executor, type ExecutorCheckpoint, type ExecutorState, type ReviewStart } from '../src/executor.js';
 import type { ReviewOutcome, Wakeup } from '../src/types.js';
+import type { CompressCall, CompressModel, CompressReply } from '../src/memory/model.js';
+import type { PassInput } from '../src/memory/schema.js';
 import { ensureBasics } from '../src/seed.js';
 
 /** An executor whose tasks stop at scripted checkpoints and finish when those are answered. */
@@ -172,4 +174,35 @@ export class FakeSlack {
     });
   }
   post(where: string, author: string, authorId: string, text: string, at: Date) { (this.messages[where] ??= []).push({ ts: `${Math.floor(at.getTime() / 1000)}.000100`, author, authorId, text }); }
+}
+
+/**
+ * The memory pass's model, scripted: each call takes the next answer (an object, or a function of the input the pass
+ * sent), with its cost. `budget`: the call is cut by its spend limit. With nothing left it answers nothing.
+ */
+export class FakeCompressModel implements CompressModel {
+  answers: (FakeCompressAnswer | ((input: PassInput) => FakeCompressAnswer))[] = [];
+  calls: { input: PassInput; model: string | null; maxBudgetUsd: number }[] = [];
+  /** What it answers when the script is used up; none: no answer. */
+  fallback: ((input: PassInput) => FakeCompressAnswer) | null = null;
+  async run(c: CompressCall): Promise<CompressReply> {
+    const json = c.prompt.slice(c.prompt.indexOf('{'), c.prompt.lastIndexOf('}') + 1);
+    const input = JSON.parse(json) as PassInput;
+    this.calls.push({ input, model: c.model, maxBudgetUsd: c.maxBudgetUsd });
+    const next = this.answers.shift() ?? this.fallback ?? undefined;
+    if (!next) return { output: null, costUsd: 0, error: 'нет ответа' };
+    const a = typeof next === 'function' ? next(input) : next;
+    if (a.budget) return { output: null, costUsd: a.cost ?? c.maxBudgetUsd, error: 'лимит', budget: true };
+    return { output: a.output, costUsd: a.cost ?? 0.1 };
+  }
+}
+export interface FakeCompressAnswer { output?: unknown; cost?: number; budget?: boolean }
+/** An answer that changes nothing but accounts for the whole tail into `to` (a new topic made if it is not there). */
+export function plainAnswer(input: PassInput, extra: Record<string, unknown> = {}, to = 'notes'): Record<string, unknown> {
+  const have = input.topics.some((t) => t.slug === to);
+  return {
+    topics: [...input.topics.filter((t) => t.slug !== to).map((t) => ({ slug: t.slug })), have ? { slug: to, text: [input.topics.find((t) => t.slug === to)!.text, ...input.tail.map((e) => e.text)].join('\n') } : { slug: to, title: 'Заметки', summary: 'Разное из журнала', place: 'body', text: input.tail.map((e) => e.text).join('\n') || 'пусто' }],
+    consumed: input.tail.map((e) => ({ hash: e.hash, to })), rules_new: [], changes: [], merges: [], disputes: [], answers_applied: [], rule_conflicts: [],
+    ...extra,
+  };
 }

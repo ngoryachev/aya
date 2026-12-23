@@ -17,12 +17,17 @@ export const ARCHIVE_POLICY = {
   bodyDays: 30,
   /** The guard's check log: nothing depends on a shadow row, the console shows the last month. A model row moves with its parser row. */
   guardDays: 30,
+  /** Rejected and superseded versions of compressed memory; the newest few of each section stay whatever their age. */
+  memoryVersionDays: 90,
+  memoryVersionKeep: 10,
+  /** The log of what memory passes removed and merged; an open dispute stays. */
+  memoryChangeDays: 180,
 };
 
 /** Rows moved per transaction: the server answers between the portions. */
 const PORTION = 2000;
 
-export interface ArchiveReport { events: number; agentRuns: number; wakeups: number; readBodies: number; guardChecks: number; ms: number; tables: Record<string, number> }
+export interface ArchiveReport { events: number; agentRuns: number; wakeups: number; readBodies: number; guardChecks: number; memoryVersions: number; memoryChanges: number; ms: number; tables: Record<string, number> }
 
 const ago = (now: number, days: number) => new Date(now - days * 86_400_000).toISOString();
 
@@ -57,7 +62,7 @@ export function keepAnswers(db: Db): number {
  */
 export interface ArchivePlan { where: string; params: SqlValue[]; key: string; follow?: string }
 
-export function archivable(db: Db, now = Date.now()): Record<'events' | 'agent_runs' | 'wakeups' | 'read_bodies' | 'guard_checks', ArchivePlan> {
+export function archivable(db: Db, now = Date.now()): Record<'events' | 'agent_runs' | 'wakeups' | 'read_bodies' | 'guard_checks' | 'memory_versions' | 'memory_changes', ArchivePlan> {
   const cursor = Number(db.setting('learn.cursor') ?? 0);
   return {
     events: {
@@ -79,6 +84,19 @@ export function archivable(db: Db, now = Date.now()): Record<'events' | 'agent_r
       key: 'id', follow: 'check_id',
       where: '(check_id IS NULL AND at < ?) OR (check_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM main.guard_checks p WHERE p.id = guard_checks.check_id))',
       params: [ago(now, ARCHIVE_POLICY.guardDays)],
+    },
+    // the live and the proposed version stay, and so do the newest versions of each section, of any status
+    memory_versions: {
+      key: 'id',
+      where: `status IN ('rejected', 'superseded') AND created_at < ? AND id NOT IN (
+        SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY scope, owner_id ORDER BY created_at DESC, id DESC) n FROM main.memory_versions) WHERE n <= ?)`,
+      params: [ago(now, ARCHIVE_POLICY.memoryVersionDays), ARCHIVE_POLICY.memoryVersionKeep],
+    },
+    // a dispute the owner has not answered yet stays with its topic
+    memory_changes: {
+      key: 'id',
+      where: `created_at < ? AND NOT (kind = 'disputed' AND EXISTS (SELECT 1 FROM main.memory_topics t WHERE t.scope = memory_changes.scope AND t.owner_id = memory_changes.owner_id AND t.slug = memory_changes.topic AND t.disputed IS NOT NULL))`,
+      params: [ago(now, ARCHIVE_POLICY.memoryChangeDays)],
     },
   };
 }
@@ -112,11 +130,11 @@ export async function runArchive(db: Db, now = Date.now(), portion = PORTION): P
     tables[table] = Math.round(performance.now() - t0);
     counts[table] = moved;
   }
-  return { events: counts.events ?? 0, agentRuns: counts.agent_runs ?? 0, wakeups: counts.wakeups ?? 0, readBodies: counts.read_bodies ?? 0, guardChecks: counts.guard_checks ?? 0, ms: Math.round(performance.now() - started), tables };
+  return { events: counts.events ?? 0, agentRuns: counts.agent_runs ?? 0, wakeups: counts.wakeups ?? 0, readBodies: counts.read_bodies ?? 0, guardChecks: counts.guard_checks ?? 0, memoryVersions: counts.memory_versions ?? 0, memoryChanges: counts.memory_changes ?? 0, ms: Math.round(performance.now() - started), tables };
 }
 
 /** Runs the archive now and then every `everyMs`. Returns the stop function. */
-export function scheduleArchive(db: Db, everyMs = 24 * 3_600_000, log = (r: ArchiveReport) => console.log(`[aya] archive: ${r.events} events, ${r.agentRuns} turns, ${r.wakeups} wakeups, ${r.readBodies} read texts, ${r.guardChecks} guard checks moved in ${r.ms} ms`)): () => void {
+export function scheduleArchive(db: Db, everyMs = 24 * 3_600_000, log = (r: ArchiveReport) => console.log(`[aya] archive: ${r.events} events, ${r.agentRuns} turns, ${r.wakeups} wakeups, ${r.readBodies} read texts, ${r.guardChecks} guard checks, ${r.memoryVersions} memory versions, ${r.memoryChanges} memory changes moved in ${r.ms} ms`)): () => void {
   let busy = false;
   const pass = () => { if (busy) return; busy = true; void runArchive(db).then(log, (e) => console.warn(`[aya] archive failed: ${e instanceof Error ? e.message : String(e)}`)).finally(() => { busy = false; }); };
   pass();

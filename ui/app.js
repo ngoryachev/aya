@@ -10,6 +10,7 @@ import htm from 'htm';
 import { act, errorBar, get, toast } from './api.js';
 import { actedHere, connect, inProject, onEvent, onStatus, release, useEntity, useHeld, useQuery, useStableList } from './store.js';
 import { md } from './md.js';
+import { memoryUi } from './memory.js';
 
 const html = htm.bind(h);
 
@@ -77,6 +78,8 @@ function TextArea({ draft, sizeKey, ...p }) {
   }, []);
   return html`<textarea ref=${ref} value=${draft.value} onInput=${(e) => draft.set(e.currentTarget.value)} data-dirty=${draft.dirty ? '1' : null} ...${p}></textarea>`;
 }
+/** Compressed memory of a project or an agent, and its settings: drawn with the parts above (ui/memory.js). */
+const { MemoryPanel, MemoryFold, MemoryCompression } = memoryUi({ html, Act, Card, Section, Chip, Empty, Loading, TextArea, TextInput, useDraft, Field });
 
 /**
  * A button that does something on the server. While it runs the button is busy (its card holds still) and a second
@@ -250,7 +253,7 @@ function Overview({ summary: s }) {
     <${Section} title="Каналы для ответов"><${Card} k="wc" value=${p.writeChannels} render=${() => html`<${OneLine} p=${p} field="writeChannels" placeholder="идентификаторы каналов через запятую, например C0BE6GMPWDN" text="Каналы Slack, где команда может отвечать в тредах от твоего имени. Каждый ответ ждёт твоего одобрения на странице «Сообщения». Новых тем в канале команда не заводит. Пусто: в каналы она не пишет вообще." />`} /><//>
     <${Section} title="Канал ревью"><${Card} k="rc" value=${[p.reviewChannel, p.reviewers, p.announceSince]} render=${() => html`<${ReviewChannel} p=${p} />`} /><//>
     <${Section} title="Изоляция и бот проекта"><${Card} k="priv" value=${[p.isolated, p.telegram]} render=${() => html`<${ProjectPrivacy} p=${p} />`} /><//>
-    <${Section} title="Память проекта"><${MemoryCard} url=${pq('/memory/project')} kinds=${['project']} text="Общие заметки команды: их видит каждый агент в начале каждого хода. Агенты дополняют их сами, ты можешь править." placeholder="Память проекта пуста" save=${(v) => ['PATCH', `/projects/${p.id}`, { memory: v }]} /><//>
+    <${Section} title="Память проекта"><${MemoryPanel} scope="project" id=${p.id} text="Журнал общих заметок команды. Агенты дополняют его сами, ты можешь править. После сжатия агенты видят правила, основное и строку на тему; новые записи приходят в начале новой сессии. Что ты уберёшь из журнала, следующее сжатие уберёт и из тем." placeholder="Память проекта пуста" journalSave=${(v) => ['PATCH', `/projects/${p.id}`, { memory: v }]} /><//>
     <${Section} title="Общая память"><${MemoryCard} url="/memory/global" kinds=${['meta']} text="Твои правила для всех проектов и всех ролей. Их видит каждый агент в начале каждого хода. Пишешь их только ты." placeholder="Общая память пуста" save=${(v) => ['PUT', '/memory', { memory: v }]} /><//>
     <${Section} title="Команда"><div class="row">${s.agents.map((x) => { const a = agent(x.id); return a ? html`<${Chip} key=${x.id}><span class=${`dot ${x.running ? 'working' : x.status === 'paused' ? 'paused' : ''}`}></span> ${a.alias} · ${role(a.roleId)?.title ?? ''}${x.queued ? ` (в очереди ${x.queued})` : ''}<//>` : null; })}</div><//>
     <${Section} title="Метрики"><div class="grid">
@@ -709,7 +712,7 @@ function AgentCard({ a, depth }) {
     ${a.queued.length ? html`<div class="small" style="margin-top:6px">В очереди: ${a.queued.map((w) => html`<${Chip} key=${w.id} style="margin-right:4px">${w.title}<//>`)}</div>` : null}
     ${a.lastRun?.summary ? html`<div class="quote small">${a.lastRun.summary}</div>` : null}${a.lastRun?.error ? html`<div class="chip bad">${a.lastRun.error.slice(0, 200)}</div>` : null}
     <div class="row" style="margin-top:8px"><div class="grow"><${TextInput} wide draft=${note} placeholder=${`Написать ${a.alias}: указание или вопрос`} /></div><${Act} path=${`/agents/${a.id}/note`} body=${() => (note.value.trim() ? { text: note.value } : false)} ok="Передано" then=${() => note.reset('')}>Отправить<//></div>
-    <${OnDemand} summary="Память агента" url=${`/agents/${a.id}/memory`} kinds=${['agent']}>${(d) => html`<${SaveText} initial=${d.memory} placeholder="Память агента пуста" method="PATCH" path=${`/agents/${a.id}/memory`} field="memory" ok="Память сохранена" sizeKey=${`mem:${a.id}`} />`}<//></div>`;
+    <${MemoryFold} scope="agent" id=${a.id} summary="Память агента" placeholder="Память агента пуста" journalSave=${(v) => ['PATCH', `/agents/${a.id}/memory`, { memory: v }]} /></div>`;
 }
 
 function AgentForm() {
@@ -947,6 +950,7 @@ function Knowledge() {
       <${Act} disabled=${!L.canLearn} path="/knowledge/learn" body=${{}} then=${(r) => toast(`Прочитано замечаний: ${r.read}, записано правил: ${r.added}`)}>Разобрать сейчас<//></div>
     <${Section} title="Выучено" count=${active.length}><${Cards} items=${active} empty="Пока ничего не выучено." render=${(k) => html`<${KnowledgeCard} k=${k} reasons=${q.data.revertReasons} />`} /><//>
     <${Section} title="Отменено тобой" count=${reverted.length}><${Cards} items=${reverted} empty="Нет." render=${(k) => html`<${KnowledgeCard} k=${k} reasons=${q.data.revertReasons} />`} /><//>
+    <${Section} title="Сжатие памяти"><${MemoryCompression} /><//>
     <${Section} title="Перенос на другую машину"><div class="card"><p class="muted small">В файл попадает то, чему ты научил команду и что не привязано к проекту: общая память, память и тексты ролей, выученные правила, уроки стиля, ступени автономии. Урок стиля для отдельного человека переносится с его именем и на другой машине привяжется к человеку с тем же именем; если такого там нет, урок пропускается. Проекты, агенты, карточки людей, задачи и токены в файл не попадают, как и то, на чём основано каждое правило: там цитаты из переписки проекта. При загрузке добавляется то, чего здесь ещё нет; твои тексты ролей и ступени автономии берутся из файла.</p>
       <div class="row"><button onClick=${() => exportSetup().catch((e) => errorBar.push({ key: 'export', text: e.message, what: 'GET /setup/export' }))}>Скачать настройки</button><span class="grow"></span><input type="file" accept="application/json,.json" onChange=${(e) => setFile(e.currentTarget.files[0] ?? null)} />
         <${ImportButton} body=${importBody} /></div></div><//>`;

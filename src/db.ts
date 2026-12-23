@@ -423,6 +423,43 @@ const MIGRATIONS: string[] = [
   CREATE INDEX guard_grants_agent ON guard_grants(agent_id, kind);
   CREATE INDEX guard_grants_task ON guard_grants(task_id);
   `,
+  // compressed memory (A3). The journals projects.memory and agents.memory stay as they are; an entry is known by the
+  // sha256 of its text. A section (scope 'project' | 'agent') has a live version (NULL: shown in full, the old way),
+  // protected rules (the owner's word: drawn by code, never by the model), topics (the live state only: a proposed
+  // version lives in its snapshot), versions with what each used of the journal (consumed {sha256: slug|'superseded'|'rule'}),
+  // the log of what passes removed, merged and found disputed, and a full-text index kept by the code, no triggers.
+  // withdrawn: entries the owner took out after a pass used them, [{hash, text, to, at}]. No CHECK constraints, the code checks the values
+  `
+  CREATE TABLE memory_sections (
+    scope TEXT NOT NULL, owner_id TEXT NOT NULL,
+    live_version_id TEXT, rules_reviewed_at TEXT, compressed_at TEXT, attempted_at TEXT, last_full_check_at TEXT,
+    fails INTEGER NOT NULL DEFAULT 0, withdrawn TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (scope, owner_id)) WITHOUT ROWID;
+  CREATE TABLE memory_topics (
+    scope TEXT NOT NULL, owner_id TEXT NOT NULL, slug TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '',
+    place TEXT NOT NULL DEFAULT 'index', pin TEXT, redirect_to TEXT, disputed TEXT, updated_at TEXT NOT NULL,
+    PRIMARY KEY (scope, owner_id, slug)) WITHOUT ROWID;
+  CREATE TABLE memory_rules (
+    id TEXT PRIMARY KEY, scope TEXT NOT NULL, owner_id TEXT NOT NULL, text TEXT NOT NULL, status TEXT NOT NULL,
+    source_hash TEXT, origin TEXT NOT NULL, replaces TEXT, version_id TEXT, created_at TEXT NOT NULL, decided_at TEXT);
+  CREATE INDEX memory_rules_section ON memory_rules(scope, owner_id, status, created_at);
+  CREATE TABLE memory_versions (
+    id TEXT PRIMARY KEY, scope TEXT NOT NULL, owner_id TEXT NOT NULL, created_at TEXT NOT NULL, by TEXT NOT NULL, status TEXT NOT NULL,
+    base_version_id TEXT, snapshot TEXT NOT NULL, consumed TEXT NOT NULL, reject_reason TEXT, model TEXT,
+    cost_usd REAL NOT NULL DEFAULT 0, notes TEXT);
+  CREATE INDEX memory_versions_section ON memory_versions(scope, owner_id, created_at);
+  CREATE INDEX memory_versions_status ON memory_versions(status, created_at);
+  CREATE TABLE memory_changes (
+    id TEXT PRIMARY KEY, version_id TEXT NOT NULL, scope TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL,
+    topic TEXT NOT NULL, before TEXT NOT NULL DEFAULT '', after TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
+    source_ref TEXT, from_hashes TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, restored_at TEXT);
+  CREATE INDEX memory_changes_section ON memory_changes(scope, owner_id, created_at);
+  CREATE INDEX memory_changes_version ON memory_changes(version_id);
+  CREATE VIRTUAL TABLE memory_fts USING fts5(
+    scope UNINDEXED, owner_id UNINDEXED, kind UNINDEXED, ref UNINDEXED, title, summary, text,
+    tokenize = 'unicode61 remove_diacritics 2');
+  `,
 ];
 /** The migration that moved read results out of `messages`: the database is copied aside before it runs. */
 const CONSOLE_MIGRATION = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE read_bodies')) + 1;
@@ -437,6 +474,7 @@ const JSON_COLS: Record<string, string[]> = {
   messages: ['violations', 'action', 'attachment'], checkpoints: ['payload', 'allowed', 'response'],
   packages: ['task_ids'], wakeups: ['payload'], tracker_issues: ['comments'], events: ['payload'], schedules: ['days', 'sources'], goals: ['layout'], watch_state: ['state'],
   guard_checks: ['parts'], guard_prod_hosts: ['folders', 'services'], guard_cards: ['hosts', 'parts'],
+  memory_sections: ['withdrawn'], memory_topics: ['disputed'], memory_versions: ['snapshot', 'consumed', 'notes'], memory_changes: ['from_hashes'],
 };
 const BOOL_COLS: Record<string, string[]> = {
   personas: ['substitute_on', 'is_owner', 'handoff'], projects: ['isolated', 'watch_owner_slack'], tasks: ['taken_over', 'stale_base', 'merged'],
@@ -548,7 +586,7 @@ export class Db {
   }
 
   /** Tables whose old rows are moved to the archive: the same columns, the same keys. */
-  static readonly ARCHIVED = ['events', 'agent_runs', 'wakeups', 'read_bodies', 'guard_checks'] as const;
+  static readonly ARCHIVED = ['events', 'agent_runs', 'wakeups', 'read_bodies', 'guard_checks', 'memory_versions', 'memory_changes'] as const;
   private attachArchive(file: string) {
     if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
     this.raw.prepare("ATTACH DATABASE ? AS archive").run(file);
@@ -564,6 +602,8 @@ export class Db {
     this.raw.exec('CREATE INDEX IF NOT EXISTS archive.idx_runs_agent ON agent_runs(agent_id, started_at)');
     this.raw.exec('CREATE INDEX IF NOT EXISTS archive.idx_guard_at ON guard_checks(at)');
     this.raw.exec('CREATE INDEX IF NOT EXISTS archive.idx_guard_check ON guard_checks(check_id)');
+    this.raw.exec('CREATE INDEX IF NOT EXISTS archive.idx_memv_section ON memory_versions(scope, owner_id, created_at)');
+    this.raw.exec('CREATE INDEX IF NOT EXISTS archive.idx_memc_section ON memory_changes(scope, owner_id, created_at)');
   }
 
   /** The columns of a table, in order. */
