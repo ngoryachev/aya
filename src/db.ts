@@ -274,6 +274,15 @@ const MIGRATIONS: string[] = [
   ALTER TABLE agent_runs ADD COLUMN cache_creation_tokens INTEGER;
   ALTER TABLE agent_runs ADD COLUMN cache_read_tokens INTEGER;
   `,
+  // a schedule with sources is a watcher: aya's code polls them and wakes the agent only when they changed; what it
+  // saw last is kept apart, so the list of schedules never carries it
+  `
+  ALTER TABLE schedules ADD COLUMN sources TEXT;
+  CREATE TABLE watch_state (
+    schedule_id TEXT PRIMARY KEY, state TEXT NOT NULL, checked_at TEXT NOT NULL, changed_at TEXT,
+    polls INTEGER NOT NULL DEFAULT 0, quiet INTEGER NOT NULL DEFAULT 0,
+    error TEXT, error_since TEXT, errors INTEGER NOT NULL DEFAULT 0);
+  `,
 ];
 /** The migration that moved read results out of `messages`: the database is copied aside before it runs. */
 const CONSOLE_MIGRATION = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE read_bodies')) + 1;
@@ -286,7 +295,7 @@ const JSON_COLS: Record<string, string[]> = {
   roles: ['tools', 'can_decide', 'mcp'], agents: ['mcp'], projects: ['policy', 'repos', 'telegram'], tasks: ['intake', 'review_outcome'],
   decisions: ['options', 'proposed_decider', 'decider', 'reinforcement'],
   messages: ['violations', 'action', 'attachment'], checkpoints: ['payload', 'allowed', 'response'],
-  packages: ['task_ids'], wakeups: ['payload'], tracker_issues: ['comments'], events: ['payload'], schedules: ['days'], goals: ['layout'],
+  packages: ['task_ids'], wakeups: ['payload'], tracker_issues: ['comments'], events: ['payload'], schedules: ['days', 'sources'], goals: ['layout'], watch_state: ['state'],
 };
 const BOOL_COLS: Record<string, string[]> = {
   personas: ['substitute_on', 'is_owner', 'handoff'], projects: ['isolated', 'watch_owner_slack'], tasks: ['taken_over', 'stale_base', 'merged'],

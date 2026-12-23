@@ -118,7 +118,7 @@ export const DEPS = {
   knowledge: ['knowledge', 'settings:learn.last_run', 'settings:learn.last_result', 'projects', 'roles'],
   world: ['messages', 'decisions', 'tracker_issues', 'personas'],
   packages: ['packages', 'tasks'],
-  schedules: ['schedules', 'agents'],
+  schedules: ['schedules', 'agents', 'watch_state'],
 } as const satisfies Record<string, readonly string[]>;
 
 /** What was answered to an action, kept so that the same request sent again is answered the same way and not done twice. */

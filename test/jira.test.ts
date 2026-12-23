@@ -30,6 +30,24 @@ describe('the Jira tracker', () => {
     await expect(tracker.get('../../admin')).rejects.toThrow('не похоже на ключ');
   });
 
+  it('searches by JQL for a watcher, closed issues too, with the number of comments', async () => {
+    const { tracker, calls } = fakeJira({ 'POST /rest/api/3/search/jql': () => ({ json: { issues: [{ key: 'APP-2', fields: { summary: 'Баг', status: { name: 'Done' }, updated: '2026-12-01T10:00:00.000+0000', comment: { total: 3, comments: [] } } }, { key: 'APP-3', fields: { summary: 'Ещё', status: { name: 'Open' } } }] } }) });
+    expect(await tracker.search('project = APP ORDER BY updated DESC')).toEqual([
+      { key: 'APP-2', title: 'Баг', status: 'Done', updatedAt: '2026-12-01T10:00:00.000+0000', comments: 3 },
+      { key: 'APP-3', title: 'Ещё', status: 'Open', updatedAt: '', comments: 0 },
+    ]);
+    expect(calls[0]!.body).toEqual({ jql: 'project = APP ORDER BY updated DESC', maxResults: 100, fields: ['summary', 'status', 'updated', 'comment'] });
+    await expect(tracker.search(' ')).rejects.toThrow('пустой');
+  });
+
+  it('reads every page of a search and refuses a query bigger than the limit instead of cutting it', async () => {
+    const page = (from: number, n: number) => Array.from({ length: n }, (_, i) => ({ key: `APP-${from + i}`, fields: { summary: 'x', status: { name: 'Open' } } }));
+    const { tracker, calls } = fakeJira({ 'POST /rest/api/3/search/jql': (body) => ({ json: body.nextPageToken ? { issues: page(100, 20), isLast: true } : { issues: page(0, 100), nextPageToken: 'p2', isLast: false } }) });
+    expect((await tracker.search('project = APP')).length).toBe(120);
+    expect(calls.map((c) => c.body.nextPageToken)).toEqual([undefined, 'p2']);
+    await expect(tracker.search('project = APP', 110)).rejects.toThrow('больше 110 задач');
+  });
+
   it('lists the open issues of a project key or of a JQL scope', async () => {
     const { tracker, calls } = fakeJira({ 'POST /rest/api/3/search/jql': () => ({ json: { issues: [{ key: 'APP-2', fields: { summary: 'Баг', status: { name: 'В работе' } } }] } }) });
     expect((await tracker.list('APP')).map((i) => [i.key, i.title, i.status, i.project])).toEqual([['APP-2', 'Баг', 'В работе', 'APP']]);

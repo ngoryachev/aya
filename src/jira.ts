@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { TrackerIssue } from './types.js';
-import type { Tracker } from './gateway.js';
+import type { Tracker, TrackerHit } from './gateway.js';
 import { TeamError } from './team.js';
 
 /**
@@ -36,7 +36,7 @@ export function adfToText(node: Adf | string | null | undefined): string {
 const textToAdf = (text: string) => ({ type: 'doc', version: 1, content: text.split(/\n{2,}/).map((p) => ({ type: 'paragraph', content: p.split('\n').flatMap((line, i) => [...(i ? [{ type: 'hardBreak' }] : []), ...(line ? [{ type: 'text', text: line }] : [])]) })) });
 
 interface JiraChange { created: string; author?: { displayName?: string }; items?: { field?: string; fromString?: string | null; toString?: string | null }[] }
-interface JiraIssue { key: string; changelog?: { histories?: JiraChange[] }; fields: { summary?: string; description?: Adf | null; status?: { name?: string }; project?: { key?: string }; created?: string; updated?: string; comment?: { comments?: { created: string; author?: { displayName?: string }; body?: Adf }[] } } }
+interface JiraIssue { key: string; changelog?: { histories?: JiraChange[] }; fields: { summary?: string; description?: Adf | null; status?: { name?: string }; project?: { key?: string }; created?: string; updated?: string; comment?: { total?: number; comments?: { created: string; author?: { displayName?: string }; body?: Adf }[] } } }
 
 export class JiraTracker implements Tracker {
   private auth: string; private base: string;
@@ -87,6 +87,26 @@ export class JiraTracker implements Tracker {
     const where = /^[A-Z][A-Z0-9]*$/.test(scope.trim()) ? `project = ${scope.trim()}` : `(${scope.trim()})`;
     const r = await this.call<{ issues?: JiraIssue[] }>('POST', '/rest/api/3/search/jql', { jql: `${where} AND statusCategory != Done ORDER BY updated DESC`, maxResults: MAX_LIST, fields: ['summary', 'status', 'project', 'created', 'updated'] });
     return (r?.issues ?? []).map((i) => this.issue(i));
+  }
+
+  /**
+   * Everything a query finds, closed issues included, page by page, with what a watcher compares between two looks:
+   * the status, the moment of the last change and the number of comments. Nothing filters by status here. A query
+   * that finds more than `max` issues is an error, never a silently cut list.
+   */
+  async search(jql: string, max = 1000): Promise<TrackerHit[]> {
+    if (!jql.trim()) throw new TeamError('пустой запрос JQL');
+    const out: TrackerHit[] = []; let token: string | undefined;
+    for (let page = 0; ; page++) {
+      const r = await this.call<{ issues?: JiraIssue[]; nextPageToken?: string; isLast?: boolean }>('POST', '/rest/api/3/search/jql', { jql: jql.trim(), maxResults: MAX_LIST, fields: ['summary', 'status', 'updated', 'comment'], ...(token ? { nextPageToken: token } : {}) });
+      if (!r) throw new TeamError('Jira не нашла адрес поиска');
+      for (const i of r.issues ?? []) out.push({ key: i.key, title: i.fields.summary ?? '', status: i.fields.status?.name ?? '', updatedAt: i.fields.updated ?? '', comments: i.fields.comment?.total ?? i.fields.comment?.comments?.length ?? 0 });
+      if (out.length > max) throw new TeamError(`запрос находит больше ${max} задач: сузь его (jql или keys)`);
+      token = r.nextPageToken;
+      if (r.isLast === true || (r.isLast === undefined && !token)) return out;
+      if (!token) throw new TeamError('Jira не дала следующую страницу поиска: выборка прочитана не вся');
+      if (page > max / MAX_LIST) throw new TeamError(`запрос находит больше ${max} задач: сузь его (jql или keys)`);
+    }
   }
 
   /** The issue type by its name in English or in the account's language («Task» is «Задача»). */
