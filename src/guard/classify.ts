@@ -951,6 +951,11 @@ const positional = (args: Arg[]) => { const out: (string | null)[] = []; for (le
 
 /** Remote reads that name paths: on a prod host each path must lie under `/var/log` or a folder of the project. */
 const PROD_PATH_READ = new Set(['cat', 'ls', 'tail', 'head', 'grep', 'journalctl']);
+/** The long options of journalctl that only read the journal, by their full names. */
+const JOURNAL_READ_LONG = new Set(['--unit', '--user-unit', '--lines', '--boot', '--priority', '--since', '--until', '--output', '--identifier', '--follow', '--no-pager', '--reverse',
+  '--no-hostname', '--utc', '--all', '--quiet', '--catalog', '--pager-end', '--grep', '--case-sensitive', '--facility', '--list-boots', '--disk-usage', '--output-fields', '--no-full',
+  '--full', '--system', '--user', '--dmesg', '--merge', '--show-cursor', '--after-cursor', '--cursor', '--file', '--directory', '--header', '--field', '--fields', '--verify',
+  '--list-catalog', '--no-tail', '--help', '--version']);
 /** Options whose value is a file the program reads: it must lie in the allowed folders too. */
 const PROD_FILE_OPTS: Record<string, string[]> = { grep: ['-f', '--file', '--exclude-from', '--include-from'], journalctl: ['--file', '-D', '--directory'] };
 /** Their options that take the next word as a value. */
@@ -989,7 +994,10 @@ function prodPathsInside(name: string, rest: Arg[], c: Ctx, folders: string[]): 
       const l = a.lit!;
       if (l === '--') { ended = true; continue; }
       if (l.startsWith('--')) {
-        const opt = l.split('=')[0]!; const takes = VAL.has(opt);
+        let opt = l.split('=')[0]!;
+        // getopt_long takes an unambiguous prefix: `--fil=X` is `--file=X`; an exact name wins (`--exclude` is not `--exclude-from`)
+        if (!VAL.has(opt) && opt.length > 3) opt = PROD_FILE_OPTS[name]?.find((f) => f.startsWith('--') && f.startsWith(opt)) ?? opt;
+        const takes = VAL.has(opt);
         const value = l.includes('=') ? l.slice(l.indexOf('=') + 1) : takes ? rest[i + 1]?.lit : undefined;
         if (takes && !l.includes('=')) i++;
         seen(opt, value);
@@ -1043,8 +1051,10 @@ function remoteRule(name: string, rest: Arg[], c: Ctx, text: string) {
     // journalctl that deletes archived journals, or changes the journal or writes a file, is not a read
     const opts = rest.map((a) => a.lit?.split('=')[0] ?? '');
     if (opts.some((o) => o.startsWith('--vacuum-'))) return gone();
-    const w = opts.find((o) => ['--rotate', '--flush', '--sync', '--relinquish-var', '--smart-relinquish-var', '--setup-keys', '--update-catalog', '--cursor-file'].includes(o));
-    if (w) return outside('write', `journalctl ${w} changes the journal or writes a file`);
+    // getopt_long takes any unambiguous prefix (`--cursor-f`, `--rot`): only the full names of known reads count, any
+    // other long option (an abbreviation, a writing one, --root or --image) and any computed word is not a read
+    const w = rest.find((a, k) => a.lit === null ? true : a.lit.startsWith('--') && a.lit !== '--' && !JOURNAL_READ_LONG.has(opts[k]!));
+    if (w) return outside('write', `journalctl ${w.lit === null ? '(computed)' : opts[rest.indexOf(w)]}: not a known read of the journal`);
   }
   if (prod && PROD_PATH_READ.has(name)) {
     const r = prodPathsInside(name, rest, c, prod.folders);
