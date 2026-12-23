@@ -13,7 +13,10 @@ import { KnowledgeBase } from './knowledge.js';
 import { Goals } from './goals.js';
 import { GuardTable } from './guard/table.js';
 import { GuardHosts } from './guard/hosts.js';
-import { noGrants, type DecideCtx, type GrantLookup, type GuardCall } from './guard/decide.js';
+import { GuardGrants } from './guard/grants.js';
+import { GuardCards, guardShellAsk } from './guard/cards.js';
+import { GuardDigest } from './guard/digest.js';
+import type { DecideCtx, GrantLookup, GuardCall } from './guard/decide.js';
 import type { Hand } from './hand.js';
 import { approvalsAsk, type OwnerAsk } from './approvals.js';
 
@@ -58,15 +61,20 @@ export class Team {
   /** The guard's class table and the hosts it knows. */
   readonly guardTable: GuardTable;
   readonly guardHosts: GuardHosts;
+  /** The owner's grants on stopped commands: issued from the cards, revoked when the task closes. */
+  readonly guardGrantStore: GuardGrants;
+  /** Permissions the owner already gave, looked up by the guard's decision point (the store above; tests swap it). */
+  guardGrants: GrantLookup;
+  /** The cards of stopped commands, and the guard's daily digest for the PMs. */
+  readonly guardCards: GuardCards;
+  readonly guardDigest: GuardDigest;
   /** The connector hand: null where it is not assembled (tests, a service without connectors). */
   hand: Hand | null = null;
   /**
-   * How the guard asks the owner at level 1, by the kind of call: today an `outside_call` becomes a gateway message with
-   * the approval card; part 4 adds its card for `shell`.
+   * How the guard asks the owner at level 1, by the kind of call: a `shell` command opens a guard card (part 4), an
+   * `outside_call` becomes a gateway message with the approval card (part 5).
    */
   ownerAsks: Partial<Record<GuardCall['kind'], OwnerAsk>>;
-  /** Permissions the owner already gave, looked up by the guard's decision point; part 4 swaps in the real lookup. */
-  guardGrants: GrantLookup = noGrants;
   readonly auditRate: number;
   readonly random: () => number;
   private listeners = new Set<(e: TeamEvent) => void>();
@@ -85,7 +93,11 @@ export class Team {
     this.goals = new Goals(this);
     this.guardTable = new GuardTable(this);
     this.guardHosts = new GuardHosts(this);
-    this.ownerAsks = { outside_call: approvalsAsk(this) };
+    this.guardGrantStore = new GuardGrants(this);
+    this.guardGrants = this.guardGrantStore;
+    this.guardCards = new GuardCards(this);
+    this.guardDigest = new GuardDigest(this);
+    this.ownerAsks = { shell: guardShellAsk(this), outside_call: approvalsAsk(this) };
   }
 
   // ------------------------------------------------------------------ events
@@ -360,6 +372,8 @@ export class Team {
       this.releaseDependents(t.id);
     }
     if ((status === 'done' || status === 'obsolete' || status === 'cancelled') && t.parentId) this.closeUmbrella(t.parentId);
+    // the owner's "for this task" grants end with the task
+    if (status === 'done' || status === 'obsolete' || status === 'cancelled') this.guardGrantStore.revokeTask(t.id, `задача: ${status}`);
     // a finished task went back to rework: whatever was started from its branch is now behind
     if (t.status === 'verify' && (status === 'open' || status === 'in_progress' || status === 'blocked')) {
       for (const d of this.db.all<Task>('tasks', "base_task_id = ? AND status NOT IN ('done','obsolete','cancelled')", t.id)) {

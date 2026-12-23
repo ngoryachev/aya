@@ -4,7 +4,7 @@ import path from 'node:path';
 import YAML from 'yaml';
 import type { TeamEvent } from './types.js';
 import type { Team } from './team.js';
-import { approvalCard, chooseCard, classifyCard, type Button } from './approvals.js';
+import { approvalCard, chooseCard, classifyCard, guardCard, type Button } from './approvals.js';
 import { consoleLink } from './login-pass.js';
 
 /** Where the owner is told that something needs them; buttons go under the message where the chat has them. */
@@ -88,6 +88,16 @@ export class OwnerNotifier {
       let card = null;
       try { card = approvalCard(this.team, e, this.publicUrl); } catch { /* a notification must never break the change */ }
       if (card) { void this.sendWhole(card.text, card.buttons); return; }
+    }
+    if (e.type === 'guard.card_opened') {
+      const p = e.payload as { cardId?: unknown; reused?: unknown };
+      // a repeat of a command that already waits on an open card is not news
+      if (p.reused || typeof p.cardId !== 'string') return;
+      let card = null;
+      if (this.opts.actions) { try { card = guardCard(this.team, p.cardId, this.publicUrl); } catch { /* a notification must never break the change */ } }
+      if (card) void this.sendWhole(card.text, card.buttons);
+      else this.push(e.projectId, e.summary, 'guard');
+      return;
     }
     if (this.opts.actions && e.type === 'decision.classified' && e.decisionId) {
       // the decision is routed to its decider right after this event: the card is made once it waits for the owner

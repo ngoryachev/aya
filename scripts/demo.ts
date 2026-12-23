@@ -10,6 +10,7 @@ import { createPersona, createProject } from '../src/seed.js';
 import { OWNER } from '../src/team.js';
 import { scheduleArchive } from '../src/archive.js';
 import { checkRow } from '../src/guard/hook.js';
+import { callHash } from '../src/guard/decide.js';
 
 const c = makeTeam();
 const port = Number(process.argv[2] ?? 7460);
@@ -128,8 +129,9 @@ async function seedGoal(projectId: string) {
 }
 
 /**
- * The guard's shadow log: invented commands through the real classifier and the class table, as the agents' working
- * copies would log them. Made-up hosts only: a prod host with its folder and service, and a listed status page.
+ * The guard's log in table mode: invented commands through the real classifier and the class table, as the agents'
+ * working copies would log them, with what became of each; the level-1 ones stopped on cards (one explained by the
+ * model, one already rejected). Made-up hosts only: a prod host with its folder and service, and a listed status page.
  */
 async function seedGuard(projectId: string, dasha: string, dima: string, taskId: string) {
   c.team.guardHosts.setProdHost({ projectId, host: '203.0.113.10', folders: ['/srv/orders'], services: ['orders-api'] });
@@ -146,11 +148,23 @@ async function seedGuard(projectId: string, dasha: string, dima: string, taskId:
   let roll = 0;
   const random = (c.team as { random: () => number }).random;
   (c.team as { random: () => number }).random = () => (roll++ % 2 ? 0.99 : 0);
+  c.db.setSetting('guard', 'table');
+  const stopped: { agentId: string; command: string; rowId: string; klass: string }[] = [];
   for (const [k, [agentId, command]] of commands.entries()) {
-    const row = await checkRow(command, { agentId, role: 'developer', projectId, taskId, protectedBranches: ['main', 'master', 'develop'], cwd: '/opt/demo/work', secrets: [], mode: 'current',
+    const row = await checkRow(command, { agentId, role: 'developer', projectId, taskId, protectedBranches: ['main', 'master', 'develop'], cwd: '/opt/demo/work', secrets: [], mode: 'table',
       hosts: c.team.guardHosts.provider(projectId), table: { levels: () => c.team.guardTable.levels('developer', projectId) }, record: () => {}, branchOf: async () => 'feat/orders-api' }, `toolu_demo_${k}`);
-    c.team.guardTable.record({ ...row, at: new Date(start + k * 250_000).toISOString() });
+    const decision = row.level === 3 ? 'run' : row.level === 2 ? 'run_review' : 'ask_owner';
+    c.team.guardTable.record({ ...row, decision, at: new Date(start + k * 250_000).toISOString() });
+    if (decision === 'ask_owner') stopped.push({ agentId, command, rowId: row.id, klass: row.class });
   }
+  const hosts = (cmd: string) => (cmd.includes('203.0.113.10') ? ['203.0.113.10'] : cmd.includes('example.org') ? ['example.org'] : []);
+  const cards = stopped.map((s) => c.team.guardCards.open({ agentId: s.agentId, role: 'developer', projectId, taskId, mode: 'table', klass: s.klass as never,
+    call: { kind: 'shell', command: s.command }, hash: callHash({ kind: 'shell', command: s.command }, []), modelClass: null,
+    description: 'Проверяю, что сервис заказов поднялся после выкладки', hosts: hosts(s.command), repo: 'orders' }, { why: 'уровень 1', guardRowId: s.rowId }));
+  const restart = cards.find((x) => x.command.includes('systemctl restart'));
+  if (restart) c.db.update('guard_cards', restart.id, { explanation: 'Перезапускает сервис orders-api на прод-хосте 203.0.113.10. Сервис будет недоступен несколько секунд; действие обратимо, данные не удаляются.', explainedAt: new Date().toISOString(), explainModel: 'claude-haiku-5-5' });
+  const reject = cards.find((x) => x.command.startsWith('curl -s'));
+  if (reject) c.team.guardCards.press(reject.id, 'reject', 'Внешние адреса не трогай, данные возьми из фикстур.');
   (c.team as { random: () => number }).random = random;
   const first = c.db.query<{ id: string }>('SELECT id FROM guard_checks WHERE level = 2 ORDER BY at LIMIT 1')[0];
   if (first) c.team.guardTable.markReviewed(first.id);

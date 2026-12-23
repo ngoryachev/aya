@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { makeTeam } from './fakes.js';
 import { createHttpApp, ensureToken } from '../src/http.js';
 import { createProject } from '../src/seed.js';
@@ -157,5 +157,62 @@ describe('the check log in the console', () => {
     const again = await get(`/guard?project=${p.id}`, { 'if-none-match': first.etag! });
     expect(again.status).toBe(200);
     expect(again.json.items).toHaveLength(30);
+  });
+});
+
+describe('the stopped commands in the console', () => {
+  afterEach(() => { vi.useRealTimers(); });
+  async function cards() {
+    const { gateFixture } = await import('./guard-fixture.js');
+    const f = gateFixture();
+    const app = createHttpApp(f.team, f.runtime); const token = ensureToken(f.team);
+    const call = async (method: string, path: string, body?: unknown) => {
+      const r = await app.request(`/api${path}`, { method, headers: { authorization: `Bearer ${token}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+      return { status: r.status, json: await r.json() as any };
+    };
+    return { ...f, call };
+  }
+
+  it('lists the open cards with the answers they offer; a press is checked again on the server', async () => {
+    const f = await cards();
+    f.classes.set('drop-branch old', 'repo.delete');
+    await f.run('sync-cache --all', { description: 'обновляю кэш' }); await f.run('drop-branch old');
+    const r = await f.call('GET', `/guard/cards?project=${f.p.id}`);
+    expect(r.status).toBe(200);
+    expect(r.json.mode).toBe('table');
+    const [bulk, del] = ['repo.write.bulk', 'repo.delete'].map((k) => r.json.cards.find((c: any) => c.class === k));
+    expect(bulk).toMatchObject({ agent: f.dev.alias, task: { id: f.task.id, title: 'Починить кэш' }, description: 'обновляю кэш', classBy: 'parser', options: { once: true, task: true, always: true, reject: true } });
+    expect(del.options).toEqual({ once: true, task: false, always: false, reject: true });
+    expect((await f.call('POST', `/guard/cards/${del.id}/press`, { action: 'always' })).status).toBe(400);
+    expect((await f.call('POST', `/guard/cards/${del.id}/press`, { action: 'task' })).status).toBe(400);
+    const ok = await f.call('POST', `/guard/cards/${bulk.id}/press`, { action: 'reject', comment: 'не сейчас' });
+    expect(ok.status).toBe(200);
+    expect(ok.json).toMatchObject({ status: 'rejected', comment: 'не сейчас', options: { once: false, task: false, always: false, reject: false } });
+    expect((await f.call('POST', `/guard/cards/${bulk.id}/press`, { action: 'once' })).status).toBe(409);
+    expect((await f.call('GET', `/guard/cards?project=${f.p.id}`)).json.cards).toHaveLength(1);
+    expect((await f.call('GET', `/guard/cards?project=${f.p.id}&status=all`)).json.cards).toHaveLength(2);
+    // the log row shows what became of the command
+    const log = (await f.call('GET', `/guard?project=${f.p.id}`)).json.items;
+    expect(log.map((x: any) => x.decision)).toEqual(['ask_owner', 'ask_owner']);
+  });
+
+  it('Explain stores the model\'s opinion apart; without a model it is 503', async () => {
+    const f = await cards();
+    await f.run('sync-cache --all');
+    const id = f.cards()[0]!.id;
+    f.team.guardCards.explainer = null;
+    expect((await f.call('POST', `/guard/cards/${id}/explain`, {})).status).toBe(503);
+    f.team.guardCards.explainer = { model: 'stub-model', explain: async () => 'Обновляет кэш.' };
+    const r = await f.call('POST', `/guard/cards/${id}/explain`, {});
+    expect(r.status).toBe(200);
+    expect(r.json).toMatchObject({ status: 'open', explanation: 'Обновляет кэш.', explainModel: 'stub-model', options: { once: true } });
+  });
+
+  it('the digest time: read with the class table, set as HH:MM, 400 otherwise', async () => {
+    const f = await cards();
+    expect((await f.call('GET', `/guard/table?project=${f.p.id}`)).json.digestAt).toBe('19:00');
+    expect((await f.call('POST', '/guard/digest', { at: '07:30' })).json).toEqual({ ok: true, at: '07:30' });
+    expect((await f.call('GET', `/guard/table?project=${f.p.id}`)).json.digestAt).toBe('07:30');
+    expect((await f.call('POST', '/guard/digest', { at: '7.30' })).status).toBe(400);
   });
 });

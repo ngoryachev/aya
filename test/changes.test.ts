@@ -91,6 +91,9 @@ describe('changed', () => {
     const prodHost = team.guardHosts.setProdHost({ projectId: P, host: '198.51.100.7', folders: ['/srv/demo'], services: ['demo-api'] });
     const listedHost = team.guardHosts.addListed({ host: 'status.example.com', projectId: P });
     db.insert('guard_checks', { id: 'gc_mark', at: now(), toolUseId: null, command: 'git push origin feat', class: 'repo.write', parts: [], source: 'parser', decision: 'shadow', mode: 'current', agentId: dasha.id, role: 'developer', projectId: P, taskId: null, why: null, parserVersion: 'x', classesVersion: 1, level: 2, sample: false });
+    // a stopped command of the guard: a card on that row, and a model for its "Explain"
+    const card = team.guardCards.open({ agentId: dasha.id, role: 'developer', projectId: P, taskId: null, mode: 'table', klass: 'repo.write', call: { kind: 'shell', command: 'git push origin feat' }, hash: 'h_demo' }, { why: 'уровень 1', guardRowId: 'gc_mark' });
+    team.guardCards.explainer = { model: 'stub-model', explain: async () => 'Отправляет ветку feat на удалённый репозиторий.' };
 
     const cases: { route: string; run: () => Promise<{ status: number }>; want: Want[] | 'none'; note?: string }[] = [
       { route: 'POST /api/assignments/:id/pin', run: () => call('POST', `/assignments/${assignment.id}/pin`, { pinned: true }), want: [{ kind: 'assignment', id: null }] },
@@ -134,6 +137,9 @@ describe('changed', () => {
       { route: 'DELETE /api/guard/prod-hosts/:id', run: () => call('DELETE', `/guard/prod-hosts/${prodHost.id}`), want: [{ kind: 'meta', id: 'guard-table' }] },
       { route: 'POST /api/guard/listed-hosts', run: () => call('POST', '/guard/listed-hosts', { host: 'docs.example.org', projectId: null }), want: [{ kind: 'meta', id: 'guard-table' }] },
       { route: 'DELETE /api/guard/listed-hosts/:id', run: () => call('DELETE', `/guard/listed-hosts/${listedHost.id}`), want: [{ kind: 'meta', id: 'guard-table' }] },
+      { route: 'POST /api/guard/cards/:id/explain', run: () => call('POST', `/guard/cards/${card.id}/explain`, {}), want: [{ kind: 'meta', id: 'guard-cards', projectId: P }] },
+      { route: 'POST /api/guard/cards/:id/press', run: () => call('POST', `/guard/cards/${card.id}/press`, { action: 'once' }), want: [{ kind: 'meta', id: 'guard-cards', projectId: P }, { kind: 'agent', id: dasha.id }] },
+      { route: 'POST /api/guard/digest', run: () => call('POST', '/guard/digest', { at: '18:30' }), want: 'none', note: 'a setting of the guard: the class table page reads it with its ETag' },
       { route: 'POST /api/guard/checks/:id/reviewed', run: () => call('POST', '/guard/checks/gc_mark/reviewed', { reviewed: true }), want: [{ kind: 'meta', id: 'guard', projectId: P }] },
       { route: 'POST /api/messages/:id/approve', run: () => call('POST', `/messages/${mApprove.id}/approve`, {}), want: [{ kind: 'message', id: mApprove.id, projectId: P }] },
       { route: 'POST /api/messages/:id/reject', run: () => call('POST', `/messages/${mReject.id}/reject`, { reason: 'нет' }), want: [{ kind: 'message', id: mReject.id, projectId: P }] },

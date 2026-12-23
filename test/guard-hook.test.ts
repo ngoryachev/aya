@@ -12,7 +12,7 @@ vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
 }));
 
 import { Db, now } from '../src/db.js';
-import { finalVerdict, guardMode, shadowHook, type GuardCheckRow, type GuardRunCtx } from '../src/guard/hook.js';
+import { finalVerdict, guardHook, guardMode, shadowHook, type GuardCheckRow, type GuardRunCtx } from '../src/guard/hook.js';
 import { EMPTY_HOSTS, unknownVerdict } from '../src/guard/classify.js';
 import { dbModelCache, type ServiceClassifier } from '../src/guard/model.js';
 import type { ClassId } from '../src/guard/axes.js';
@@ -249,5 +249,113 @@ describe.each(['current', 'table'] as const)('shadow hook with guard=%s', (setti
     expect(rest).toEqual(restNoGuard);
     expect(noGuard.hooks).toBeUndefined();
     expect(sealed.hooks).toBeUndefined();
+  });
+});
+
+describe('the hook decides in table mode, with what the decision needs', () => {
+  afterEach(() => { vi.useRealTimers(); sdk.options.length = 0; });
+
+  it('the deny it answers: a PreToolUse deny with the card number, nothing else', async () => {
+    const { gateFixture } = await import('./guard-fixture.js');
+    const f = gateFixture();
+    const out = await f.run('sync-cache --all');
+    const id = f.cards()[0]!.id;
+    expect(out).toEqual({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
+      permissionDecisionReason: `Команда отправлена владельцу на одобрение, карточка №${id}. Заверши ход: тебя разбудят после решения. Не обходи остановку другими командами.` } });
+  });
+
+  it.each(['current', 'table'] as const)('guard=%s: the parser row is written %s', async (mode) => {
+    const { gateFixture } = await import('./guard-fixture.js');
+    const f = gateFixture(mode);
+    const written: string[] = [];
+    const ctx = f.ctx();
+    await guardHook({ ...ctx, record: (row) => { written.push(row.decision); ctx.record(row); } })(input('sync-cache --all'), 'toolu_d', signal);
+    expect(written).toEqual([mode === 'current' ? 'shadow' : 'pending']);
+    expect(f.lastParser().decision).toBe(mode === 'current' ? 'shadow' : 'ask_owner');
+  });
+
+  it('without what the decision needs, table mode only logs (as the shadow did)', async () => {
+    const { gateFixture } = await import('./guard-fixture.js');
+    const f = gateFixture();
+    expect(await f.run('sync-cache --all', { decideDeps: undefined })).toEqual({ continue: true });
+    expect(f.lastParser()).toMatchObject({ decision: 'shadow', mode: 'table' });
+  });
+
+  it('the runner with the deciding hook keeps the permission mode and the refused commands', async () => {
+    const { gateFixture } = await import('./guard-fixture.js');
+    const f = gateFixture();
+    const base = {
+      agent: { id: f.dev.id }, role: { name: 'developer', mcp: [], tools: [] }, project: {}, systemPrompt: '', prompt: 'go', resume: null, tools: [],
+      ctx: { team: { secret: () => undefined } }, cwd: '/opt/demo/wc', model: null, signal: new AbortController().signal, wakeups: [],
+    } as unknown as RunSpec;
+    const workspace = { path: '/opt/demo/wc', copies: [], write: true, env: {}, deny: ['Bash(sudo *)', 'Bash(gh pr merge*)'] };
+    await new SdkRunner().run({ ...base, workspace, guard: f.ctx() });
+    const [o] = sdk.options;
+    expect(o.hooks.PreToolUse).toHaveLength(1);
+    expect(o.permissionMode).toBe('dontAsk');
+    expect(o.disallowedTools).toEqual(expect.arrayContaining(['Bash(sudo *)', 'Bash(gh pr merge*)']));
+  });
+
+  it('the runtime hands the hook everything the table decision needs (never a silent shadow in table)', async () => {
+    const { Runtime } = await import('../src/runtime.js');
+    const c = makeTeam();
+    const p = createProject(c.team, { name: 'Демо', goal: 'цель', executor: 'fake', start: false, repoPath: process.cwd() });
+    const dev = c.team.agentsByRole(p.id, 'developer')[0]!;
+    c.db.setSetting('guard', 'table');
+    const r = new Runtime(c.team, c.runner, { workspaces: {} as never }) as unknown as { guardCtx: (...a: unknown[]) => GuardRunCtx | undefined };
+    const ctx = r.guardCtx(dev, c.team.role(dev.roleId), c.team.project(p.id), [], { path: '/opt/demo/wc', env: {} });
+    expect(ctx?.mode).toBe('table');
+    expect(ctx?.decideDeps?.table).toBe(c.team.guardTable);
+    expect(ctx?.decideDeps?.grants).toBe(c.team.guardGrants);
+    expect(ctx?.ownerAsk).toBe(c.team.ownerAsks.shell);
+    expect(typeof ctx?.setDecision).toBe('function');
+    expect(typeof ctx?.final).toBe('function');
+  });
+
+  it('the agent\'s system prompt has the paragraph only in table mode and only with a working copy', async () => {
+    const { Runtime } = await import('../src/runtime.js');
+    const c = makeTeam();
+    const p = createProject(c.team, { name: 'Демо', goal: 'цель', executor: 'fake', start: false, repoPath: process.cwd() });
+    const dev = c.team.agentsByRole(p.id, 'developer')[0]!;
+    const withCopies = new Runtime(c.team, c.runner, { workspaces: {} as never });
+    const prompt = (r: InstanceType<typeof Runtime>) => r.systemPrompt(dev, c.team.role(dev.roleId), c.team.project(p.id));
+    c.db.setSetting('guard', 'current');
+    expect(prompt(withCopies)).not.toContain('# Проверка команд');
+    c.db.setSetting('guard', 'table');
+    expect(prompt(withCopies)).toContain('# Проверка команд');
+    expect(prompt(withCopies)).toContain('Не обходи остановку другими командами');
+    expect(prompt(c.runtime)).not.toContain('# Проверка команд');
+  });
+});
+
+describe('table mode fails closed when the guard context cannot be built', () => {
+  afterEach(() => { vi.restoreAllMocks(); sdk.options.length = 0; });
+  const turn = async (mode: 'current' | 'table') => {
+    const { Runtime } = await import('../src/runtime.js');
+    const c = makeTeam();
+    c.db.setSetting('guard', mode);
+    const p = createProject(c.team, { name: 'Демо', goal: 'цель', executor: 'fake', start: false });
+    const dev = c.team.agentsByRole(p.id, 'developer')[0]!;
+    const r = new Runtime(c.team, c.runner);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(c.team.guardHosts, 'provider').mockImplementation(() => { throw new Error('hosts unavailable'); });
+    return (r as any).guardSpec(dev, c.team.role(dev.roleId), c.team.project(p.id), [], { path: '/opt/demo/wc', env: {} });
+  };
+  it('table: the turn gets guardFailed, and the runner denies every Bash call', async () => {
+    const spec = await turn('table');
+    expect(spec).toEqual({ guardFailed: true });
+    const base = {
+      agent: { id: 'a_demo' }, role: { name: 'developer', mcp: [], tools: [] }, project: {}, systemPrompt: '', prompt: 'go', resume: null, tools: [],
+      ctx: { team: { secret: () => undefined } }, cwd: '/opt/demo/wc', model: null, signal: new AbortController().signal, wakeups: [],
+    } as unknown as RunSpec;
+    await new SdkRunner().run({ ...base, workspace: { path: '/opt/demo/wc', copies: [], write: true, env: {}, deny: [] } as never, ...spec });
+    const [o] = sdk.options;
+    expect(o.hooks.PreToolUse).toHaveLength(1);
+    const out = await o.hooks.PreToolUse[0].hooks[0](input('ls'), 'toolu_f', signal);
+    expect(out.hookSpecificOutput).toMatchObject({ hookEventName: 'PreToolUse', permissionDecision: 'deny' });
+    expect(out.hookSpecificOutput.permissionDecisionReason).toContain('owner_report');
+  });
+  it('current: only the log is lost, nothing is denied', async () => {
+    expect(await turn('current')).toEqual({});
   });
 });

@@ -208,6 +208,7 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
   app.get('/api/packages', read(DEPS.packages, (c) => api.packages(q(c, 'project'))));
   app.get('/api/guard', read(DEPS.guard, (c) => api.guardChecks(q(c, 'project'), q(c, 'class'), q(c, 'agent'), q(c, 'cursor'), q(c, 'limit'), { review: q(c, 'review') === '1', sample: q(c, 'sample') === '1' })));
   app.get('/api/guard/table', read(DEPS.guardTable, (c) => api.guardTable(q(c, 'project'))));
+  app.get('/api/guard/cards', read(DEPS.guardCards, (c) => api.guardCards(q(c, 'project'), q(c, 'status'))));
 
   // ------------------------------------------------------------------ everything the UI shows, in one read
   const pins = (): string[] => { try { return JSON.parse(db.setting('assignments.pinned') ?? '[]') as string[]; } catch { return []; } };
@@ -430,6 +431,10 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
   app.delete('/api/guard/prod-hosts/:id', (c) => { team.guardHosts.removeProdHost(c.req.param('id')); return c.json({ ok: true }); });
   app.post('/api/guard/listed-hosts', async (c) => { const b = z.object({ host: z.string().min(1).max(300), projectId: z.string().nullable().optional() }).parse(await c.req.json()); return c.json(team.guardHosts.addListed(b), 201); });
   app.delete('/api/guard/listed-hosts/:id', (c) => { team.guardHosts.removeListed(c.req.param('id')); return c.json({ ok: true }); });
+  // a stopped command: the owner's answer (checked again on the server against what the card offers), the model's retelling, the digest's time
+  app.post('/api/guard/cards/:id/press', async (c) => { const b = z.object({ action: z.enum(['once', 'task', 'reject', 'always']), comment: z.string().max(4000).nullable().optional() }).parse(await c.req.json()); return c.json(team.guardCards.view(team.guardCards.press(c.req.param('id'), b.action, b.comment ?? null))); });
+  app.post('/api/guard/cards/:id/explain', async (c) => c.json(team.guardCards.view(await team.guardCards.explain(c.req.param('id')))));
+  app.post('/api/guard/digest', async (c) => { const b = z.object({ at: z.string().nullable() }).parse(await c.req.json()); team.guardDigest.setAt(b.at); return c.json({ ok: true, at: team.guardDigest.at() }); });
   app.post('/api/guard/checks/:id/reviewed', async (c) => { const b = z.object({ reviewed: z.boolean().default(true) }).parse(await c.req.json().catch(() => ({}))); return c.json(team.guardTable.markReviewed(c.req.param('id'), b.reviewed)); });
   app.post('/api/autonomy', async (c) => { const b = z.object({ roleId: z.string(), klass, level: z.number().int().min(1).max(3).nullable(), projectId: z.string().nullable().optional() }).parse(await c.req.json()); team.decisions.setLevel(b.roleId, b.klass, b.level, b.projectId ?? null); return c.json({ ok: true }); });
 

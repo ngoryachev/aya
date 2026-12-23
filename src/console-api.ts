@@ -357,9 +357,19 @@ export function consoleApi(team: Team, runtime: Runtime) {
   /** The guard's class table with the hosts of the project: what the "Таблица классов" page shows. */
   function guardTable(q: string | null | undefined) {
     const projectId = projectIdOf(q);
-    return { ...team.guardTable.view(projectId), prodHosts: projectId ? team.guardHosts.prodHosts(projectId) : [], listedHosts: team.guardHosts.listedHosts(projectId) };
+    return { ...team.guardTable.view(projectId), prodHosts: projectId ? team.guardHosts.prodHosts(projectId) : [], listedHosts: team.guardHosts.listedHosts(projectId), digestAt: team.guardDigest.at() };
   }
 
-  return { projectIdOf, assignmentsOf, exportAll, agentsOf, metrics, meta, summary, tasks, task, decisions, decision, messages, message, thread, messageStats, inbox, assignments, assignment, projectMemory, globalMemory, agentMemory, roleText, lessons, autonomy, knowledge, world, packages, agents, guardChecks, guardTable };
+  /**
+   * The cards of stopped commands of a project: open ones, or (`all`) the latest answered too. Each carries the
+   * answers it offers now (`options`, from the one function the server checks every press against) and the service
+   * model's opinion apart from everything else.
+   */
+  function guardCards(q: string | null | undefined, status?: string) {
+    const projectId = projectIdOf(q);
+    return { projectId, mode: db.setting('guard') === 'table' ? 'table' : 'current', cards: projectId ? team.guardCards.list(projectId, status === 'all' ? 'all' : 'open') : [] };
+  }
+
+  return { projectIdOf, assignmentsOf, exportAll, agentsOf, metrics, meta, summary, tasks, task, decisions, decision, messages, message, thread, messageStats, inbox, assignments, assignment, projectMemory, globalMemory, agentMemory, roleText, lessons, autonomy, knowledge, world, packages, agents, guardChecks, guardTable, guardCards };
 }
 export type ConsoleApi = ReturnType<typeof consoleApi>;
