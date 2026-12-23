@@ -66,6 +66,11 @@ describe('the hosts in the database', () => {
     expect(status(() => h.setProdHost({ projectId: P, host: 'not a host!' }))).toBe(400);
     expect(status(() => h.setProdHost({ projectId: P, host: '' }))).toBe(400);
     expect(status(() => h.setProdHost({ projectId: P, host: '203.0.113.300' }))).toBe(400);
+    // a URL, a user, a path or a port that is not a number is refused, not stored as a wrong host
+    for (const host of ['http://example.com/x', 'https://example.com', 'example.com/x', 'deploy@example.com', 'example.com:abc', '[::1]x', '[::1'])
+      expect(status(() => h.addListed({ host })), host).toBe(400);
+    expect(h.addListed({ host: 'Docs.Example.com.:8443' }).host).toBe('docs.example.com');
+    expect(h.addListed({ host: '[::1]:443', projectId: P }).host).toBe('::1');
     expect(status(() => h.setProdHost({ projectId: P, host: 'a.example.com', folders: ['srv/orders'] }))).toBe(400);
     expect(status(() => h.setProdHost({ projectId: P, host: 'a.example.com', folders: ['/srv/../etc'] }))).toBe(400);
     expect(status(() => h.setProdHost({ projectId: P, host: 'a.example.com', folders: ['/'] }))).toBe(400);

@@ -19,6 +19,10 @@ const SERVICE = /^[A-Za-z0-9_.@-]+$/;
 
 /** A host as given by the owner, in its normal form; 400 when it is not a host name, an IPv4 or an IPv6 address. */
 export function validHost(raw: string): string {
+  const t = raw.trim();
+  // a host, not a URL: no scheme, path, user or query; a port, when given, is a number (it is dropped)
+  const port = t.startsWith('[') ? t.slice(t.indexOf(']') + 1) : t.split(':').length === 2 ? t.slice(t.indexOf(':')) : '';
+  if (/[/\s@?#]/.test(t) || (port && !/^:\d{1,5}$/.test(port))) throw new TeamError(`нужен хост без схемы, пути и пользователя: ${t || '(пусто)'}`);
   const h = normalizeHost(raw);
   const ok = h.includes(':') ? IPV6.test(h) && h.split(':').length >= 3 : IPV4.test(h) || (HOSTNAME.test(h) && !/^\d+(\.\d+)*$/.test(h));
   if (!ok) throw new TeamError(`не похоже на хост: ${raw.trim() || '(пусто)'}`);

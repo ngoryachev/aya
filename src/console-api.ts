@@ -334,7 +334,8 @@ export function consoleApi(team: Team, runtime: Runtime) {
     // "for review" is level 2: derived from the level, not stored
     if (f.review) where.push('level = 2');
     if (f.sample) where.push('sample = 1');
-    const counts = Object.fromEntries(db.query<{ k: string; n: number }>(`SELECT class k, COUNT(*) n FROM guard_checks WHERE ${where.join(' AND ')} GROUP BY class`, ...params).map((r) => [r.k, r.n]));
+    // a command counts once in the class counts: the model's second opinion on it is a row of its own
+    const counts = Object.fromEntries(db.query<{ k: string; n: number }>(`SELECT class k, COUNT(*) n FROM guard_checks WHERE ${where.join(' AND ')} AND source = 'parser' GROUP BY class`, ...params).map((r) => [r.k, r.n]));
     if (klass) { where.push('class = ?'); params.push(klass); }
     const n = limitOf(limit); const k = after(cursor.decode(c), 'at', 'id');
     const rows = db.all<GuardCheckRow>('guard_checks', `${where.join(' AND ')}${k.sql} ORDER BY at DESC, id DESC LIMIT ${n + 1}`, ...params, ...k.params);

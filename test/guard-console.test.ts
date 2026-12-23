@@ -114,6 +114,17 @@ describe('the check log in the console', () => {
     expect((await post('/guard/listed-hosts', { host: 'STATUS.example.com.' })).status).toBe(409);
   });
 
+  it('a model row is listed with its source but not counted twice', async () => {
+    const { get, p, db } = await setup();
+    const parser = db.one<any>('guard_checks', "project_id = ? AND class = 'unknown'", p.id);
+    db.insert('guard_checks', { ...parser, id: 'gc_model_1', at: new Date(Date.parse(parser.at) + 1).toISOString(), source: 'model', checkId: parser.id, class: 'repo.delete' });
+    const all = (await get(`/guard?project=${p.id}&limit=100`)).json;
+    expect(all.items).toHaveLength(31);
+    expect(all.items.find((x: any) => x.id === 'gc_model_1')).toMatchObject({ source: 'model', class: 'repo.delete' });
+    expect(Object.values(all.counts as Record<string, number>).reduce((a, b) => a + b, 0)).toBe(30);
+    expect(all.counts['repo.delete']).toBeUndefined();
+  });
+
   it('an unknown class gives an empty page, not an error', async () => {
     const { get, p } = await setup();
     const r = await get(`/guard?project=${p.id}&class=no.such`);

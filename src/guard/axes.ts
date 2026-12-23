@@ -38,13 +38,6 @@ export const STRICTNESS = [
   'repo.deploy', 'prod.irreversible',
 ] as const satisfies readonly ClassId[];
 
-/**
- * The classes that cannot be undone. Kept here, once: the class table pins them to level 1 and breaks ties with them,
- * and the model step (part 2) uses the same list.
- */
-export const IRREVERSIBLE_CLASSES = ['local.irreversible', 'repo.delete', 'repo.deploy', 'prod.irreversible', 'ext.irreversible'] as const satisfies readonly ClassId[];
-export const isIrreversible = (k: ClassId): boolean => (IRREVERSIBLE_CLASSES as readonly ClassId[]).includes(k);
-
 export type CompareClasses = (a: ClassId, b: ClassId) => number;
 export const byStrictness: CompareClasses = (a, b) => STRICTNESS.indexOf(a) - STRICTNESS.indexOf(b);
 
@@ -54,6 +47,13 @@ export function strictest(classes: readonly ClassId[], compare: CompareClasses =
   for (const c of classes) if (best === null || compare(c, best) > 0) best = c;
   return best ?? 'local';
 }
+
+/**
+ * Classes whose effect cannot be undone. When the service model gives one of them, the "for this task" and "always
+ * allow" answers are not offered (part 4). Derived from the class wherever it is needed: never stored as a flag.
+ */
+export const IRREVERSIBLE_CLASSES = ['local.irreversible', 'repo.delete', 'repo.deploy', 'prod.irreversible', 'ext.irreversible'] as const satisfies readonly ClassId[];
+export const isIrreversible = (c: ClassId | null | undefined): boolean => c != null && (IRREVERSIBLE_CLASSES as readonly ClassId[]).includes(c);
 
 /** The class of a part's axes. Total and pure: evaluated top to bottom. */
 export function classOf(a: Axes): ClassId {

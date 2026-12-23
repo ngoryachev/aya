@@ -57,7 +57,14 @@ export interface GuardEnv {
   compare?: CompareClasses;
 }
 
-export interface Part { text: string; axes: Axes; class: ClassId; why: string }
+/**
+ * The service model's opinion on a part the parser left `unknown`. `class`: what it answered, null when there was no
+ * usable answer; `source`: a fresh answer, the cache, or why there is none (`skipped`: over the limit of texts asked
+ * about per command, not asked); `modelId`: the model that answered.
+ */
+export interface ModelOpinion { class: ClassId | null; source: 'model' | 'cache' | 'timeout' | 'error' | 'off-list' | 'skipped'; modelId: string | null }
+/** `model`: only on a part the parser left `unknown` and the service model was asked about (a model row of the log). */
+export interface Part { text: string; axes: Axes; class: ClassId; why: string; model?: ModelOpinion }
 export interface Verdict { class: ClassId; parts: Part[]; why: string | null }
 
 /** `/tmp` and the process's temporary directory, as given and with symlinks resolved. */
@@ -937,7 +944,7 @@ const PROD_PATH_READ = new Set(['cat', 'ls', 'tail', 'head', 'grep']);
 /** Their options that take the next word as a value. */
 const PROD_READ_VAL: Record<string, Set<string>> = {
   tail: new Set(['-n', '-c', '--lines', '--bytes', '-s', '--sleep-interval', '--pid']), head: new Set(['-n', '-c', '--lines', '--bytes']),
-  grep: new Set(['-e', '--regexp', '-f', '--file', '-m', '--max-count', '-A', '-B', '-C', '--after-context', '--before-context', '--context', '--include', '--exclude', '--exclude-dir', '--label']),
+  grep: new Set(['-e', '--regexp', '-f', '--file', '-m', '--max-count', '-A', '-B', '-C', '--after-context', '--before-context', '--context', '--include', '--exclude', '--exclude-dir', '--label', '-d', '--directories', '-D', '--devices']),
   ls: new Set(['-I', '--ignore', '-w', '--width', '-T', '--tabsize', '--format', '--sort', '--time', '--hide', '--block-size', '--quoting-style', '--time-style', '--indicator-style']),
   cat: new Set(),
 };
@@ -952,21 +959,42 @@ const unitName = (u: string) => u.replace(/\.service$/, '');
  */
 function prodPathsInside(name: string, rest: Arg[], c: Ctx, folders: string[]): { ok: boolean; shown: string } {
   const VAL = PROD_READ_VAL[name]!; const files: Arg[] = []; let pattern = name === 'grep'; let ended = false;
+  // grep -r without a file searches where it stands, as `ls` alone lists it
+  let recursive = false;
+  const seen = (opt: string, value: string | null | undefined) => {
+    if (name !== 'grep') return;
+    if (['-e', '--regexp', '-f', '--file'].includes(opt)) pattern = false;
+    if (['-r', '-R', '--recursive', '--dereference-recursive'].includes(opt) || ((opt === '-d' || opt === '--directories') && value === 'recurse')) recursive = true;
+  };
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i]!;
     if (!ended && isOpt(a)) {
-      const l = a.lit!; const opt = l.startsWith('--') ? l.split('=')[0]! : l.slice(0, 2);
+      const l = a.lit!;
       if (l === '--') { ended = true; continue; }
-      if (name === 'grep' && ['-e', '--regexp', '-f', '--file'].includes(opt)) pattern = false;
-      // a value given in the same word (`-n50`, `--lines=50`) takes nothing more
-      if (VAL.has(opt) && (l.startsWith('--') ? !l.includes('=') : l.length === 2)) i++;
+      if (l.startsWith('--')) {
+        const opt = l.split('=')[0]!; const takes = VAL.has(opt);
+        const value = l.includes('=') ? l.slice(l.indexOf('=') + 1) : takes ? rest[i + 1]?.lit : undefined;
+        if (takes && !l.includes('=')) i++;
+        seen(opt, value);
+        continue;
+      }
+      // a cluster of short options (`-rn`, `-ie PATTERN`, `-n50`): the first that takes a value takes the rest of the word, or the next word
+      for (let k = 1; k < l.length; k++) {
+        const opt = `-${l[k]}`;
+        if (!VAL.has(opt)) { seen(opt, undefined); continue; }
+        const inline = l.slice(k + 1);
+        const value = inline || rest[i + 1]?.lit;
+        if (!inline) i++;
+        seen(opt, value);
+        break;
+      }
       continue;
     }
     if (pattern) { pattern = false; continue; }
     files.push(a);
   }
   const targets: { text: string | null; glob: boolean }[] = files.map((a) => ({ text: pathText(a), glob: a.pattern !== null }));
-  if (!targets.length && name === 'ls') targets.push({ text: '.', glob: false });
+  if (!targets.length && (name === 'ls' || recursive)) targets.push({ text: '.', glob: false });
   const roots = [PROD_LOGS, ...folders];
   const ok = targets.every(({ text, glob }) => {
     if (text === null || text.startsWith('~') || (glob && text.split('/').some(matchesDotDot))) return false;

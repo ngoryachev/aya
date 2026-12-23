@@ -6,6 +6,7 @@ import type { Agent, AgentRun, Checkpoint, Decision, Message, Project, Role, Tas
 import type { OwnerMessage } from './gateway.js';
 import { protectedBranches, type Workspace, type Workspaces } from './workspace.js';
 import { guardMode, type GuardRunCtx } from './guard/hook.js';
+import { dbModelCache, pruneModelCache, sdkClassifier, type ServiceClassifier } from './guard/model.js';
 import { maskValues } from './guard/mask.js';
 import { SYSTEM, type Team } from './team.js';
 import { toolsFor, type ToolCtx, type ToolDef } from './tools.js';
@@ -48,6 +49,10 @@ export interface RuntimeOptions {
   sessionIdleMs?: number; sessionMaxRuns?: number;
   /** Gives the agents working copies of the code. Without it they only read the project's repository where it lies. */
   workspaces?: Workspaces | null;
+  /** The service model of the guard's second opinion: `AYA_SERVICE_MODEL`, `claude-haiku-5-5` by default. */
+  serviceModel?: string;
+  /** Replaces the SDK-backed classifier (tests); null turns the model step off. */
+  guardModel?: ServiceClassifier | null;
 }
 
 /** The agents' working loop: takes queued wakeups, runs a turn per agent, keeps the session for the next turn. */
@@ -62,6 +67,8 @@ export class Runtime {
     this.maxConcurrent = opts.maxConcurrent ?? 3;
     this.maxRunsPerHour = opts.maxRunsPerHour ?? (Number(process.env.AYA_MAX_RUNS_PER_HOUR) || 60);
     team.onWake(() => this.pump());
+    // the versions only change with a new build: answers cached under other ones, and old ones, go at startup
+    try { pruneModelCache(team.db); } catch (e) { console.warn(`[aya] guard model cache not pruned: ${e instanceof Error ? e.message : String(e)}`); }
     if (runner.brief) team.knowledge.think = (system, prompt) => runner.brief!(system, prompt, 300_000);
     if (runner.brief) team.gateway.substitute = (persona, text, decision) => runner.brief!(
       `Ты временно отвечаешь за человека: ${persona.name}, ${persona.title}. Экспертиза: ${persona.expertise}. ${persona.notes}\nТебе пришёл пакет решения. Выбери один вариант. Ответь строго в формате: «Вариант <ключ>. <краткое обоснование>». Ключи вариантов: ${decision.options.map((o) => o.key).join(', ')}.`,
@@ -190,6 +197,13 @@ export class Runtime {
     for (const w of this.waiters.splice(0)) w();
   }
 
+  private sdkGuardModel: ServiceClassifier | null = null;
+  /** The guard's service model, built on first use. */
+  private guardModel(): ServiceClassifier | undefined {
+    if (this.opts.guardModel !== undefined) return this.opts.guardModel ?? undefined;
+    return (this.sdkGuardModel ??= sdkClassifier({ model: this.opts.serviceModel ?? (process.env.AYA_SERVICE_MODEL || 'claude-haiku-5-5') }));
+  }
+
   /**
    * What the guard's shadow gets for a turn with a working copy. The values to mask are taken once per turn: a key
    * changed during the turn is masked from the next one. Without them nothing is logged rather than something unmasked.
@@ -205,6 +219,7 @@ export class Runtime {
         hosts: team.guardHosts.provider(project.id),
         table: { levels: () => team.guardTable.levels(role.name, project.id) },
         record: (row) => { team.guardTable.record(row); },
+        model: this.guardModel(), modelCache: dbModelCache(team.db),
       };
     } catch (e) {
       console.warn(`[aya] guard shadow off for this turn: ${e instanceof Error ? e.message : String(e)}`);

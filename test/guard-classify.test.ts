@@ -247,6 +247,11 @@ describe('classifier: a prod host of the project, by its folders and services', 
       expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('prod.read');
     for (const cmd of ['cat /etc/passwd', 'tail x.log', 'ls', 'cat ~/.bashrc', 'cat /srv/orders/../billing/db.yml', 'cat /srv/ordersX/a', 'grep error /etc/shadow', 'cat /srv/orders/.*/x'])
       expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('unknown');
+    // grep -r without a file searches where it stands, which is not a known folder
+    for (const cmd of ['grep -r password', 'grep -rn password', 'grep -R x', 'grep --recursive x', 'grep -d recurse x', 'grep --directories=recurse x'])
+      expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('unknown');
+    for (const cmd of ['grep -rn password /srv/orders', 'grep -ie error /var/log/syslog', 'grep -c x', 'cd /srv/orders && grep -r password'])
+      expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('prod.read');
     // a known remote cd makes a relative path count
     expect(await cls('ssh 203.0.113.10 "cd /srv/orders && tail -n 20 app.log"')).toBe('prod.read');
     expect(await cls('ssh 203.0.113.10 "cd /tmp && tail app.log"')).toBe('unknown');
