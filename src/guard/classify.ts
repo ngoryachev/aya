@@ -179,9 +179,15 @@ function literal(parts: WordPart[], dq: boolean): { text: string; computed: bool
   return { text, computed: false };
 }
 
+/** An unquoted `{a,b}` or `{a..b}`: bash expands it before the command runs (`{git,push}` is `git push`). Quoted text inside counts. */
+const BRACES = /(^|[^\\$])\{[^{}]*?(,|\.\.)[^{}]*\}/;
+
 function argOf(w: Word): Arg {
   const l = literal(w.parts, false);
-  const glob = w.parts.some((p) => p.type === 'Lit' && /(^|[^\\])[*?[]/.test(p.value)) || w.parts.some((p) => p.type === 'ExtGlob');
+  const glob = w.parts.some((p) => p.type === 'Lit' && /(^|[^\\])([*?]|\[[^\]]*\])/.test(p.value)) || w.parts.some((p) => p.type === 'ExtGlob');
+  // the word as the shell sees it before quotes are removed: unquoted text as written, anything else a placeholder
+  const raw = w.parts.map((p) => (p.type === 'Lit' ? p.value : 'Q')).join('');
+  if (BRACES.test(raw)) { const at = l.text.indexOf('{'); return { lit: null, prefix: at < 0 ? l.text : l.text.slice(0, at), glob, word: w }; }
   return { lit: l.computed ? null : l.text, prefix: l.text, glob, word: w };
 }
 const synthetic = (a: Arg, lit: string): Arg => ({ ...a, lit, prefix: lit });
@@ -254,6 +260,7 @@ async function run(args: Arg[], c: Ctx, text: string): Promise<void> {
     const a = args[i];
     if (!a) { push(c, text, ax('read', 'local', 'reversible'), 'nothing to run'); return; }
     if (a.lit === null) { unknown(c, text, 'the program name is computed at run time'); return; }
+    if (a.glob) { unknown(c, text, 'the program name is a glob, expanded at run time'); return; }
     const name = progName(a.lit);
     if (name === 'command' && (args[i + 1]?.lit === '-v' || args[i + 1]?.lit === '-V')) { push(c, text, ax('read', 'local', 'reversible'), 'command -v looks a program up'); return; }
     const strip = Object.hasOwn(WRAPPERS, name) ? WRAPPERS[name] : undefined;
@@ -549,7 +556,7 @@ async function gitPush(args: Arg[], c: Ctx, text: string, dir: string | null) {
     }
   }
   const remote = repo ?? pos[0]; const refs = repo ? pos : pos.slice(1);
-  if (remote && remote.lit === null) { unknown(c, text, 'the push remote is computed'); return; }
+  if (remote && (remote.lit === null || remote.glob)) { unknown(c, text, 'the push remote is computed'); return; }
   const url = !!remote && isUrl(remote.lit!);
   const place: Place = url ? 'ext.other' : 'repo';
   const out = (action: Action, rev: Reversibility, scope: 'one' | 'bulk', why: string) => push(c, text, ax(url && (action === 'write' || action === 'deploy') ? 'send' : action, place, rev, scope), url ? `${why} (to a URL)` : why);
@@ -559,7 +566,7 @@ async function gitPush(args: Arg[], c: Ctx, text: string, dir: string | null) {
   if (o.mirror || o.prune) { out('delete', 'irreversible', 'bulk', `git push --${o.mirror ? 'mirror' : 'prune'} deletes remote branches that are not here`); return; }
   if (o.all) { out('deploy', 'reversible', 'bulk', 'git push --all pushes every branch, protected ones included'); return; }
   if (o.tags) { out('write', 'reversible', 'bulk', 'git push --tags pushes every tag'); return; }
-  if (refs.some((r) => r.lit === null)) { unknown(c, text, 'a refspec of the push is computed'); return; }
+  if (refs.some((r) => r.lit === null || r.glob)) { unknown(c, text, 'a refspec of the push is computed'); return; }
   if (c.appended) { unknown(c, text, 'xargs appends the push destination'); return; }
   const prot = c.env.protectedBranches;
   const dests = refs.map((r) => destOf(r.lit!));
@@ -600,7 +607,7 @@ function gh(rest: Arg[], c: Ctx, text: string) {
   }
   const [g, v] = pos;
   if (!g) { push(c, text, ax('read', 'local', 'reversible'), 'gh without a command'); return; }
-  if (g.lit === null || (v && v.lit === null && g.lit !== 'api')) { unknown(c, text, 'the gh command is computed'); return; }
+  if (g.lit === null || g.glob || (v && (v.lit === null || v.glob) && g.lit !== 'api')) { unknown(c, text, 'the gh command is computed'); return; }
   if (g.lit === 'api') return ghApi(rest.slice(rest.indexOf(g) + 1), c, text);
   if (g.lit === 'search') { push(c, text, ax('read', 'repo', 'reversible'), 'gh search reads'); return; }
   const key = `${g.lit} ${v?.lit ?? ''}`;

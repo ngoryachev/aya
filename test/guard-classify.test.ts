@@ -145,6 +145,19 @@ describe('classifier: more cases', () => {
     expect(v.why).toMatch(/example\.org/);
   });
 
+  it('brace expansion and a glob in the program name are computed; plain braces and [ are not', async () => {
+    expect(await cls('{gh,pr,merge,5}')).toBe('unknown');
+    expect(await cls('rm -rf /tmp/{x,../../etc}')).toBe('unknown');
+    expect(await cls('/usr/bin/gi[t] status')).toBe('unknown');
+    expect(await cls('/usr/bin/gi? status')).toBe('unknown');
+    expect(await cls('[ -f x ] && echo yes')).toBe('local');
+    expect(await cls('git show HEAD@{1}')).toBe('local');
+    expect(await cls("echo '{a,b}' \\{c,d\\}")).toBe('local');
+    expect(await cls('find /tmp/demo -name x -exec rm {} +')).toBe('local');
+    expect(await cls('rm -rf /tmp/demo/x-[ab]')).toBe('local');
+    expect(await cls('rm -rf /tmp/demo-[ab]')).toBe('local.irreversible');
+  });
+
   it('a custom comparator decides which part is the strictest', async () => {
     const reverse = (x: ClassId, y: ClassId) => byStrictness(y, x);
     expect(await cls('npm test; git push origin main', { compare: reverse })).toBe('local');
