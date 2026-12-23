@@ -256,7 +256,7 @@ describe('classifier: a prod host of the project, by its folders and services', 
     expect(await cls('ssh 203.0.113.10 "cd /srv/orders && tail -n 20 app.log"')).toBe('prod.read');
     expect(await cls('ssh 203.0.113.10 "cd /tmp && tail app.log"')).toBe('unknown');
     // reads without paths stay prod.read
-    for (const cmd of ['uptime', 'df -h', 'free -m', 'ps aux', 'journalctl -u orders-api -n 50', 'journalctl -b -n 20 -u orders-api', 'journalctl -n50 -b', 'journalctl --unit=orders-api --lines=50 --no-pager', 'grep --fil=/srv/orders/p /var/log/syslog', 'grep --exclude=old.log -r x /var/log', 'docker ps']) expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('prod.read');
+    for (const cmd of ['uptime', 'df -h', 'free -m', 'ps aux', 'journalctl -u orders-api -n 50', 'journalctl -b -n 20 -u orders-api', 'journalctl -n50 -b', 'journalctl --unit=orders-api --lines=50 --no-pager', 'grep --file=/srv/orders/p /var/log/syslog', 'grep --ignore-c --line-num x /var/log/syslog', 'grep --recursiv x /var/log', 'grep --exclude=old.log -r x /var/log', 'docker ps']) expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('prod.read');
     // the why says what lay outside
     expect((await classify('ssh 203.0.113.10 "cat /etc/passwd"', env())).why).toMatch(/outside \/var\/log and the project folders: \/etc\/passwd/);
   });
@@ -287,9 +287,11 @@ describe('classifier: a prod host of the project, by its folders and services', 
       'journalctl --rotate', 'journalctl --flush', 'journalctl --cursor-file=/etc/x -n 1', 'journalctl --cursor-file /var/log/c',
       // getopt_long prefixes: an abbreviation is not taken for a read
       'journalctl --cursor-f=/etc/x -n 1', 'journalctl --rot', 'journalctl --fil=/root/x.journal', 'journalctl --root=/', 'journalctl --image=/root/disk.img',
-      'grep --fil=/etc/shadow x /var/log/syslog', 'grep --exclude-fr /etc/shadow x /var/log/syslog'])
+      'grep --fil=/etc/shadow x /var/log/syslog', 'grep --exclude-fr /etc/shadow x /var/log/syslog',
+      'grep --regex=root /etc/shadow', 'grep --recursiv x', 'grep --dir=recurse x', 'grep --deref x', 'grep --no-such x /var/log/syslog', 'grep --e x /var/log/syslog',
+      'journalctl -i /root/x.journal'])
       expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('unknown');
-    for (const cmd of ['cat < /var/log/syslog', 'grep x < /srv/orders/app.log', 'grep -f /srv/orders/patterns /var/log/syslog', 'journalctl -u orders-api -n 50', 'journalctl -b -n 20 -u orders-api', 'journalctl -n50 -b', 'journalctl --unit=orders-api --lines=50 --no-pager', 'grep --fil=/srv/orders/p /var/log/syslog', 'grep --exclude=old.log -r x /var/log', 'journalctl --file /var/log/journal/x.journal', 'cd /srv/orders && tail < app.log'])
+    for (const cmd of ['cat < /var/log/syslog', 'grep x < /srv/orders/app.log', 'grep -f /srv/orders/patterns /var/log/syslog', 'journalctl -u orders-api -n 50', 'journalctl -b -n 20 -u orders-api', 'journalctl -n50 -b', 'journalctl --unit=orders-api --lines=50 --no-pager', 'grep --file=/srv/orders/p /var/log/syslog', 'grep --exclude=old.log -r x /var/log', 'journalctl --file /var/log/journal/x.journal', 'cd /srv/orders && tail < app.log'])
       expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('prod.read');
     // deleting archived journals cannot be undone
     for (const cmd of ['journalctl --vacuum-time=1s', 'journalctl --vacuum-size 10M'])

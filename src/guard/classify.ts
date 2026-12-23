@@ -951,19 +951,25 @@ const positional = (args: Arg[]) => { const out: (string | null)[] = []; for (le
 
 /** Remote reads that name paths: on a prod host each path must lie under `/var/log` or a folder of the project. */
 const PROD_PATH_READ = new Set(['cat', 'ls', 'tail', 'head', 'grep', 'journalctl']);
+/** The long options of GNU grep, by their full names: an abbreviation is resolved against them. */
+const GREP_LONG = ['--extended-regexp', '--fixed-strings', '--basic-regexp', '--perl-regexp', '--regexp', '--file', '--ignore-case', '--no-ignore-case', '--word-regexp',
+  '--line-regexp', '--null-data', '--no-messages', '--invert-match', '--version', '--help', '--max-count', '--byte-offset', '--line-number', '--line-buffered', '--with-filename',
+  '--no-filename', '--label', '--only-matching', '--quiet', '--silent', '--binary-files', '--text', '--directories', '--devices', '--recursive', '--dereference-recursive',
+  '--include', '--exclude', '--exclude-from', '--exclude-dir', '--files-without-match', '--files-with-matches', '--count', '--initial-tab', '--null', '--before-context',
+  '--after-context', '--context', '--color', '--colour', '--binary', '--group-separator', '--no-group-separator'];
 /** The long options of journalctl that only read the journal, by their full names. */
 const JOURNAL_READ_LONG = new Set(['--unit', '--user-unit', '--lines', '--boot', '--priority', '--since', '--until', '--output', '--identifier', '--follow', '--no-pager', '--reverse',
   '--no-hostname', '--utc', '--all', '--quiet', '--catalog', '--pager-end', '--grep', '--case-sensitive', '--facility', '--list-boots', '--disk-usage', '--output-fields', '--no-full',
   '--full', '--system', '--user', '--dmesg', '--merge', '--show-cursor', '--after-cursor', '--cursor', '--file', '--directory', '--header', '--field', '--fields', '--verify',
   '--list-catalog', '--no-tail', '--help', '--version']);
 /** Options whose value is a file the program reads: it must lie in the allowed folders too. */
-const PROD_FILE_OPTS: Record<string, string[]> = { grep: ['-f', '--file', '--exclude-from', '--include-from'], journalctl: ['--file', '-D', '--directory'] };
+const PROD_FILE_OPTS: Record<string, string[]> = { grep: ['-f', '--file', '--exclude-from', '--include-from'], journalctl: ['--file', '-i', '-D', '--directory'] };
 /** Their options that take the next word as a value. */
 const PROD_READ_VAL: Record<string, Set<string>> = {
   tail: new Set(['-n', '-c', '--lines', '--bytes', '-s', '--sleep-interval', '--pid']), head: new Set(['-n', '-c', '--lines', '--bytes']),
   grep: new Set(['-e', '--regexp', '-f', '--file', '-m', '--max-count', '-A', '-B', '-C', '--after-context', '--before-context', '--context', '--include', '--exclude', '--exclude-dir', '--label', '-d', '--directories', '-D', '--devices', '--exclude-from', '--include-from']),
   // not -n/--lines or -b/--boot: their value is optional, so the next word may be another option (`-b --file X`)
-  journalctl: new Set(['--file', '-D', '--directory', '-u', '--unit', '-p', '--priority', '-S', '--since', '-U', '--until', '-o', '--output', '-t', '--identifier']),
+  journalctl: new Set(['--file', '-i', '-D', '--directory', '-u', '--unit', '-p', '--priority', '-S', '--since', '-U', '--until', '-o', '--output', '-t', '--identifier']),
   ls: new Set(['-I', '--ignore', '-w', '--width', '-T', '--tabsize', '--format', '--sort', '--time', '--hide', '--block-size', '--quoting-style', '--time-style', '--indicator-style']),
   cat: new Set(),
 };
@@ -979,7 +985,7 @@ const unitName = (u: string) => u.replace(/\.service$/, '');
 function prodPathsInside(name: string, rest: Arg[], c: Ctx, folders: string[]): { ok: boolean; shown: string } {
   const VAL = PROD_READ_VAL[name]!; const files: Arg[] = []; let pattern = name === 'grep'; let ended = false;
   // grep -r without a file searches where it stands, as `ls` alone lists it
-  let recursive = false;
+  let recursive = false; let unknownOpt = false;
   // files named by options (`grep -f FILE`, `journalctl --file FILE`): read too
   const optFiles: { text: string | null; glob: boolean }[] = [];
   const seen = (opt: string, value: string | null | undefined) => {
@@ -995,8 +1001,13 @@ function prodPathsInside(name: string, rest: Arg[], c: Ctx, folders: string[]): 
       if (l === '--') { ended = true; continue; }
       if (l.startsWith('--')) {
         let opt = l.split('=')[0]!;
-        // getopt_long takes an unambiguous prefix: `--fil=X` is `--file=X`; an exact name wins (`--exclude` is not `--exclude-from`)
-        if (!VAL.has(opt) && opt.length > 3) opt = PROD_FILE_OPTS[name]?.find((f) => f.startsWith('--') && f.startsWith(opt)) ?? opt;
+        // GNU grep takes any unambiguous prefix of a long option (`--regex=X` is `--regexp=X`, `--recursiv` is
+        // `--recursive`): an exact name wins, a unique prefix is that option, anything else is not known, so not a read
+        if (name === 'grep' && !GREP_LONG.includes(opt)) {
+          const full = GREP_LONG.filter((f) => f.startsWith(opt));
+          if (full.length !== 1) { unknownOpt = true; continue; }
+          opt = full[0]!;
+        }
         const takes = VAL.has(opt);
         const value = l.includes('=') ? l.slice(l.indexOf('=') + 1) : takes ? rest[i + 1]?.lit : undefined;
         if (takes && !l.includes('=')) i++;
@@ -1023,7 +1034,7 @@ function prodPathsInside(name: string, rest: Arg[], c: Ctx, folders: string[]): 
   if (!targets.length && (name === 'ls' || recursive)) targets.push({ text: '.', glob: false });
   targets.push(...optFiles);
   const ok = targets.every(({ text, glob }) => prodPathOk(text, glob, c, folders));
-  return { ok, shown: targets.map((t) => t.text ?? '(computed)').join(' ') };
+  return { ok: ok && !unknownOpt, shown: targets.map((t) => t.text ?? '(computed)').join(' ') };
 }
 
 /** Whether a path read on a prod host lies under `/var/log` or a project folder (see `prodPathsInside`). */
