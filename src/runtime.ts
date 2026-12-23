@@ -5,13 +5,14 @@ import { newId, now } from './db.js';
 import type { Agent, AgentRun, Checkpoint, Decision, Message, Project, Role, Task, Wakeup } from './types.js';
 import type { OwnerMessage } from './gateway.js';
 import { protectedBranches, type Workspace, type Workspaces } from './workspace.js';
-import { guardMode, type GuardRunCtx } from './guard/hook.js';
-import { dbModelCache, pruneModelCache, sdkClassifier, type ServiceClassifier } from './guard/model.js';
-import { EMPTY_HOSTS } from './guard/classify.js';
+import { finalVerdict, guardMode, type GuardRunCtx } from './guard/hook.js';
+import { dbModelCache, pruneModelCache, sdkClassifier, sdkExplainer, type Explainer, type ServiceClassifier } from './guard/model.js';
+import type { GuardCardRow } from './guard/cards.js';
 import { maskValues } from './guard/mask.js';
 import { SYSTEM, type Team } from './team.js';
 import { toolsFor, type ToolCtx, type ToolDef } from './tools.js';
 import { spentByProject } from './archive.js';
+import { wrapExternal } from './hand.js';
 
 export interface RunSpec {
   agent: Agent; role: Role; project: Project; systemPrompt: string; prompt: string; resume: string | null;
@@ -25,6 +26,8 @@ export interface RunSpec {
   onAction?: (tool: string, what: string) => void;
   /** With a working copy: what the guard's shadow needs to classify and log the agent's shell commands. */
   guard?: GuardRunCtx;
+  /** With a working copy in `guard=table`, when the guard's context could not be built: every Bash call is denied. */
+  guardFailed?: boolean;
 }
 /** Tokens of a turn's main loop as the SDK reports them; a field it did not send is null. */
 export interface TurnUsage { input: number | null; output: number | null; cacheCreation: number | null; cacheRead: number | null }
@@ -54,6 +57,8 @@ export interface RuntimeOptions {
   serviceModel?: string;
   /** Replaces the SDK-backed classifier (tests); null turns the model step off. */
   guardModel?: ServiceClassifier | null;
+  /** Replaces the SDK-backed explainer of the guard's cards (tests); null: no "Explain". */
+  guardExplainer?: Explainer | null;
 }
 
 /** The agents' working loop: takes queued wakeups, runs a turn per agent, keeps the session for the next turn. */
@@ -70,6 +75,9 @@ export class Runtime {
     team.onWake(() => this.pump());
     // the versions only change with a new build: answers cached under other ones, and old ones, go at startup
     try { pruneModelCache(team.db); } catch (e) { console.warn(`[aya] guard model cache not pruned: ${e instanceof Error ? e.message : String(e)}`); }
+    // the card's "Explain": the same service model, built lazily (no call until the owner presses it)
+    if (opts.guardExplainer !== undefined) team.guardCards.explainer = opts.guardExplainer;
+    else team.guardCards.explainer ??= sdkExplainer({ model: opts.serviceModel ?? (process.env.AYA_SERVICE_MODEL || 'claude-haiku-5-5') });
     if (runner.brief) team.knowledge.think = (system, prompt) => runner.brief!(system, prompt, 300_000);
     if (runner.brief) team.gateway.substitute = (persona, text, decision) => runner.brief!(
       `Ты временно отвечаешь за человека: ${persona.name}, ${persona.title}. Экспертиза: ${persona.expertise}. ${persona.notes}\nТебе пришёл пакет решения. Выбери один вариант. Ответь строго в формате: «Вариант <ключ>. <краткое обоснование>». Ключи вариантов: ${decision.options.map((o) => o.key).join(', ')}.`,
@@ -169,7 +177,7 @@ export class Runtime {
       resume, tools: toolsFor(role.name, role.tools), ctx: { team, agent }, cwd: workspace?.path ?? (project.repoPath && fs.existsSync(project.repoPath) ? project.repoPath : process.cwd()),
       model: agent.model ?? role.model ?? this.opts.defaultModel ?? null, signal: abort.signal, wakeups, workspace,
       onAction: (tool, what) => team.emit({ type: 'agent.action', projectId: project.id, actor: { kind: 'agent', id: agent.id }, summary: `${agent.alias} ${tool === 'Bash' ? '$' : `${tool}:`} ${what.replace(/\s+/g, ' ').slice(0, 300)}`, payload: { runId: run.id, tool, what: what.slice(0, 4000) } }),
-      ...(workspace ? { guard: this.guardCtx(agent, role, project, wakeups, workspace) } : {}),
+      ...(workspace ? this.guardSpec(agent, role, project, wakeups, workspace) : {}),
     };
     let result: RunResult;
     try {
@@ -208,6 +216,18 @@ export class Runtime {
   }
 
   /**
+   * The guard of a turn with a working copy: its context, or, when that cannot be built in `table`, the mark that
+   * denies every Bash call of the turn (fail closed). In `current` a missing context only loses the log.
+   */
+  private guardSpec(agent: Agent, role: Role, project: Project, wakeups: Wakeup[], workspace: Workspace): Pick<RunSpec, 'guard' | 'guardFailed'> {
+    const guard = this.guardCtx(agent, role, project, wakeups, workspace);
+    if (guard) return { guard };
+    let table = false;
+    try { table = guardMode(this.team.db) === 'table'; } catch { table = true; }
+    return table ? { guardFailed: true } : {};
+  }
+
+  /**
    * What the guard's shadow gets for a turn with a working copy. The values to mask are taken once per turn: a key
    * changed during the turn is masked from the next one. Without them nothing is logged rather than something unmasked.
    */
@@ -218,9 +238,16 @@ export class Runtime {
       return {
         agentId: agent.id, role: role.name, projectId: project.id, taskId,
         protectedBranches: protectedBranches(...team.repos(project).map((r) => r.baseBranch)),
-        cwd: workspace.path, secrets: maskValues({ wsEnv: workspace.env, team }), mode: guardMode(team.db), hosts: EMPTY_HOSTS,
-        record: (row) => { team.db.insert('guard_checks', row); },
+        cwd: workspace.path, secrets: maskValues({ wsEnv: workspace.env, team }), mode: guardMode(team.db),
+        hosts: team.guardHosts.provider(project.id),
+        table: { levels: () => team.guardTable.levels(role.name, project.id) },
+        record: (row) => { team.guardTable.record(row); },
         model: this.guardModel(), modelCache: dbModelCache(team.db),
+        // the decision in `table`: the class table and the owner's grants, and the card for a stopped command
+        decideDeps: { table: team.guardTable, grants: team.guardGrants }, ownerAsk: team.ownerAsks.shell,
+        tx: (fn) => team.db.tx(fn), setDecision: (id, value) => { team.guardTable.setDecision(id, value); },
+        final: (id) => finalVerdict(team.db, id),
+        repo: team.repos(project).map((r) => r.name).join(', ') || null,
       };
     } catch (e) {
       console.warn(`[aya] guard shadow off for this turn: ${e instanceof Error ? e.message : String(e)}`);
@@ -262,6 +289,8 @@ export class Runtime {
       `# Кто ты\n\nТы ${agent.alias}, ${role.title} в команде проекта «${project.name}». Подчиняешься: ${boss}.\n\n${role.responsibilities}`,
       rolePrompt,
       this.opts.workspaces && project.repoPath ? readPrompt(role.name === 'developer' ? 'code-write.md' : 'code-read.md') : '',
+      // the guard stops shell commands only in `table`, and only where the agent has a shell
+      this.opts.workspaces && project.repoPath && guardMode(team.db) === 'table' ? readPrompt('guard-table.md') : '',
       [`# Проект\n\nЦель: ${project.goal || 'не задана'}`,
         ...(repos.length > 1 && this.opts.workspaces
           ? [`Репозитории проекта. У тебя своя рабочая копия каждого, они лежат в подкаталогах текущего каталога:\n${repos.map((r) => `- \`${r.name}/\` — ветка проекта: ${r.baseBranch ?? 'основная ветка репозитория'}`).join('\n')}\nРабота в репозитории начинается от его ветки проекта и сливается в неё. Задача в коде относится к одному репозиторию: называй его по имени (repo) в executor_start и task_submit.`]
@@ -335,8 +364,14 @@ export class Runtime {
         return `${per.name} — внешний исполнитель: переданную задачу делает сам, целиком. С прошлого раза от исполнителя пришло сообщений: ${ms.length}, после последнего тишина уже ${mins} мин. Ниже они все, это журнал работы.${last?.taskId ? ` Задача: ${last.taskId}.` : ''}\n\nЗакончена ли работа, суди не по его словам, а по трекеру и PR: тикет переведён, PR открыт или влит. Тогда обнови статус задачи и доску цели. Переданное исполнителю сам не делай и команде не поручай. Если в журнале вопрос к тебе или работа застряла, ответь (message_send, reply_to ${last?.id ?? ''}): сообщение уйдёт после одобрения владельца. Если работа просто идёт дальше, ничего не пиши. Этот журнал в следующих ходах у тебя не останется: что важно для задачи (результаты, найденное, что осталось), запиши в задачу (task_update) или в память. Перечитать переписку целиком можно через correspondence.\n\n${external(per.name, log)}`;
       }
       case 'message_rejected': { const m = team.db.get<Message>('messages', p.messageId)!; if (m.kind === 'read' && m.action?.type === 'watch') { const s = team.db.get<{ id: string; title: string }>('schedules', m.action.scheduleId); return `Владелец не разрешил постоянное чтение Slack для наблюдения${s ? ` «${s.title}» (${s.id})` : ''}. Причина: ${m.rejectReason}\n\nНаблюдение выключено. Измени его источники (routine_watch, с пустым списком оно станет обычным делом) или отключи его (routine_off).\n\nЗапрос был:\n${m.draftText}`; }
+        if (m.kind === 'outside_call' && m.action?.type === 'outside_call') return `Владелец не одобрил твой вызов коннектора ${m.action.server} / ${m.action.tool}. Причина: ${m.rejectReason}\n\nВызов был:\n${m.draftText}\n\nНе повторяй его так же: учти причину или обойдись без него.`;
         if (m.kind === 'read') return `Твой запрос на чтение не выполнен. Причина: ${m.rejectReason}\n\nЗапрос был:\n${m.draftText}`; return `Владелец отклонил твоё сообщение. Причина: ${m.rejectReason}\n\nТвой текст был:\n${m.draftText}\n\nЕсли сообщение всё ещё нужно, перепиши его с учётом причины.`; }
       case 'read_result': { const m = team.db.get<Message>('messages', p.messageId)!; const req = team.db.get<Message>('messages', p.requestId)!; return `Владелец одобрил твой запрос на чтение${m.taskId ? ` (задача ${m.taskId})` : ''}: «${req.finalText ?? req.draftText}».\n\n${external('Slack', team.gateway.readText(m.id))}`; }
+      case 'outside_result': {
+        const m = team.db.get<Message>('messages', p.messageId)!; const req = team.db.get<Message>('messages', p.requestId)!;
+        const a = req.action?.type === 'outside_call' ? req.action : null; const source = a ? `${a.server}/${a.tool}` : 'коннектор';
+        return `Владелец одобрил твой вызов коннектора ${source}${m.taskId ? ` (задача ${m.taskId})` : ''}${a ? `: «${a.why}»` : ''}. Рука выполнила его ровно с теми параметрами. Результат:\n\n${wrapExternal(source, team.gateway.readText(m.id))}`;
+      }
       case 'schedule': return `Поручение по расписанию «${p.title}»:\n\n${p.text}`;
       case 'watch': {
         // the watcher's code has already looked: the agent is told what changed, or that the look itself keeps failing
@@ -373,6 +408,17 @@ export class Runtime {
       case 'tasks_to_land': { const ts = team.tasks(agent.projectId).filter((t) => team.landable(t)); const into = team.integrationBranches(agent.projectId); return `Владелец делегировал тебе слияние. ${into.length ? `Задачи в статусе verify из списка идут в интеграционную ветку (${into.join(', ')}): одобрения ревьюера и приёмки тестировщиков для них не нужно, работу проверят целиком позже. Прочитай диф и результаты проверок сам, замечания верни на доработку, остальное слей. ` : ''}${team.project(agent.projectId).reviewedBranches ? `В ветки ${team.project(agent.projectId).reviewedBranches} задачи в статусе verify сливают сразу после одобрения PR ревьюером, тестировщики проверяют их там позже; без одобрения слияние не пройдёт. ` : ''}${team.project(agent.projectId).acceptance === 'executor' ? 'Задачи прошли проверку исполнителя, живых тестировщиков в проекте нет. Перед слиянием посмотри PR сам: диф, тесты, замечания ревью. Затем слей' : 'Тестировщики приняли задачи, их нужно слить'} (task_land), снизу вверх по стопке:\n${ts.map((t) => `- ${t.id}: «${t.title}»${t.baseTaskId ? ` (начата от ${t.baseTaskId})` : ''}${t.prUrl ? ` PR: ${t.prUrl}` : ''}`).join('\n') || '(уже слиты)'}\n\nЕсли слияние не проходит (конфликт, красные проверки), не обходи это: сообщи владельцу через decision_propose.`; }
       case 'task_stalled': { const t = team.task(p.taskId); return `Твоя задача ${t.id} «${t.title}» открыта, готова к работе и давно стоит без движения. Посмотри её текущее состояние (task_get): описание могло измениться, по ней могли принять решения. Продолжи с того места, где остановилась работа: входной контроль, затем исполнитель. Если что-то мешает, оформи это решением или сообщи техлиду.`; }
       case 'owner_note': return `Сообщение от владельца${p.taskId ? ` по задаче ${p.taskId}` : ''}:\n\n${p.text}`;
+      case 'guard_card': {
+        const c = team.db.get<GuardCardRow>('guard_cards', String(p.cardId));
+        if (!c) return `Карточка остановленной команды ${p.cardId} не найдена.`;
+        const cmd = `\n\n${c.command}\n\n`;
+        // the card keeps the masked text: a copy of it with *** would pass the hash and run broken
+        const masked = c.command.includes('***') ? 'Значения, показанные здесь как ***, скрыты только в этом сообщении: повтори свою исходную команду из этой сессии, а не этот текст. ' : '';
+        if (c.status === 'rejected') return `Владелец отклонил команду (карточка №${c.id}):${cmd}Комментарий владельца: ${c.comment ?? 'без комментария'}\n\nНе выполняй эту команду и не обходи запрет другими командами. Продолжай с учётом комментария; если без неё работа не имеет смысла, скажи об этом (заметкой в задаче или PM).`;
+        if (c.status === 'task') return `Владелец одобрил (карточка №${c.id}): команды класса ${c.class} разрешены тебе до закрытия задачи ${c.taskId}. Повтори команду:${cmd}${masked}Потом продолжай работу.`;
+        return `Владелец одобрил команду (карточка №${c.id})${c.status === 'always' ? `, класс ${c.class} теперь разрешён всегда` : ''}. Повтори её ровно так же, она пройдёт один раз:${cmd}${masked}${c.comment ? `Комментарий владельца: ${c.comment}\n\n` : ''}Потом продолжай работу.`;
+      }
+      case 'guard_digest': return `Сводка связиста по проекту за день (${p.day}):\n\n${p.text}\n\nЭто для сведения. Если в ней есть то, о чём владельцу стоит знать (одна и та же команда раз за разом останавливается, много команд неизвестного класса), коротко скажи ему (owner_report). Иначе ничего не делай.`;
       default: return `${w.reason}: ${JSON.stringify(p)}`;
     }
   }
@@ -386,12 +432,12 @@ function waitingTo(team: Team, agentId: string, personaId: string): string {
   return `\n\nТвои сообщения этому человеку ещё ждут одобрения владельца:\n${rows.map((r) => `- ${r.id}: ${r.draftText.replace(/\s+/g, ' ').slice(0, 200)}`).join('\n')}\nЕсли ответ сделал какое-то из них ненужным, сними его (message_withdraw).`;
 }
 
-const ACTIVE_TOOLS = ['owner_report', 'message_send', 'thread_reply', 'slack_react', 'agent_message', 'memory_append', 'task_create', 'task_update', 'decision_propose', 'tracker_update', 'tracker_create', 'review_mark', 'review_request', 'escalate', 'package_result', 'task_accept'];
+const ACTIVE_TOOLS = ['owner_report', 'message_send', 'thread_reply', 'slack_react', 'outside_call', 'agent_message', 'memory_append', 'task_create', 'task_update', 'decision_propose', 'tracker_update', 'tracker_create', 'review_mark', 'review_request', 'escalate', 'package_result', 'task_accept'];
 
 export const REASON_TITLES: Record<string, string> = {
   goal_changed: 'изменения по цели',
   project_started: 'старт проекта', external_issue: 'задача из трекера', tasks_to_assign: 'назначение задач', task_assigned: 'новая задача', task_blocked: 'задача заблокирована',
   tasks_to_package: 'сбор пакета', dependents_review: 'пересмотр зависимых задач', decision_to_decide: 'принять решение', decision_send_package: 'пакет решения эксперту',
-  decision_resolved: 'решение принято', decision_cancelled: 'вопрос снят владельцем', decision_postponed: 'решение отложено владельцем', decision_overridden: 'решение изменено владельцем', message_reply: 'ответ эксперта', handoff_pause: 'внешний исполнитель затих', message_rejected: 'сообщение отклонено', read_result: 'прочитанное в Slack', owner_slack: 'владельцу написали в Slack', schedule: 'по расписанию', watch: 'наблюдение: изменилось',
-  agent_message: 'сообщение от коллеги', base_changed: 'базовая ветка изменилась', task_stalled: 'задача стоит без движения', tasks_to_land: 'слияние принятых задач', gap_closed: 'эскалация закрыта', assistant_note: 'ответ ассистента', task_done: 'задача закончена', executor_updated: 'исполнитель обновлён', quota_released: 'квота снова доступна', tasks_to_test: 'приёмка работы', acceptance_failed: 'работу вернули', message_sent: 'сообщение ушло', contact_approved: 'контакт утверждён', decision_made: 'решение в проекте', owner_change: 'правка владельца', agent_failed: 'сбой у коллеги', task_merged: 'задача слита', checkpoint: 'чекпоинт исполнителя', executor_finished: 'исполнитель закончил', executor_failed: 'исполнитель не справился', owner_note: 'сообщение владельца',
+  decision_resolved: 'решение принято', decision_cancelled: 'вопрос снят владельцем', decision_postponed: 'решение отложено владельцем', decision_overridden: 'решение изменено владельцем', message_reply: 'ответ эксперта', handoff_pause: 'внешний исполнитель затих', message_rejected: 'сообщение отклонено', read_result: 'прочитанное в Slack', outside_result: 'вызов коннектора выполнен', owner_slack: 'владельцу написали в Slack', schedule: 'по расписанию', watch: 'наблюдение: изменилось',
+  agent_message: 'сообщение от коллеги', base_changed: 'базовая ветка изменилась', task_stalled: 'задача стоит без движения', tasks_to_land: 'слияние принятых задач', gap_closed: 'эскалация закрыта', assistant_note: 'ответ ассистента', task_done: 'задача закончена', executor_updated: 'исполнитель обновлён', quota_released: 'квота снова доступна', tasks_to_test: 'приёмка работы', acceptance_failed: 'работу вернули', message_sent: 'сообщение ушло', contact_approved: 'контакт утверждён', decision_made: 'решение в проекте', owner_change: 'правка владельца', agent_failed: 'сбой у коллеги', task_merged: 'задача слита', checkpoint: 'чекпоинт исполнителя', guard_card: 'решение по остановленной команде', guard_digest: 'сводка связиста', executor_finished: 'исполнитель закончил', executor_failed: 'исполнитель не справился', owner_note: 'сообщение владельца',
 };

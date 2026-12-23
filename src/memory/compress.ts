@@ -123,9 +123,10 @@ export class MemoryCompressor {
     try {
       for (const [scope, id] of this.sections()) {
         if (this.stopped || this.db.setting('quota.hold')) break;
-        const why = this.due(scope, id); if (!why) continue;
         const key = `${scope}:${id}`;
-        if (this.working(scope, id)) {
+        const why = this.due(scope, id); if (!why) { this.deferredSince.delete(key); continue; }
+        if (!this.working(scope, id)) this.deferredSince.delete(key);
+        else {
           const since = this.deferredSince.get(key) ?? this.clock();
           this.deferredSince.set(key, since);
           // the result only changes the system prompt of new sessions, applied in one go: waiting has a limit
@@ -149,6 +150,7 @@ export class MemoryCompressor {
     this.store.owner(scope, id);
     const why = this.blocked(scope, id, { now: true });
     if (why) throw new TeamError(why, 409);
+    this.deferredSince.delete(`${scope}:${id}`);
     const r = await this.run(scope, id, { trigger: 'now' });
     if (r.status === 'proposed') this.tellReview([this.store.name(scope, id)]);
     return r;
@@ -234,8 +236,10 @@ export class MemoryCompressor {
     const model = s.compressModel || this.opts.defaultModel || null;
     const norm = (t: string) => t.replace(/\s+/g, ' ').trim().toLowerCase();
     const ruleTexts = new Set(store.rules(scope, id, ['proposed', 'approved']).map((r) => norm(r.text)));
-    const removedRuleTexts = new Set(store.rules(scope, id, ['removed']).map((r) => norm(r.text)));
-    const ctx = () => ({ input, current: base?.snapshot.topics ?? [], consumedBase: base?.consumed ?? {}, entryTexts: new Map([...store.section(scope, id).withdrawn.map((w) => [w.hash, w.text] as const), ...entries(store.journal(scope, id)).map((e) => [e.hash, e.text] as const)]), journalHashes: new Set(entries(store.journal(scope, id)).map((e) => e.hash)), ruleTexts, removedRuleTexts, now: this.iso() });
+    const removedRules = store.rules(scope, id, ['removed']);
+    const removedRuleTexts = new Set(removedRules.map((r) => norm(r.text)));
+    const declinedConflicts = removedRules.filter((r) => r.replaces).map((r) => ({ ruleId: r.replaces!, sourceHash: r.sourceHash, text: r.text }));
+    const ctx = () => ({ input, current: base?.snapshot.topics ?? [], consumedBase: base?.consumed ?? {}, entryTexts: new Map([...store.section(scope, id).withdrawn.map((w) => [w.hash, w.text] as const), ...entries(store.journal(scope, id)).map((e) => [e.hash, e.text] as const)]), journalHashes: new Set(entries(store.journal(scope, id)).map((e) => e.hash)), ruleTexts, removedRuleTexts, declinedConflicts, now: this.iso() });
     const system = this.system();
     let cost = 0; const notes: string[] = [];
 
@@ -262,6 +266,10 @@ export class MemoryCompressor {
     const sec = store.section(scope, id);
     const baseNow = o.base !== undefined ? store.version(base?.id)?.status : sec.liveVersionId === (base?.id ?? null) ? 'ok' : 'moved';
     if (baseNow === 'moved' || baseNow === 'superseded' || baseNow === 'rejected') return this.reject(scope, id, base, model, cost, 'stale', 'основа прохода сменилась, пока он шёл', notes);
+    // the owner changed the base in place while the pass ran (a pin, an answer to a dispute, a rule taken away, which
+    // puts its entry back in the tail): the result was computed without it, and would drop it
+    const fresh = base ? store.version(base.id) : null;
+    if (base && fresh && (JSON.stringify(fresh.snapshot) !== JSON.stringify(base.snapshot) || JSON.stringify(fresh.consumed) !== JSON.stringify(base.consumed))) return this.reject(scope, id, base, model, cost, 'stale', 'владелец изменил память, пока шёл проход', notes);
     return this.apply(scope, id, base, input, result, model, cost, notes);
   }
 
@@ -294,7 +302,14 @@ export class MemoryCompressor {
       let t = to; for (let i = 0; i < 5 && merged.has(t); i++) t = merged.get(t)!;
       consumed[h] = deleted.has(t) ? 'superseded' : t;
     }
-    Object.assign(consumed, r.consumed);
+    // entries the owner took out of the journal while the pass ran: not used, and what came from them goes next pass
+    const goneMidPass: { hash: string; text: string; to: string }[] = [];
+    for (const [h, to] of Object.entries(r.consumed)) {
+      if (journal.has(h)) { consumed[h] = to; continue; }
+      if (to !== 'superseded' && to !== 'rule') goneMidPass.push({ hash: h, text: input.tail.find((e) => e.hash === h)?.text ?? '', to });
+    }
+    const handled = new Set(input.withdrawn.map((w) => w.hash));
+    const withdrawn = [...sec.withdrawn.filter((w) => !handled.has(w.hash)), ...goneMidPass.filter((g) => !sec.withdrawn.some((w) => w.hash === g.hash)).map((g) => ({ ...g, at }))];
     const v: MemoryVersion = { id: newId('mv'), scope, ownerId: id, createdAt: at, by: 'model', status: firstPass ? 'proposed' : 'live', baseVersionId: base?.id ?? null, snapshot: { topics: r.topics }, consumed, rejectReason: null, model, costUsd: cost, notes: notes.length ? notes : null };
     const before = new Map((base?.snapshot.topics ?? []).map((t) => [t.slug, t]));
     db.tx(() => {
@@ -303,14 +318,14 @@ export class MemoryCompressor {
         if (base && base.id !== sec.liveVersionId && base.status === 'proposed') db.update('memory_versions', base.id, { status: 'superseded' });
       }
       db.insert('memory_versions', v);
-      for (const rule of r.rulesNew) db.insert('memory_rules', { id: newId('mr'), scope, ownerId: id, text: rule.text, status: firstPass ? 'proposed' : 'approved', sourceHash: rule.sourceHash, origin: 'model', replaces: null, versionId: v.id, createdAt: at, decidedAt: firstPass ? null : at } satisfies MemoryRule);
+      for (const rule of r.rulesNew.filter((x) => journal.has(x.sourceHash))) db.insert('memory_rules', { id: newId('mr'), scope, ownerId: id, text: rule.text, status: firstPass ? 'proposed' : 'approved', sourceHash: rule.sourceHash, origin: 'model', replaces: null, versionId: v.id, createdAt: at, decidedAt: firstPass ? null : at } satisfies MemoryRule);
       for (const rc of r.ruleConflicts) db.insert('memory_rules', { id: newId('mr'), scope, ownerId: id, text: rc.new_text, status: 'proposed', sourceHash: rc.source_ref.startsWith('entry:') ? rc.source_ref.slice(6) : null, origin: 'model', replaces: rc.rule_id, versionId: v.id, createdAt: at, decidedAt: null } satisfies MemoryRule);
       const change = (c: Omit<MemoryChange, 'id' | 'versionId' | 'scope' | 'ownerId' | 'createdAt' | 'restoredAt' | 'fromHashes'> & { fromHashes?: string[] }) => db.insert('memory_changes', { id: newId('mc'), versionId: v.id, scope, ownerId: id, ...c, fromHashes: c.fromHashes ?? [], createdAt: at, restoredAt: null } satisfies MemoryChange);
       for (const c of r.changes) change({ kind: c.kind, topic: c.topic, before: c.before, after: c.after, reason: c.reason, sourceRef: c.source_ref, fromHashes: c.from_hashes });
       for (const m of r.merges) for (const f of m.from) { const old = before.get(f); change({ kind: 'merged', topic: f, before: JSON.stringify(old ? { ...old, redirectTo: null } : { slug: f }), after: m.to, reason: m.reason, sourceRef: `topic:${m.to}` }); }
       for (const d of r.disputes) change({ kind: 'disputed', topic: d.topic, before: d.a.text, after: d.b.text, reason: d.question, sourceRef: d.a.source_ref });
       if (!firstPass) store.writeTopics(scope, id, r.topics);
-      store.updateSection(scope, id, { ...(firstPass ? {} : { liveVersionId: v.id }), compressedAt: at, fails: 0, withdrawn: [], ...(input.full_check ? { lastFullCheckAt: at } : {}) });
+      store.updateSection(scope, id, { ...(firstPass ? {} : { liveVersionId: v.id }), compressedAt: at, fails: 0, withdrawn, ...(input.full_check ? { lastFullCheckAt: at } : {}) });
     });
     const projectId = store.projectOf(scope, id); const name = store.name(scope, id);
     this.team.emit({ type: 'memory.compressed', projectId, actor: SYSTEM, summary: `Память сжата (${name})${firstPass ? ', ждёт просмотра правил' : ''}: тем ${r.topics.filter((t) => !t.redirectTo).length}, основное ${r.bodyChars} знаков, учтено новых записей ${Object.keys(r.consumed).length}, $${cost.toFixed(2)}`, payload: { scope, id, versionId: v.id, proposed: firstPass, costUsd: cost } });

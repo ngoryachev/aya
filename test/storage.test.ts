@@ -131,6 +131,57 @@ describe('storage', () => {
     db.close();
   });
 
+  it('the guard\'s class table: the starting values on a fresh database and on one upgraded with log rows', () => {
+    const levelsOf = (db: Db) => db.query<{ klass: string; role: string; level: number }>('SELECT klass, role, level FROM guard_levels ORDER BY klass, role');
+    const fresh = new Db(':memory:');
+    expect(fresh.query('SELECT COUNT(*) n FROM guard_classes WHERE allow_always = 0')).toEqual([{ n: 15 }]);
+    expect(fresh.query('SELECT COUNT(*) n FROM guard_levels')).toEqual([{ n: 75 }]);
+    const lv = (k: string) => ['pm', 'techlead', 'developer', 'architect', 'tester'].map((r) => levelsOf(fresh).find((x) => x.klass === k && x.role === r)!.level);
+    expect(lv('repo.write')).toEqual([1, 2, 2, 1, 1]); expect(lv('prod.read')).toEqual([1, 3, 3, 2, 2]); expect(lv('ext.send')).toEqual([1, 2, 2, 1, 1]);
+    expect(lv('repo.read')).toEqual([3, 3, 3, 3, 3]); expect(lv('ext.read')).toEqual([3, 3, 3, 3, 3]); expect(lv('local')).toEqual([3, 3, 3, 3, 3]);
+    for (const k of ['repo.write.bulk', 'prod.change', 'ext.read.other', 'unknown', 'local.irreversible', 'repo.delete', 'repo.deploy', 'prod.irreversible', 'ext.irreversible']) expect(lv(k), k).toEqual([1, 1, 1, 1, 1]);
+    expect(fresh.query('SELECT host FROM guard_listed_hosts WHERE project_id IS NULL ORDER BY id').map((r: any) => r.host)).toEqual(['api.github.com', 'raw.githubusercontent.com', 'api.bitbucket.org', 'localhost', '127.0.0.1', '::1']);
+    expect(fresh.query('SELECT COUNT(*) n FROM guard_prod_hosts')).toEqual([{ n: 0 }]);
+
+    const dir = tmp(); const file = path.join(dir, 'aya.db');
+    const raw = new DatabaseSync(file);
+    raw.exec('PRAGMA journal_mode = WAL; CREATE TABLE schema_version (v INTEGER NOT NULL)');
+    const before = SCHEMA_STEPS.findIndex((m) => m.includes('CREATE TABLE guard_classes'));
+    SCHEMA_STEPS.slice(0, before).forEach((m, i) => { raw.exec(m); raw.prepare('INSERT INTO schema_version (v) VALUES (?)').run(i + 1); });
+    raw.prepare("INSERT INTO guard_checks (id, at, command, class, mode, agent_id, role, project_id, parser_version, classes_version) VALUES ('gc_old', ?, 'npm test', 'local', 'current', 'a1', 'developer', 'p1', 'v', 1)").run(new Date().toISOString());
+    raw.close();
+    const db = new Db(file);
+    expect(levelsOf(db)).toEqual(levelsOf(fresh));
+    // a row from before keeps its values: no level, not in the sample, nobody looked
+    expect(db.get<any>('guard_checks', 'gc_old')).toMatchObject({ command: 'npm test', level: null, sample: false, reviewedBy: null, reviewedAt: null });
+    expect(db.columns('guard_checks', 'archive')).toEqual(expect.arrayContaining(['level', 'sample', 'reviewed_by', 'reviewed_at']));
+    expect(db.columns('guard_checks')).not.toContain('review');
+    db.close();
+  });
+
+  it('an archive made before the class table gets its columns, and the archive keeps them', async () => {
+    const dir = tmp(); const file = path.join(dir, 'aya.db');
+    const raw = new DatabaseSync(file);
+    raw.exec('PRAGMA journal_mode = WAL; CREATE TABLE schema_version (v INTEGER NOT NULL)');
+    const before = SCHEMA_STEPS.findIndex((m) => m.includes('CREATE TABLE guard_classes'));
+    SCHEMA_STEPS.slice(0, before).forEach((m, i) => { raw.exec(m); raw.prepare('INSERT INTO schema_version (v) VALUES (?)').run(i + 1); });
+    raw.close();
+    // the archive of that version: guard_checks without the new columns
+    const arch = new DatabaseSync(path.join(dir, 'archive.db'));
+    arch.exec("CREATE TABLE guard_checks (id TEXT PRIMARY KEY, at TEXT NOT NULL, tool_use_id TEXT, command TEXT NOT NULL, class TEXT NOT NULL, parts TEXT NOT NULL DEFAULT '[]', source TEXT NOT NULL DEFAULT 'parser', decision TEXT NOT NULL DEFAULT 'shadow', mode TEXT NOT NULL, agent_id TEXT NOT NULL, role TEXT NOT NULL, project_id TEXT NOT NULL, task_id TEXT, why TEXT, parser_version TEXT NOT NULL, classes_version INTEGER NOT NULL)");
+    arch.close();
+    const db = new Db(file);
+    expect(db.columns('guard_checks', 'archive')).toEqual(expect.arrayContaining(['level', 'sample', 'reviewed_by', 'reviewed_at']));
+    const NOW = Date.now();
+    const old = new Date(NOW - 31 * 86_400_000).toISOString();
+    db.insert('guard_checks', { id: 'gc_a', at: old, toolUseId: null, command: 'gh pr view 1', class: 'repo.read', parts: [], source: 'parser', decision: 'shadow', mode: 'table', agentId: 'a1', role: 'developer', projectId: 'p1', taskId: null, why: null, parserVersion: 'v', classesVersion: 1, level: 3, sample: true, reviewedBy: 'owner', reviewedAt: old });
+    db.insert('guard_checks', { id: 'gc_b', at: old, toolUseId: null, command: 'git fetch origin', class: 'repo.write', parts: [], source: 'parser', decision: 'shadow', mode: 'table', agentId: 'a1', role: 'developer', projectId: 'p1', taskId: null, why: null, parserVersion: 'v', classesVersion: 1, level: 2, sample: false });
+    expect((await runArchive(db, NOW)).guardChecks).toBe(2);
+    expect(db.query('SELECT id, level, sample, reviewed_by, reviewed_at FROM archive.guard_checks ORDER BY id')).toEqual([
+      { id: 'gc_a', level: 3, sample: 1, reviewed_by: 'owner', reviewed_at: old }, { id: 'gc_b', level: 2, sample: 0, reviewed_by: null, reviewed_at: null }]);
+    db.close();
+  });
+
   it('does not migrate when the copy cannot be taken', () => {
     const dir = tmp(); const file = oldDatabase(dir);
     fs.mkdirSync(`${file}.before-console`);   // something that is not a file stands where the copy goes
@@ -270,8 +321,10 @@ describe('storage', () => {
     const raw = new DatabaseSync(file);
     raw.exec('PRAGMA journal_mode = WAL; CREATE TABLE schema_version (v INTEGER NOT NULL)');
     const before = SCHEMA_STEPS.findIndex((m) => m.includes('CREATE TABLE guard_model_cache'));
-    // later migrations (compressed memory) come after it: the migrations keep their order
-    expect(SCHEMA_STEPS.findIndex((m) => m.includes('CREATE TABLE memory_sections'))).toBeGreaterThan(before);
+    // part 3's class table comes after it: the merged migrations keep their order
+    expect(SCHEMA_STEPS.findIndex((m) => m.includes('CREATE TABLE guard_classes'))).toBeGreaterThan(before);
+    // and compressed memory comes last of all
+    expect(SCHEMA_STEPS.findIndex((x) => x.includes('CREATE TABLE memory_sections'))).toBe(SCHEMA_STEPS.length - 1);
     SCHEMA_STEPS.slice(0, before).forEach((m, i) => { raw.exec(m); raw.prepare('INSERT INTO schema_version (v) VALUES (?)').run(i + 1); });
     raw.prepare("INSERT INTO guard_checks (id, at, command, class, mode, agent_id, role, project_id, parser_version, classes_version) VALUES ('gc_old', ?, 'npm test', 'local', 'current', 'a', 'r', 'p', 'v', 1)").run(new Date().toISOString());
     const ddl = (raw.prepare("SELECT sql FROM sqlite_master WHERE name = 'guard_checks'").get() as { sql: string }).sql;
@@ -332,6 +385,28 @@ describe('storage', () => {
     // the console reads them back from the archive
     const team = new Team({ db }); ensureBasics(team);
     expect(team.memory.version('old00')?.status).toBe('superseded');
+    db.close();
+  });
+
+  it('adds the hand columns to the check log of the previous version and to its archive; old rows stay as they were', () => {
+    const dir = tmp(); const file = path.join(dir, 'aya.db');
+    const raw = new DatabaseSync(file);
+    raw.exec('PRAGMA journal_mode = WAL; CREATE TABLE schema_version (v INTEGER NOT NULL)');
+    const before = SCHEMA_STEPS.findIndex((m) => m.includes('ADD COLUMN request_id'));
+    // part 4's cards and grants come right after part 5's hand columns, and compressed memory (A3) last of all
+    expect(SCHEMA_STEPS[before + 1]).toContain('CREATE TABLE guard_cards');
+    expect(SCHEMA_STEPS[before + 2]).toContain('CREATE TABLE memory_sections');
+    expect(before).toBe(SCHEMA_STEPS.length - 3);
+    SCHEMA_STEPS.slice(0, before).forEach((m, i) => { raw.exec(m); raw.prepare('INSERT INTO schema_version (v) VALUES (?)').run(i + 1); });
+    raw.prepare("INSERT INTO guard_checks (id, at, command, class, mode, agent_id, role, project_id, parser_version, classes_version, level) VALUES ('gc_old', ?, 'npm test', 'local', 'current', 'a', 'r', 'p', 'v', 1, 3)").run(new Date().toISOString());
+    const ddl = (raw.prepare("SELECT sql FROM sqlite_master WHERE name = 'guard_checks'").get() as { sql: string }).sql;
+    raw.close();
+    const arch = new DatabaseSync(path.join(dir, 'archive.db')); arch.exec(ddl); arch.close();
+    const db = new Db(file);
+    expect(db.opened).toMatchObject({ migrated: SCHEMA_STEPS.length - before });
+    for (const schema of ['main', 'archive']) expect(db.columns('guard_checks', schema)).toEqual(expect.arrayContaining(['server', 'tool', 'outcome', 'error', 'request_id']));
+    expect(db.get<any>('guard_checks', 'gc_old')).toMatchObject({ command: 'npm test', source: 'parser', server: null, tool: null, outcome: null, error: null, requestId: null });
+    expect(db.query("SELECT name FROM sqlite_master WHERE name = 'guard_checks_request'")).toHaveLength(1);
     db.close();
   });
 

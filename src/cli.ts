@@ -18,6 +18,7 @@ import { JiraTracker } from './jira.js';
 import { Workspaces } from './workspace.js';
 import { CommandChannel } from './command-channel.js';
 import { scheduleArchive } from './archive.js';
+import { handFor, sdkHandSession } from './hand.js';
 import { MemoryCompressor } from './memory/compress.js';
 import { sdkCompressModel } from './memory/model.js';
 
@@ -44,6 +45,8 @@ async function main() {
   // the gateway reads and writes Slack through the owner's own connector, in a service session
   const slack = new SlackConnector({ model: arg('model', process.env.AYA_MODEL) ?? null, serviceModel: process.env.AYA_SERVICE_MODEL || 'claude-haiku-5-5' });
   team.gateway.reader = slack;
+  // the guard's connector hand: one service session, started on the first call, calling connector tools without a model
+  team.hand = handFor(team, sdkHandSession);
   // the company tracker: Jira with the account sdlc already uses (--jira sdlc), or its own (AYA_JIRA_BASE_URL, AYA_JIRA_EMAIL, AYA_JIRA_TOKEN)
   const jira = arg('jira', process.env.AYA_JIRA);
   try {
@@ -82,6 +85,8 @@ async function main() {
   const ownerTimer = setInterval(() => { void team.gateway.pollOwner().catch((e) => console.warn(`[aya] owner slack poll failed: ${e instanceof Error ? e.message : String(e)}`)); }, Number(process.env.AYA_REPLY_POLL_MS ?? 120_000));
   ownerTimer.unref();
   team.schedules.start();
+  // the guard's daily digest for the PMs, at the time the owner set (guard.digest_at)
+  team.guardDigest.start();
   // alarms: a sound on the owner's computer at a minute, played by an outside command (AYA_ALARM_COMMAND) that gets
   // {"op":"ring","sound","seconds","title","text"} on stdin; the sounds are files in AYA_SOUNDS_DIR (<home>/sounds)
   const alarmCmd = process.env.AYA_ALARM_COMMAND?.trim();
@@ -106,7 +111,7 @@ async function main() {
     console.log(`[aya] data: ${home}`);
     console.log(`[aya] open: http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${port}/?t=${ensureToken(team)}`);
   });
-  const stop = () => { stopArchive(); team.memory.compressor?.stop(); runtime.stop(); team.exec.stopTicker(); team.schedules.stop(); team.knowledge.stop(); process.exit(0); };
+  const stop = () => { team.hand?.close(); stopArchive(); team.memory.compressor?.stop(); runtime.stop(); team.exec.stopTicker(); team.schedules.stop(); team.knowledge.stop(); process.exit(0); };
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
 }
 

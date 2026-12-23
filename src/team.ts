@@ -11,6 +11,14 @@ import { Schedules } from './schedules.js';
 import { Alarms } from './alarms.js';
 import { KnowledgeBase } from './knowledge.js';
 import { Goals } from './goals.js';
+import { GuardTable } from './guard/table.js';
+import { GuardHosts } from './guard/hosts.js';
+import { GuardGrants } from './guard/grants.js';
+import { GuardCards, guardShellAsk } from './guard/cards.js';
+import { GuardDigest } from './guard/digest.js';
+import type { DecideCtx, GrantLookup, GuardCall } from './guard/decide.js';
+import type { Hand } from './hand.js';
+import { approvalsAsk, type OwnerAsk } from './approvals.js';
 import { MemoryStore } from './memory/store.js';
 import { splitJournal } from './memory/journal.js';
 
@@ -52,6 +60,23 @@ export class Team {
   readonly alarms: Alarms;
   readonly knowledge: KnowledgeBase;
   readonly goals: Goals;
+  /** The guard's class table and the hosts it knows. */
+  readonly guardTable: GuardTable;
+  readonly guardHosts: GuardHosts;
+  /** The owner's grants on stopped commands: issued from the cards, revoked when the task closes. */
+  readonly guardGrantStore: GuardGrants;
+  /** Permissions the owner already gave, looked up by the guard's decision point (the store above; tests swap it). */
+  guardGrants: GrantLookup;
+  /** The cards of stopped commands, and the guard's daily digest for the PMs. */
+  readonly guardCards: GuardCards;
+  readonly guardDigest: GuardDigest;
+  /** The connector hand: null where it is not assembled (tests, a service without connectors). */
+  hand: Hand | null = null;
+  /**
+   * How the guard asks the owner at level 1, by the kind of call: a `shell` command opens a guard card (part 4), an
+   * `outside_call` becomes a gateway message with the approval card (part 5).
+   */
+  ownerAsks: Partial<Record<GuardCall['kind'], OwnerAsk>>;
   /** The compressed state of project and agent memory; the journals themselves stay in `memory` of their rows. */
   readonly memory: MemoryStore;
   readonly auditRate: number;
@@ -70,6 +95,13 @@ export class Team {
     this.alarms = new Alarms(this);
     this.knowledge = new KnowledgeBase(this);
     this.goals = new Goals(this);
+    this.guardTable = new GuardTable(this);
+    this.guardHosts = new GuardHosts(this);
+    this.guardGrantStore = new GuardGrants(this);
+    this.guardGrants = this.guardGrantStore;
+    this.guardCards = new GuardCards(this);
+    this.guardDigest = new GuardDigest(this);
+    this.ownerAsks = { shell: guardShellAsk(this), outside_call: approvalsAsk(this) };
     this.memory = new MemoryStore(this);
   }
 
@@ -345,6 +377,8 @@ export class Team {
       this.releaseDependents(t.id);
     }
     if ((status === 'done' || status === 'obsolete' || status === 'cancelled') && t.parentId) this.closeUmbrella(t.parentId);
+    // the owner's "for this task" grants end with the task
+    if (status === 'done' || status === 'obsolete' || status === 'cancelled') this.guardGrantStore.revokeTask(t.id, `задача: ${status}`);
     // a finished task went back to rework: whatever was started from its branch is now behind
     if (t.status === 'verify' && (status === 'open' || status === 'in_progress' || status === 'blocked')) {
       for (const d of this.db.all<Task>('tasks', "base_task_id = ? AND status NOT IN ('done','obsolete','cancelled')", t.id)) {
@@ -494,6 +528,22 @@ export class Team {
     }
     const id = this.emit({ type: 'agent.report', projectId: a.projectId, actor: { kind: 'agent', id: a.id }, taskId, summary: `${a.alias}: ${text.replace(/\s+/g, ' ').slice(0, 600)}`, payload: { text } }).id;
     return { sent: true, reportId: id };
+  }
+  /** Asks the owner about a call the guard's decision point put to him, the way set for the call's kind. */
+  askOwner(ctx: DecideCtx, req: { why: string; guardRowId: string }): Promise<{ requestId: string }> {
+    const ask = this.ownerAsks[ctx.call.kind];
+    if (!ask) throw new TeamError(`одобрение владельца для «${ctx.call.kind}» не подключено`);
+    return ask.ask(ctx, req);
+  }
+  /**
+   * A word to the owner from aya itself (no agent, no project): shown with the team's reports and sent where they go.
+   * `key` names the matter: while the setting `slot` holds the same key it is not said again. Returns whether it went out.
+   */
+  systemReport(text: string, key: string, slot = 'system.reported'): boolean {
+    if (this.db.setting(slot) === key) return false;
+    this.db.setSetting(slot, key);
+    this.emit({ type: 'agent.report', actor: SYSTEM, summary: `aya: ${text.replace(/\s+/g, ' ').slice(0, 600)}`, payload: { text, system: key } });
+    return true;
   }
   /** Takes a report off the owner's list: he dealt with it himself, or the agent saw that the matter is closed. */
   settleReport(eventId: number, by: Actor, why = ''): void {

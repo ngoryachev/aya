@@ -78,6 +78,8 @@ export interface ValidateCtx {
   ruleTexts: Set<string>;
   /** Texts of the rules the owner took away, normalized: one proposed again is not a rule. */
   removedRuleTexts?: Set<string>;
+  /** Replacements of approved rules the owner declined: the same question is not asked again from the same entry. */
+  declinedConflicts?: { ruleId: string; sourceHash: string | null; text: string }[];
   now: string;
 }
 
@@ -167,7 +169,14 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
   }
   // ---- whole topics dropped by a change
   const deleted = new Set<string>();
-  for (const c of a.changes) if (c.kind === 'removed' && !c.after.trim() && live.has(c.topic) && !given.has(c.topic) && !mergedFrom.has(c.topic)) deleted.add(c.topic);
+  // only when what the removals take out is all of the topic's text: a part of it removed is no reason to drop the rest
+  for (const [slug, t] of live) {
+    if (given.has(slug) || mergedFrom.has(slug)) continue;
+    const cuts = a.changes.filter((c) => c.kind === 'removed' && !c.after.trim() && c.topic === slug).map((c) => norm(c.before));
+    if (!cuts.length) continue;
+    let rest = norm(t.text); for (const x of cuts) rest = rest.split(x).join('');
+    if (!rest.replace(/[\s.,;:!?«»"'()—–-]/g, '')) deleted.add(slug);
+  }
   for (const [s] of live) {
     const inTopics = given.has(s); const inMerge = mergedFrom.has(s);
     if (inTopics && inMerge) return fail('topic_lost', `${s}: и в topics, и в слиянии`);
@@ -215,6 +224,10 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
   if (missing.length) return fail('tail_unaccounted', `${missing.length} записей не учтены, например: ${missing[0]!.text.slice(0, 120)}`);
   const approved = new Set(input.rules_approved.map((r) => r.id));
   for (const rc of a.rule_conflicts) if (!approved.has(rc.rule_id)) return fail('rules', `нет такого утверждённого правила: ${rc.rule_id}`);
+  // a replacement the owner declined is not asked again: the same text, or the same entry against the same rule
+  const declined = ctx.declinedConflicts ?? [];
+  const ruleConflicts = a.rule_conflicts.filter((rc) => !removedRules.has(norm(rc.new_text))
+    && !declined.some((d) => d.ruleId === rc.rule_id && (norm(d.text) === norm(rc.new_text) || (!!d.sourceHash && rc.source_ref === `entry:${d.sourceHash}`))));
   // ---- where each change comes from
   const refOk = (ref: string) => {
     const [kind, v] = [ref.slice(0, ref.indexOf(':')), ref.slice(ref.indexOf(':') + 1)];
@@ -280,7 +293,7 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
     // the owner put back, after taking the entry out, the text that came from that entry (as recorded with the
     // change): his later word keeps it. Text that came from other entries, or a merge, does not count
     if (w.at && input.restored_changes.some((r) => r.topic === s && r.kind !== 'merged' && r.restored_at >= w.at! && restoredFrom(r, w))) continue;
-    if (!a.changes.some((c) => c.source_ref === `withdrawn:${w.hash}`)) return fail('withdrawn_ignored', `${s}: не убрано то, что пришло из снятой записи «${w.text.slice(0, 80)}»`);
+    if (!a.changes.some((c) => c.kind === 'removed' && c.topic === s && c.source_ref === `withdrawn:${w.hash}`)) return fail('withdrawn_ignored', `${s}: не убрано то, что пришло из снятой записи «${w.text.slice(0, 80)}»`);
   }
   // ---- disputes and the owner's answers
   const answered = new Set(input.dispute_answers.map((d) => d.topic));
@@ -310,7 +323,7 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
   return {
     ok: true,
     result: {
-      topics: result, consumed, rulesNew, changes, merges: a.merges, disputes: a.disputes, ruleConflicts: a.rule_conflicts,
+      topics: result, consumed, rulesNew, changes, merges: a.merges, disputes: a.disputes, ruleConflicts,
       deleted: [...deleted], bodyChars: bodyChars(result), indexCount: result.filter((t) => !t.redirectTo && t.place === 'index').length,
     },
   };

@@ -2,6 +2,28 @@ import { TeamError, type Team } from './team.js';
 import type { Decider, Message, TeamEvent } from './types.js';
 import { consoleLink } from './login-pass.js';
 import { attachmentLabel } from './gateway.js';
+import type { DecideCtx } from './guard/decide.js';
+import type { CardAction } from './guard/cards.js';
+import { grantKindsFor } from './guard/grants.js';
+
+/**
+ * How the guard asks the owner about an action at level 1 (the single decision point's `ask_owner`). Today: a gateway
+ * message with the approval card and the Telegram buttons; part 4 replaces it with its own card. `guardRowId`: the id
+ * of the log row the ask is written under.
+ */
+export interface OwnerAsk { ask(ctx: DecideCtx, req: { why: string; guardRowId: string }): Promise<{ requestId: string }> }
+
+/** Today's owner ask: an `outside_call` becomes a gateway message waiting for approval; on approval the hand runs it. */
+export function approvalsAsk(team: Team): OwnerAsk {
+  return {
+    async ask(ctx, req) {
+      if (ctx.call.kind !== 'outside_call') throw new TeamError(`одобрение владельца для «${ctx.call.kind}» идёт своим путём, не через вызов коннектора`);
+      const params = (ctx.call.params && typeof ctx.call.params === 'object' ? ctx.call.params : {}) as Record<string, unknown>;
+      const m = await team.gateway.submitOutsideCall({ agentId: ctx.agentId, taskId: ctx.taskId, server: ctx.call.server, tool: ctx.call.tool, params, klass: ctx.klass, hash: ctx.hash, guardRowId: req.guardRowId, why: req.why });
+      return { requestId: m.id };
+    },
+  };
+}
 
 /** A button under a chat message: what it says and what pressing it sends back. */
 export interface Button { text: string; data: string }
@@ -14,6 +36,8 @@ const DATA = /^(m|c)([+-]):([a-z]+_[a-z0-9]+)(?::([a-z]+_[a-z0-9]+))?$/;
 const CLASSIFY = /^d([=os]):(d_[a-z0-9]+)$/;
 /** A press on an option of a decision the owner makes (dc), or of one still to classify: the owner takes it and picks (dk). */
 const CHOOSE = /^d([ck]):(d_[a-z0-9]+):([A-Za-z0-9_-]{1,12})$/;
+/** A press on a guard card: once (o), for this task (t), reject (r), allow always asked (a) and confirmed (A), explain (e). */
+const GUARD = /^g([otraAe]):(gk_[a-z0-9]+)$/;
 /** What of an option's label fits a button. */
 const LABEL = 48;
 /** What of a draft fits a card: a Telegram message is at most 4096 characters. */
@@ -25,6 +49,7 @@ const clip = (t: string, n: number) => (t.length > n ? `${t.slice(0, n)}…\n[д
 function whereTo(team: Team, m: Message): string {
   const who = m.personaId ? team.persona(m.personaId).name : null;
   const a = m.action;
+  if (a?.type === 'outside_call') return `коннектор ${a.server}, инструмент ${a.tool} (${a.klass})`;
   if (a?.type === 'tracker_update') return `трекер ${a.key}`;
   if (a?.type === 'tracker_create') return `трекер ${a.project}, новая задача`;
   if (a?.type === 'review_mark' || a?.type === 'review_request') return 'канал ревью';
@@ -46,7 +71,7 @@ export function approvalCard(team: Team, e: TeamEvent, publicUrl: string): Card 
     const m = team.gateway.message(p.messageId);
     if (m.status !== 'pending_approval') return null;
     const who = m.agentId ? team.agent(m.agentId).alias : 'команда';
-    const title = m.kind === 'read' ? `Запрос на чтение Slack ждёт одобрения: ${who}` : `Сообщение ждёт одобрения: ${who} → ${whereTo(team, m)}`;
+    const title = m.kind === 'read' ? `Запрос на чтение Slack ждёт одобрения: ${who}` : m.kind === 'outside_call' ? `Вызов коннектора ждёт одобрения: ${who} → ${whereTo(team, m)}` : `Сообщение ждёт одобрения: ${who} → ${whereTo(team, m)}`;
     return {
       text: `${head}\n${title}\n\n${clip(m.draftText.trim(), DRAFT)}${m.replyToExternal ? `\n\n↩ ответом на сообщение ${m.replyToExternal}` : ''}${m.attachment ? `\n\n📎 С этим текстом уйдёт файл: ${attachmentLabel(m.attachment)}\n${m.attachment.path}` : ''}\n\nОтветь на это сообщение текстом, чтобы отклонить его с этой причиной. Поправить текст можно в консоли: ${consoleLink(team, publicUrl, 'messages', m.projectId)}`,
       buttons: [[{ text: '✅ Одобрить', data: `m+:${m.id}` }, { text: '❌ Отклонить', data: `m-:${m.id}` }]],
@@ -127,11 +152,22 @@ async function classifyPress(team: Team, how: '=' | 'o' | 's', id: string, chose
   return { note: `Решает ${who}`, line: `✅ Классифицировано: решает ${who}${after.status === 'resolved' ? `, принято: ${after.chosen}` : ''}` };
 }
 
-/** What a press did: a short note for the owner and a line that settles the card, or null when the card stays open. */
-export interface Outcome { note: string; line: string | null }
+/**
+ * What a press did: a short note for the owner and a line that settles the card, or null when the card stays open.
+ * `card`: a message to send instead of the note (a confirmation to press, the model's opinion).
+ */
+export interface Outcome { note: string; line: string | null; card?: Card }
 
 /** Carries out a press on a card, or a rejection the owner wrote in reply to one. Never throws. */
 export async function act(team: Team, data: string, reason?: string): Promise<Outcome> {
+  const g = GUARD.exec(data);
+  if (g) {
+    try { return await guardPress(team, g[1] as GuardKey, g[2]!, reason); } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (e instanceof TeamError && (e.status === 409 || e.status === 404)) return { note: msg, line: `Уже не ждёт: ${msg}` };
+      return { note: `Не вышло: ${msg}`.slice(0, 190), line: null };
+    }
+  }
   const k = CLASSIFY.exec(data); const ch = CHOOSE.exec(data);
   if (k || ch) {
     try { return k ? await classifyPress(team, k[1] as '=' | 'o' | 's', k[2]!) : ch![1] === 'k' ? await classifyPress(team, 'o', ch![2]!, ch![3]!) : await choosePress(team, ch![2]!, ch![3]!); } catch (e) {
@@ -167,5 +203,63 @@ export async function act(team: Team, data: string, reason?: string): Promise<Ou
   }
 }
 
-/** Whether a reply to this card is a rejection with a reason: the card's reject button. */
-export const rejectOf = (datas: string[]): string | null => datas.find((x) => x.startsWith('m-:')) ?? null;
+/** Whether a reply to this card is a rejection with a reason: the card's reject button (a message's or a guard card's). */
+export const rejectOf = (datas: string[]): string | null => datas.find((x) => x.startsWith('m-:') || x.startsWith('gr:')) ?? null;
+
+// ------------------------------------------------------------------ the guard's stopped commands
+
+const AXIS_RU: Record<string, string> = { action: 'действие', place: 'место', reversibility: 'обратимость', scope: 'охват' };
+const BY_RU = { parser: 'парсер', model: 'служебная модель' };
+
+/** The card of a stopped command for the owner's chat: what it is, who runs it where, and the answers it offers. */
+export function guardCard(team: Team, cardId: string, publicUrl: string): Card | null {
+  const c = team.guardCards.get(cardId);
+  if (c.status !== 'open') return null;
+  const project = team.db.get<{ name: string }>('projects', c.projectId)?.name;
+  const agent = team.db.get<{ alias: string }>('agents', c.agentId)?.alias ?? c.agentId;
+  const task = c.taskId ? team.db.get<{ title: string }>('tasks', c.taskId) : undefined;
+  const o = team.guardCards.options(c);
+  const parts = (c.parts ?? []).filter((p) => p.class === c.class).slice(0, 3)
+    .map((p) => `  ${clip(p.text, 200)}: ${Object.entries(p.axes ?? {}).map(([k, v]) => `${AXIS_RU[k] ?? k} ${v ?? '?'}`).join(', ')}`);
+  const lines = [
+    `aya${project ? ` · ${project}` : ''}`,
+    `Команда остановлена, карточка №${c.id}${c.stops > 1 ? ` (повтор ${c.stops})` : ''}`,
+    `Агент: ${agent} (${c.role})`,
+    task ? `Задача: ${c.taskId} «${task.title}»` : 'Задача: нет',
+    `Хост: ${c.hosts.length ? c.hosts.join(', ') : '—'}${c.repo ? ` · репозиторий: ${c.repo}` : ''}`,
+    `Класс: ${c.class} (дал ${BY_RU[c.classBy] ?? c.classBy}${c.classBy === 'model' ? `, парсер: ${c.parserClass}` : ''})`,
+    ...(parts.length ? ['Оси:', ...parts] : []),
+    c.description ? `Объяснение агента: ${clip(c.description, 500)}` : '',
+    '',
+    clip(c.command, DRAFT),
+    '',
+    `${!grantKindsFor({ klass: c.class, modelClass: c.modelClass }).includes('task') ? 'Для этого класса доступно только «один раз». ' : !o.task ? 'Нет открытой задачи: «на задачу» недоступно. ' : ''}Ответь на это сообщение текстом, чтобы отклонить с комментарием. Карточка в консоли: ${consoleLink(team, publicUrl, 'guard', c.projectId)}`,
+  ];
+  const first: Button[] = [{ text: '✅ Один раз', data: `go:${c.id}` }];
+  if (o.task) first.push({ text: '📌 На задачу', data: `gt:${c.id}` });
+  const second: Button[] = [];
+  if (o.always) second.push({ text: '♾ Разрешать всегда', data: `ga:${c.id}` });
+  second.push({ text: '❌ Отклонить', data: `gr:${c.id}` });
+  return { text: lines.filter((l, i) => l !== '' || lines[i - 1] !== '').join('\n'), buttons: [first, second, [{ text: '💬 Объяснить', data: `ge:${c.id}` }]] };
+}
+
+type GuardKey = 'o' | 't' | 'r' | 'a' | 'A' | 'e';
+const PRESS: Record<'o' | 't' | 'r' | 'A', CardAction> = { o: 'once', t: 'task', r: 'reject', A: 'always' };
+
+async function guardPress(team: Team, key: GuardKey, id: string, reason?: string): Promise<Outcome> {
+  const c = team.guardCards.get(id);
+  if (key === 'e') {
+    const after = await team.guardCards.explain(id);
+    return { note: 'Готово', line: null, card: { text: `Карточка №${c.id}, мнение модели (${after.explainModel ?? 'служебная модель'}), на решение не влияет:\n\n${after.explanation}`, buttons: [] } };
+  }
+  if (c.status !== 'open') return { note: 'Уже решено', line: `Уже не ждёт: по карточке уже решено (${c.status})` };
+  if (key === 'a') {
+    // checked here too, so a confirmation is never offered for what the server would refuse
+    if (!team.guardCards.options(c).always) return { note: `Для класса ${c.class} «разрешать всегда» недоступно`, line: null };
+    return { note: 'Подтверди', line: null, card: { text: `Разрешать всегда класс «${c.class}»? Для всех ролей это будет уровень 3: такие команды пойдут сразу, тебе придёт только выборка. Уровень проекта может это только ужесточить. Команда по карточке №${c.id} пройдёт один раз.`, buttons: [[{ text: '♾ Да, разрешать всегда', data: `gA:${c.id}` }]] } };
+  }
+  const action = PRESS[key];
+  const after = team.guardCards.press(id, action, action === 'reject' ? (reason?.trim() || null) : null);
+  const line = { once: '✅ Разрешено один раз', task: '📌 Разрешено на задачу', always: `♾ «${after.class}» разрешено всегда, команда пройдёт один раз`, rejected: `❌ Отклонено${reason?.trim() ? `: ${reason.trim()}` : ''}`, open: '' }[after.status];
+  return { note: line.slice(0, 190), line };
+}

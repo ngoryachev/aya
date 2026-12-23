@@ -4,7 +4,7 @@ import path from 'node:path';
 import YAML from 'yaml';
 import type { TeamEvent } from './types.js';
 import type { Team } from './team.js';
-import { approvalCard, chooseCard, classifyCard, type Button } from './approvals.js';
+import { approvalCard, chooseCard, classifyCard, guardCard, type Button } from './approvals.js';
 import { consoleLink } from './login-pass.js';
 
 /** Where the owner is told that something needs them; buttons go under the message where the chat has them. */
@@ -66,7 +66,7 @@ export class OwnerNotifier {
       case 'decision.classified': { if (!e.decisionId) return null; const d = this.team.decisions.get(e.decisionId); return d.status === 'awaiting' && d.decider?.kind === 'owner' ? { text: `Решение ждёт твоего выбора: «${d.title}»`, page: 'decisions' } : null; }
       case 'decision.resolved': { if (!e.decisionId) return null; const d = this.team.decisions.get(e.decisionId); return d.needsReview && !d.reviewed ? { text: `Принято без тебя, посмотри: ${e.summary}`, page: 'decisions' } : null; }
       case 'decision.escalated': case 'decision.reply_unparsed': return { text: e.summary, page: 'decisions' };
-      case 'gateway.approval_needed': { const m = this.team.gateway.message(p.messageId); const who = m.agentId ? this.team.agent(m.agentId).alias : ''; if (m.kind === 'read') return { text: `Запрос на чтение Slack ждёт одобрения: ${who}`, page: 'messages' }; const to = m.personaId ? this.team.persona(m.personaId).name : m.action?.type === 'tracker_update' ? `трекер ${m.action.key}` : m.action?.type === 'tracker_create' ? `трекер ${m.action.project}, новая задача` : m.action ? 'канал ревью' : ''; return { text: `Сообщение ждёт одобрения: ${who} → ${to}`, page: 'messages' }; }
+      case 'gateway.approval_needed': { const m = this.team.gateway.message(p.messageId); const who = m.agentId ? this.team.agent(m.agentId).alias : ''; if (m.kind === 'read') return { text: `Запрос на чтение Slack ждёт одобрения: ${who}`, page: 'messages' }; if (m.action?.type === 'outside_call') return { text: `Вызов коннектора ждёт одобрения: ${who} → ${m.action.server} / ${m.action.tool}`, page: 'messages' }; const to = m.personaId ? this.team.persona(m.personaId).name : m.action?.type === 'tracker_update' ? `трекер ${m.action.key}` : m.action?.type === 'tracker_create' ? `трекер ${m.action.project}, новая задача` : m.action ? 'канал ревью' : ''; return { text: `Сообщение ждёт одобрения: ${who} → ${to}`, page: 'messages' }; }
       case 'gateway.contact_requested': return { text: e.summary, page: 'messages' };
       case 'person.proposed': return { text: e.summary, page: 'inbox' };
       case 'quota.hold': case 'quota.released': case 'executor.updated': case 'executor.update_failed': return { text: e.summary, page: 'feed' };
@@ -92,6 +92,16 @@ export class OwnerNotifier {
       let card = null;
       try { card = approvalCard(this.team, e, this.publicUrl); } catch { /* a notification must never break the change */ }
       if (card) { void this.sendWhole(card.text, card.buttons); return; }
+    }
+    if (e.type === 'guard.card_opened') {
+      const p = e.payload as { cardId?: unknown; reused?: unknown };
+      // a repeat of a command that already waits on an open card is not news
+      if (p.reused || typeof p.cardId !== 'string') return;
+      let card = null;
+      if (this.opts.actions) { try { card = guardCard(this.team, p.cardId, this.publicUrl); } catch { /* a notification must never break the change */ } }
+      if (card) void this.sendWhole(card.text, card.buttons);
+      else this.push(e.projectId, e.summary, 'guard');
+      return;
     }
     if (this.opts.actions && e.type === 'decision.classified' && e.decisionId) {
       // the decision is routed to its decider right after this event: the card is made once it waits for the owner

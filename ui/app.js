@@ -128,7 +128,7 @@ function EntityCard({ k, entity, item, gone, drop, cls, render: draw }) {
 }
 
 // ------------------------------------------------------------------ the shell
-const PAGES = [['overview', 'Обзор'], ['inbox', 'Поручения'], ['decisions', 'Решения'], ['messages', 'Сообщения'], ['tasks', 'Задачи'], ['team', 'Команда'], ['style', 'Стиль общения'], ['autonomy', 'Автономия'], ['knowledge', 'Знания'], ['feed', 'Лента'], ['guard', 'Журнал команд'], ['world', 'Внешний мир']];
+const PAGES = [['overview', 'Обзор'], ['inbox', 'Поручения'], ['decisions', 'Решения'], ['messages', 'Сообщения'], ['tasks', 'Задачи'], ['team', 'Команда'], ['style', 'Стиль общения'], ['autonomy', 'Автономия'], ['knowledge', 'Знания'], ['feed', 'Лента'], ['guard', 'Журнал команд'], ['classes', 'Таблица классов'], ['world', 'Внешний мир']];
 // a page may name what it shows: #goal/<id>, #decision/<id>, #task/<id>, #thread/<id>
 const parseRoute = () => { const [page, ...rest] = (location.hash.slice(1) || 'overview').split('/'); return [page || 'overview', rest.join('/') || null]; };
 
@@ -962,12 +962,14 @@ function ImportButton({ body }) {
 }
 function KnowledgeCard({ k, reasons }) {
   const r = k.roleId ? role(k.roleId) : null; const p = k.projectId ? M.projects.find((x) => x.id === k.projectId) : null;
-  const [reason, setReason] = useState('');
+  const [reason, setReason] = useState(''); const [editing, setEditing] = useState(false); const [draft, setDraft] = useState(k.text);
+  if (editing) return html`<textarea rows="3" value=${draft} onInput=${(e) => setDraft(e.currentTarget.value)} data-dirty=${draft !== k.text ? '1' : null}></textarea>
+    <div class="row" style="margin-top:8px"><${Act} method="PATCH" path=${`/knowledge/${k.id}`} body=${() => ({ text: draft })} ok="Правило изменено" then=${() => setEditing(false)}>Сохранить<//><button onClick=${() => { setDraft(k.text); setEditing(false); }}>Отмена</button></div>`;
   return html`<div class="row top"><div class="grow">${k.text}</div><${Chip} cls=${k.scope === 'all' ? 'acc' : ''}>${k.scope === 'all' ? 'для всех' : k.scope === 'project' ? `только проект «${p ? p.name : '—'}»` : `роль: ${r ? r.title : '—'}`}<//></div>
     <div class="small muted" style="margin-top:4px">${new Date(k.createdAt).toLocaleString('ru')}${p ? ` · из проекта «${p.name}»` : ''}${k.source === 'import' ? ' · перенесено из файла' : ''}${k.status === 'reverted' ? ` · отменено: ${reasons[k.revertReason] || k.revertReason || ''}` : ''}</div>
     ${k.basis ? html`<details><summary>На чём основано</summary><div class="pre small">${k.basis}</div></details>` : null}
     <div class="row" style="margin-top:8px">${k.status === 'active' ? html`<select value=${reason} onChange=${(e) => setReason(e.currentTarget.value)} data-dirty=${reason ? '1' : null}><option value="">Причина отмены…</option>${Object.entries(reasons).map(([v, t]) => html`<option key=${v} value=${v}>${t}</option>`)}</select>
-      <${Act} path=${`/knowledge/${k.id}/revert`} body=${() => (reason ? { reason } : (toast('Выбери причину'), false))} ok="Отменено">Отменить<//>` : html`<${Act} path=${`/knowledge/${k.id}/restore`} body=${{}} ok="Возвращено">Вернуть<//>`}</div>`;
+      <${Act} path=${`/knowledge/${k.id}/revert`} body=${() => (reason ? { reason } : (toast('Выбери причину'), false))} ok="Отменено">Отменить<//><span class="grow"></span><button onClick=${() => { setDraft(k.text); setEditing(true); }}>Изменить текст</button>` : html`<${Act} path=${`/knowledge/${k.id}/restore`} body=${{}} ok="Возвращено">Вернуть<//>`}</div>`;
 }
 
 // ------------------------------------------------------------------ the log
@@ -1014,11 +1016,50 @@ function SimReply({ m }) {
 
 // ------------------------------------------------------------------ the guard's check log
 const AXES = [['action', 'Действие'], ['place', 'Место'], ['reversibility', 'Обратимость'], ['scope', 'Охват']];
+/** What became of a command (guard=table), as a chip of its log row; `shadow` shows nothing. */
+const DECISION_RU = { pending: ['решение не записано', 'warn'], run: ['выполнена', 'ok'], run_review: ['выполнена, на проверку', 'warn'], ask_owner: ['остановлена', 'bad'], refuse: ['не выполнена', 'bad'], passed_once: ['по разрешению «один раз»', 'acc'], passed_task: ['по разрешению «на задачу»', 'acc'] };
+const CARD_STATUS_RU = { open: 'ждёт ответа', once: 'разрешено один раз', task: 'разрешено на задачу', always: 'разрешено всегда', rejected: 'отклонено' };
+const BY_RU = { parser: 'парсер', model: 'служебная модель' };
+
+/** The cards of stopped commands: the owner answers here, with the buttons the server says the card offers. */
+function GuardCards() {
+  const [all, setAll] = useState(false);
+  const q = useQuery(pq('/guard/cards', all ? 'status=all' : ''), { kinds: ['project', 'meta'], match: (it) => inProject(P)(it) && (it.kind !== 'meta' || it.id === 'guard-cards') });
+  const D = q.data;
+  if (!D || (D.mode !== 'table' && !D.cards.length && !all)) return null;
+  const open = D.cards.filter((c) => c.status === 'open').length;
+  return html`<${Section} title="Остановленные команды" count=${open}>
+    <div class="row"><button class=${all ? '' : 'primary'} onClick=${() => setAll(false)}>ждут ответа</button><button class=${all ? 'primary' : ''} onClick=${() => setAll(true)}>и решённые</button></div>
+    <${Cards} items=${D.cards} cls="card guard-card" empty="Остановленных команд нет." render=${(c) => html`<${GuardCard} c=${c} />`} />
+  <//>`;
+}
+function GuardCard({ c }) {
+  const comment = useDraft('');
+  const o = c.options ?? {};
+  const press = (action, extra = {}) => ({ action, ...extra });
+  const parts = (c.parts ?? []).filter((p) => p.class === c.class);
+  return html`<div class="row"><b>№${c.id}</b><${Chip} cls=${c.status === 'open' ? 'bad' : c.status === 'rejected' ? '' : 'ok'}>${CARD_STATUS_RU[c.status] ?? c.status}<//>${c.stops > 1 ? html`<span class="muted small">остановлена ${c.stops} раза</span>` : null}<span class="grow"></span><span class="muted small">${date(c.createdAt)}</span></div>
+    <div class="small"><b>${c.agent}</b> <span class="muted">${c.role}</span>${c.task ? html` · задача <a href=${`#task/${c.task.id}`}>${c.task.title}</a>` : html` · <span class="muted">без задачи</span>`}${c.hosts?.length ? html` · хост ${c.hosts.join(', ')}` : null}${c.repo ? html` · репозиторий ${c.repo}` : null}</div>
+    <code class="cmd">${c.command}</code>
+    <div class="row small"><${Chip} cls=${c.class === 'unknown' ? 'warn' : 'bad'}>${c.class}<//><span class="muted">класс дал: ${BY_RU[c.classBy] ?? c.classBy}${c.classBy === 'model' ? ` (парсер: ${c.parserClass})` : ''}</span></div>
+    ${parts.length ? html`<div class="small muted">${parts.map((p, i) => html`<div key=${i}>${AXES.map(([k, t]) => `${t.toLowerCase()}: ${p.axes?.[k] ?? '—'}`).join(', ')}</div>`)}</div>` : null}
+    ${c.description ? html`<div class="small">Объяснение агента: ${c.description}</div>` : null}
+    ${c.explanation ? html`<div class="guard-opinion small"><div class="muted">мнение модели${c.explainModel ? ` (${c.explainModel})` : ''}, на решение не влияет</div>${c.explanation}</div>` : null}
+    ${c.comment && c.status !== 'open' ? html`<div class="small">Комментарий: ${c.comment}</div>` : null}
+    ${c.status === 'open' ? html`<div class="row" style="margin-top:6px">
+        ${o.once ? html`<${Act} cls="primary" path=${`/guard/cards/${c.id}/press`} body=${press('once')} ok="Разрешено один раз">Один раз<//>` : null}
+        ${o.task ? html`<${Act} path=${`/guard/cards/${c.id}/press`} body=${press('task')} ok="Разрешено на задачу">На задачу<//>` : null}
+        ${o.always ? html`<${Act} path=${`/guard/cards/${c.id}/press`} body=${press('always')} ok=${`«${c.class}» разрешено всегда`} confirm=${`Разрешать всегда класс «${c.class}»? Для всех ролей это будет уровень 3: такие команды пойдут сразу, тебе придёт только выборка. Уровень проекта может это только ужесточить.`}>Разрешать всегда<//>` : null}
+        <${Act} path=${`/guard/cards/${c.id}/explain`} body=${{}} ok="Мнение модели получено">Объяснить<//>
+        ${!o.task ? html`<span class="muted small">${c.onlyOnce ? 'для этого класса доступно только «один раз»' : 'нет открытой задачи: «на задачу» недоступно'}</span>` : null}</div>
+      <div class="row"><${TextInput} wide draft=${comment} placeholder="Комментарий агенту, если отклоняешь" />
+        <${Act} cls="danger" path=${`/guard/cards/${c.id}/press`} body=${() => press('reject', { comment: comment.value.trim() || null })} ok="Отклонено" then=${() => comment.reset('')}>Отклонить<//></div>` : null}`;
+}
 function GuardLog() {
-  const [klass, setKlass] = useState(''); const [agentF, setAgentF] = useState('');
-  const url = pq('/guard', [klass && `class=${encodeURIComponent(klass)}`, agentF && `agent=${encodeURIComponent(agentF)}`].filter(Boolean).join('&'));
-  // the log grows with every command of an agent: read again now and then (an unchanged log answers 304)
-  const q = useQuery(url, { kinds: ['project'], match: inProject(P) });
+  const [klass, setKlass] = useState(''); const [agentF, setAgentF] = useState(''); const [flag, setFlag] = useState('');
+  const url = pq('/guard', [klass && `class=${encodeURIComponent(klass)}`, agentF && `agent=${encodeURIComponent(agentF)}`, flag && `${flag}=1`].filter(Boolean).join('&'));
+  // the log grows with every command of an agent: read again now and then (an unchanged log answers 304); a "reviewed" mark comes as a change
+  const q = useQuery(url, { kinds: ['project', 'meta'], match: (it) => inProject(P)(it) && (it.kind !== 'meta' || it.id === 'guard') });
   const [older, setOlder] = useState({ items: [], next: undefined });
   // once older pages are open the first page holds still: a refresh would push rows into the gap between them
   useEffect(() => { if (older.items.length) return undefined; const t = setInterval(() => q.reload(), 10_000); return () => clearInterval(t); }, [url, older.items.length > 0]);
@@ -1033,19 +1074,100 @@ function GuardLog() {
   const next = older.next === undefined ? D.next : older.next;
   const more = async () => { const r = await get(`${url}&cursor=${encodeURIComponent(next)}`); setOlder((o) => ({ items: [...o.items, ...r.items], next: r.next })); };
   return html`<h1>Журнал команд</h1>
-    <p class="muted">Теневой режим: команды агентов в рабочих копиях классифицируются и записываются, ничего не блокируется. Секреты замаскированы до записи. Здесь последние 30 дней.</p>
+    <p class="muted">Команды агентов в рабочих копиях классифицируются и записываются, секреты замаскированы до записи. В режиме current ничего не блокируется; в режиме table команда уровня 1 останавливается до выполнения и ждёт твоего ответа на карточке. Здесь последние 30 дней. Уровень — что решает <a href="#classes">таблица классов</a>: 2 — строка на проверку, 3 — иногда попадает в выборку.</p>
+    <${GuardCards} />
+    <h2>Журнал</h2>
+    <div class="row">${[['', 'все строки'], ['review', `на проверку (${D.flags?.review ?? 0})`], ['sample', `в выборке (${D.flags?.sample ?? 0})`]].map(([f, label]) => html`<button key=${f} class=${f === flag ? 'primary' : ''} onClick=${() => setFlag(f)}>${label}</button>`)}</div>
     <div class="row">${[['', `Все (${total})`], ...order.filter((k) => D.counts[k]).map((k) => [k, `${k} (${D.counts[k]})`])].map(([k, label]) => html`<button key=${k} class=${k === klass ? 'primary' : ''} onClick=${() => setKlass(k)}>${label}</button>`)}
       <span class="grow"></span><select value=${agentF} onChange=${(e) => setAgentF(e.currentTarget.value)}><option value="">все агенты</option>${D.agents.map((a) => html`<option key=${a.id} value=${a.id}>${a.alias}</option>`)}</select></div>
     ${rows.length ? rows.map((r) => html`<details key=${r.id} class="card guard-row"><summary>
-        <div class="row"><span class="muted small">${date(r.at)}</span><b>${r.agent}</b><span class="muted small">${r.role}</span><${Chip} cls=${tone(r.class)}>${r.class}<//></div>
+        <div class="row"><span class="muted small">${date(r.at)}</span><b>${r.agent}</b><span class="muted small">${r.role}</span><${Chip} cls=${tone(r.class)}>${r.class}<//>
+          ${r.level ? html`<${Chip} cls=${LEVEL_TONE[r.level]} title=${LEVEL_RU[r.level]}>уровень ${r.level}<//>` : null}${r.level === 2 ? html`<${Chip} cls="warn">на проверку<//>` : null}${r.sample ? html`<${Chip} cls="acc">в выборке<//>` : null}
+          ${r.source === 'parser' && DECISION_RU[r.decision] ? html`<${Chip} cls=${DECISION_RU[r.decision][1]}>${DECISION_RU[r.decision][0]}<//>` : null}
+          ${r.level === 2 || r.sample ? (r.reviewedAt ? html`<span class="muted small" title=${r.reviewedBy ?? ''}>проверено ${date(r.reviewedAt)}</span>` : html`<${Act} path=${`/guard/checks/${r.id}/reviewed`} body=${{ reviewed: true }} ok="Отмечено">Проверено<//>`) : null}</div>
         <code class="cmd">${r.command}</code>${r.why ? html`<div class="small muted">${r.why}</div>` : null}</summary>
       <div class="scroll"><table class="small"><tbody><tr><th>Часть</th>${AXES.map(([, t]) => html`<th key=${t}>${t}</th>`)}<th>Класс</th><th>Причина</th></tr>
         ${r.parts.map((p, i) => html`<tr key=${i}><td><code class="cmd">${p.text}</code></td>${AXES.map(([k]) => html`<td key=${k}>${p.axes[k] ?? '—'}</td>`)}<td><${Chip} cls=${tone(p.class)}>${p.class}<//></td><td>${p.why}</td></tr>`)}</tbody></table></div></details>`)
-      : html`<${Empty}>${klass || agentF ? 'По этому отбору команд нет.' : 'Команд пока не было: журнал пишется, когда агент работает в рабочей копии.'}<//>`}
+      : html`<${Empty}>${klass || agentF || flag ? 'По этому отбору команд нет.' : 'Команд пока не было: журнал пишется, когда агент работает в рабочей копии.'}<//>`}
     ${next ? html`<button class="more" onClick=${more}>Показать ещё</button>` : null}`;
 }
 
-const VIEWS = { overview: Overview, inbox: Inbox, decisions: Decisions, messages: Messages, tasks: Tasks, team: Team, style: Style, autonomy: Autonomy, knowledge: Knowledge, feed: Feed, guard: GuardLog, world: World, goal: GoalPage, decision: DecisionPage, task: TaskPage, thread: ThreadPage };
+// ------------------------------------------------------------------ the guard's class table
+/** When the PMs get the guard's daily digest. */
+function DigestAt({ at }) {
+  const t = useDraft(at ?? '19:00');
+  return html`<div class="row small">Сводка связиста для PM каждый день в <input type="time" value=${t.value} onInput=${(e) => t.set(e.currentTarget.value)} data-dirty=${t.dirty ? '1' : null} />
+    <${Act} path="/guard/digest" body=${() => (/^\d\d:\d\d$/.test(t.value) ? { at: t.value } : false)} ok="Время сводки сохранено">Сохранить<//><span class="muted">по времени сервера</span></div>`;
+}
+const LEVEL_RU = { 1: 'карточка на каждую команду', 2: 'сразу, строка в журнале на проверку', 3: 'сразу, выборочная проверка' };
+const LEVEL_TONE = { 1: 'bad', 2: 'warn', 3: 'ok' };
+const span = ([lo, hi]) => Array.from({ length: hi - lo + 1 }, (_, i) => lo + i);
+const lines = (s) => s.split(/[\n,]+/).map((x) => x.trim()).filter(Boolean);
+
+function ClassTable() {
+  const q = useQuery(pq('/guard/table'), { kinds: ['meta', 'project'], match: (it) => inProject(P)(it) && (it.kind !== 'meta' || it.id === 'guard-table'), throttle: 500 });
+  if (!q.data) return html`<h1>Таблица классов</h1><${Loading} />`;
+  const T = q.data; const here = project()?.name ?? 'этом проекте';
+  const stored = (k, r) => T.levels.find((x) => x.klass === k && x.role === r)?.level ?? 1;
+  const own = (k, r) => T.projectLevels.find((x) => x.klass === k && x.role === r)?.level ?? null;
+  const setLevel = (body, ok) => act('POST', '/guard/levels', body).then(() => toast(ok), () => {});
+  const setAlways = (k, on, el) => {
+    if (on && !window.confirm(`Разрешать всегда «${k}»? Для всех ролей это будет уровень 3: команды идут сразу, тебе приходит только выборка. Уровень проекта может это только ужесточить.`)) { if (el) el.checked = false; return; }
+    act('POST', '/guard/allow-always', { klass: k, on }).then(() => toast(on ? `«${k}»: разрешено всегда` : `«${k}»: как в таблице`), () => {});
+  };
+  return html`<h1>Таблица классов</h1>
+    <p class="muted">Что связист решил бы для команды каждого класса. Уровень 1: карточка на каждую команду. Уровень 2: команда идёт сразу, строка журнала помечается «на проверку». Уровень 3: идёт сразу, ${Math.round(T.sample.rate * 100)}% строк попадают в выборку, не больше ${T.sample.cap} в день на всю aya (сегодня ${T.sample.today}).</p>
+    <p class="muted">В режиме current ничего не блокируется, уровень только пишется в журнал; в режиме table по нему решается, идёт ли команда сразу. Общий уровень действует во всех проектах; для проекта «${here}» можно задать свой, он важнее общего. Роль без настройки получает 1.</p>
+    <${DigestAt} at=${T.digestAt} />
+    <div class="card scroll"><table class="small"><tbody>
+      <tr><th>Класс</th><th title="Уровень 3 для всех ролей; уровень проекта может только ужесточить">Разрешать всегда</th>${T.roles.map((r) => html`<th key=${r}>${r}<div class="muted small">общий / в проекте</div></th>`)}</tr>
+      ${T.rows.map((row) => html`<tr key=${row.klass}>
+        <td><b>${row.klass}</b>${row.fixed ? html`<div class="muted small">${row.fixed}</div>` : null}</td>
+        <td>${row.allowAlwaysAllowed ? html`<label class="inline"><input type="checkbox" checked=${row.allowAlways} onChange=${(e) => setAlways(row.klass, e.currentTarget.checked, e.currentTarget)} /> всегда</label>` : html`<span class="muted small">недоступно</span>`}</td>
+        ${T.roles.map((r) => { const eff = T.effective[r]?.[row.klass] ?? 1; const fixed = row.range[0] === row.range[1]; return html`<td key=${r}>
+          ${fixed ? html`<span class="muted small">всегда ${row.range[0]}</span>` : html`<div class="row" style="gap:4px;flex-wrap:nowrap">
+            <select title="Общий уровень" value=${String(stored(row.klass, r))} onChange=${(e) => setLevel({ klass: row.klass, role: r, level: Number(e.currentTarget.value) }, 'Уровень изменён')}>${span(row.range).map((n) => html`<option key=${n} value=${String(n)}>${n}</option>`)}</select>
+            <select title=${`В проекте «${here}»`} value=${String(own(row.klass, r) ?? '')} onChange=${(e) => setLevel({ klass: row.klass, role: r, level: e.currentTarget.value ? Number(e.currentTarget.value) : null, projectId: P }, 'Уровень проекта изменён')}>${[['', 'как общий'], ...span(row.range).map((n) => [String(n), String(n)])].map(([v, t]) => html`<option key=${v} value=${v}>${t}</option>`)}</select></div>`}
+          <div><${Chip} cls=${LEVEL_TONE[eff]} title=${LEVEL_RU[eff]}>итог ${eff}<//></div></td>`; })}</tr>`)}
+    </tbody></table></div>
+    <${Section} title=${`Прод-хосты проекта «${here}»`} count=${T.prodHosts.length}>
+      <p class="muted">Чтение под /var/log и в папках проекта — prod.read; перезапуск перечисленных сервисов — prod.change; путь или сервис вне списков — неизвестный класс. Прод-хост другого проекта здесь неизвестен.</p>
+      ${T.prodHosts.map((h) => html`<${ProdHostCard} key=${h.id} h=${h} />`)}
+      <${ProdHostForm} /><//>
+    <${Section} title="Внешние хосты из списка (ext.listed)" count=${T.listedHosts.length}>
+      <p class="muted">Чтение с этих хостов — ext.read, остальные внешние — ext.read.other. Хост совпадает только целиком: без порта, регистра и точки в конце, поддомены не входят.</p>
+      <div class="card">${T.listedHosts.map((h) => html`<div class="row" key=${h.id}><code>${h.host}</code><${Chip} cls=${h.projectId ? 'acc' : ''}>${h.projectId ? 'этот проект' : 'все проекты'}<//><span class="grow"></span>
+        <${Act} method="DELETE" path=${`/guard/listed-hosts/${h.id}`} ok="Убрано из списка" confirm=${`Убрать ${h.host} из списка${h.projectId ? ' проекта' : ' для всех проектов'}?`}>Убрать<//></div>`)}</div>
+      <${ListedHostForm} /><//>`;
+}
+
+function ProdHostCard({ h }) {
+  const [edit, setEdit] = useState(false);
+  if (edit) return html`<${ProdHostForm} h=${h} done=${() => setEdit(false)} />`;
+  return html`<div class="card"><div class="row"><b><code>${h.host}</code></b><span class="grow"></span><button onClick=${() => setEdit(true)}>Изменить</button>
+      <${Act} cls="danger" method="DELETE" path=${`/guard/prod-hosts/${h.id}`} ok="Хост убран" confirm=${`Убрать прод-хост ${h.host} из проекта?`}>Убрать<//></div>
+    <div class="small">Папки: ${h.folders.length ? h.folders.map((f) => html`<code key=${f}>${f}</code> `) : html`<span class="muted">нет</span>`}</div>
+    <div class="small">Сервисы: ${h.services.length ? h.services.map((s) => html`<code key=${s}>${s}</code> `) : html`<span class="muted">нет</span>`}</div></div>`;
+}
+
+function ProdHostForm({ h, done }) {
+  const host = useDraft(h?.host ?? ''); const folders = useDraft((h?.folders ?? []).join('\n')); const services = useDraft((h?.services ?? []).join('\n'));
+  const body = () => (host.value.trim() ? { id: h?.id ?? null, projectId: P, host: host.value.trim(), folders: lines(folders.value), services: lines(services.value) } : false);
+  return html`<div class="card row top"><${Field} label="Хост"><${TextInput} draft=${host} placeholder="203.0.113.10 или app.example.com" /><//>
+    <${Field} label="Папки проекта (по строке)"><textarea rows="2" value=${folders.value} onInput=${(e) => folders.set(e.currentTarget.value)} placeholder="/srv/orders"></textarea><//>
+    <${Field} label="Сервисы (по строке)"><textarea rows="2" value=${services.value} onInput=${(e) => services.set(e.currentTarget.value)} placeholder="orders-api"></textarea><//>
+    <${Act} cls="primary" path="/guard/prod-hosts" body=${body} ok=${h ? 'Сохранено' : 'Хост добавлен'} then=${() => { if (done) done(); else { host.reset(''); folders.reset(''); services.reset(''); } }}>${h ? 'Сохранить' : 'Добавить прод-хост'}<//>
+    ${done ? html`<button onClick=${done}>Отмена</button>` : null}</div>`;
+}
+
+function ListedHostForm() {
+  const host = useDraft(''); const [scope, setScope] = useState('project');
+  return html`<div class="card row"><${Field} label="Хост"><${TextInput} draft=${host} placeholder="status.example.com" /><//>
+    <${Field} label="Для кого"><select value=${scope} onChange=${(e) => setScope(e.currentTarget.value)}><option value="project">этот проект</option><option value="all">все проекты</option></select><//>
+    <${Act} cls="primary" path="/guard/listed-hosts" body=${() => (host.value.trim() ? { host: host.value.trim(), projectId: scope === 'all' ? null : P } : false)} ok="Хост в списке" then=${() => host.reset('')}>Добавить<//></div>`;
+}
+
+const VIEWS = { classes: ClassTable, overview: Overview, inbox: Inbox, decisions: Decisions, messages: Messages, tasks: Tasks, team: Team, style: Style, autonomy: Autonomy, knowledge: Knowledge, feed: Feed, guard: GuardLog, world: World, goal: GoalPage, decision: DecisionPage, task: TaskPage, thread: ThreadPage };
 
 connect();
 render(html`<${App} />`, document.getElementById('root'));

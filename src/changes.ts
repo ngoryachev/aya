@@ -10,7 +10,10 @@ export interface ChangeBatch { epoch: string; rev: number; items: ChangeItem[] }
 
 /** Tables that are the console's own business but not an entity of their own. */
 const META_TABLES = new Set(['personas', 'roles', 'autonomy', 'project_autonomy', 'style_lessons', 'knowledge', 'schedules', 'packages', 'gaps', 'report_settled', 'person_proposals', 'nodes', 'tracker_issues',
+  'guard_classes', 'guard_levels', 'guard_project_levels', 'guard_prod_hosts', 'guard_listed_hosts',
   'memory_sections', 'memory_topics', 'memory_rules', 'memory_versions', 'memory_changes']);
+/** The guard's class table and hosts: one read of the console, `guard-table`. */
+const GUARD_TABLE = new Set(['guard_classes', 'guard_levels', 'guard_project_levels', 'guard_prod_hosts', 'guard_listed_hosts']);
 /** Compressed memory: one read per section, `memory`, in the section's project. */
 const MEMORY_TABLES = new Set(['memory_sections', 'memory_topics', 'memory_rules', 'memory_versions', 'memory_changes']);
 /** The settings of memory compression. */
@@ -59,6 +62,11 @@ export function changeItems(team: Team, w: WriteInfo): ChangeItem[] {
     case 'settings': { const kind = SETTINGS[w.id ?? '']; return kind ? [{ kind, id: kind === 'meta' ? w.id : null, projectId: null }] : []; }
     // the log itself is read through its own stream; only a report of an agent is something the owner acts on
     case 'events': return col('type') === 'agent.report' ? [{ kind: 'meta', id: 'reports', projectId: col('project_id') }] : [];
+    // a new row of the check log is read by the page's own polling; only the owner's "reviewed" mark is told at once
+    case 'guard_checks': return 'reviewed_at' in w.cols ? [{ kind: 'meta', id: 'guard', projectId: own('guard_checks') }] : [];
+    // the cards of stopped commands and the grants on them: one read of the console, `guard-cards` (not META_TABLES:
+    // their id is fixed and their project is read from the row)
+    case 'guard_cards': case 'guard_grants': return [{ kind: 'meta', id: 'guard-cards', projectId: own(w.table) }];
     default: {
       if (!META_TABLES.has(w.table)) return [];
       if (MEMORY_TABLES.has(w.table)) {
@@ -67,10 +75,10 @@ export function changeItems(team: Team, w: WriteInfo): ChangeItem[] {
         if ((!scope || !owner) && w.id) { const r = db.query<{ scope: string; owner_id: string }>(`SELECT scope, owner_id FROM ${w.table} WHERE id = ?`, w.id)[0]; scope = r?.scope ?? null; owner = r?.owner_id ?? null; }
         return [{ kind: 'meta', id: 'memory', projectId: scope === 'project' ? owner : owner ? projectOf('agents', owner) : null }];
       }
-      const hasProject = ['schedules', 'packages', 'gaps', 'person_proposals', 'knowledge', 'project_autonomy'].includes(w.table);
+      const hasProject = ['schedules', 'packages', 'gaps', 'person_proposals', 'knowledge', 'project_autonomy', 'guard_project_levels', 'guard_prod_hosts', 'guard_listed_hosts'].includes(w.table);
       const projectId = w.table === 'report_settled' ? (db.query<{ p: string | null }>('SELECT project_id p FROM events WHERE id = ?', col('event_id'))[0]?.p ?? null)
         : hasProject ? (w.table === 'project_autonomy' ? col('project_id') : own(w.table)) : null;
-      return [{ kind: 'meta', id: w.table === 'project_autonomy' || w.table === 'autonomy' ? 'autonomy' : w.id, projectId }];
+      return [{ kind: 'meta', id: w.table === 'project_autonomy' || w.table === 'autonomy' ? 'autonomy' : GUARD_TABLE.has(w.table) ? 'guard-table' : w.id, projectId }];
     }
   }
 }
@@ -133,6 +141,8 @@ export const DEPS = {
   packages: ['packages', 'tasks'],
   schedules: ['schedules', 'agents', 'watch_state'],
   guard: ['guard_checks', 'agents', 'roles'],
+  guardTable: ['guard_classes', 'guard_levels', 'guard_project_levels', 'guard_prod_hosts', 'guard_listed_hosts', 'guard_checks', 'roles', 'projects', 'settings:guard.digest_at'],
+  guardCards: ['guard_cards', 'guard_grants', 'agents', 'tasks', 'guard_classes'],
   memoryState: ['memory_sections', 'memory_topics', 'memory_rules', 'memory_versions', 'memory_changes', 'projects', 'agents', 'settings:quota.hold', ...MEMORY_SETTINGS.map((k) => `settings:${k}` as const)],
   memoryReport: ['memory_sections', 'memory_topics', 'memory_rules', 'memory_versions', 'projects', 'agents', ...MEMORY_SETTINGS.map((k) => `settings:${k}` as const)],
 } as const satisfies Record<string, readonly string[]>;

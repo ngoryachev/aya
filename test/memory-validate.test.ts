@@ -133,6 +133,31 @@ describe('memory pass answer: checks in code', () => {
     expect(v.result.topics.map((t) => t.slug)).toEqual(['deploy']);   // the redirect to it goes too
   });
 
+  it('a removal of part of a topic does not drop the rest of it: the topic is dropped only when all of its text is removed', () => {
+    // deploy is «Выкладка по пятницам. Делает Вера.»; only the first sentence is removed and the topic left out
+    expect(code(mut((a) => { a.topics = [a.topics[1]]; a.changes = [{ kind: 'removed', topic: 'deploy', before: 'Выкладка по пятницам.', after: '', reason: 'устарело', source_ref: `entry:${H(1)}` }]; a.consumed[0].to = 'ids'; }))).toBe('topic_lost');
+    // both sentences removed: the whole text is gone, the topic may go
+    const all = validate(mut((a) => { a.topics = [a.topics[1]]; a.consumed[0].to = 'ids'; a.changes = [
+      { kind: 'removed', topic: 'deploy', before: 'Выкладка по пятницам.', after: '', reason: 'устарело', source_ref: `entry:${H(1)}` },
+      { kind: 'removed', topic: 'deploy', before: 'Делает Вера.', after: '', reason: 'устарело', source_ref: `entry:${H(1)}` }]; }), ctxOf());
+    expect(all.ok && all.result.deleted).toEqual(['deploy']);
+  });
+
+  it('withdrawn_ignored: the removal must be on the withdrawn entry\'s topic', () => {
+    const w = ctxOf({ withdrawn: [{ hash: H(5), text: '- 2026-02-01: Делает Вера.', to: 'deploy' }] });
+    expect(code(mut((a) => { a.topics[1] = { slug: 'ids', text: 'UUID.' }; a.changes.push({ kind: 'removed', topic: 'ids', before: 'UUID v7.', after: 'UUID.', reason: 'не та тема', source_ref: `withdrawn:${H(5)}` }); }), w)).toBe('withdrawn_ignored');
+  });
+
+  it('a rule replacement the owner declined is not asked again: dropped silently', () => {
+    const c = { ...ctxOf(), declinedConflicts: [{ ruleId: 'mr_a', sourceHash: H(2), text: 'Новое правило.' }] };
+    const again = validate(mut((a) => { a.rule_conflicts = [{ rule_id: 'mr_a', new_text: 'Новое правило, другими словами.', source_ref: `entry:${H(2)}`, reason: 'r' }]; }), c);
+    expect(again.ok && again.result.ruleConflicts).toEqual([]);
+    const sameText = validate(mut((a) => { a.rule_conflicts = [{ rule_id: 'mr_a', new_text: 'новое  правило.', source_ref: `entry:${H(1)}`, reason: 'r' }]; }), c);
+    expect(sameText.ok && sameText.result.ruleConflicts).toEqual([]);
+    const other = validate(mut((a) => { a.rule_conflicts = [{ rule_id: 'mr_a', new_text: 'Совсем другое.', source_ref: `entry:${H(1)}`, reason: 'r' }]; }), c);
+    expect(other.ok && other.result.ruleConflicts).toHaveLength(1);
+  });
+
   it('repeat_restored: what the owner put back needs an entry dated on or after the restore', () => {
     const restored = [{ kind: 'removed', topic: 'deploy', before: 'по пятницам', after: '', restored_at: '2026-03-05T10:00:00.000Z' }];
     expect(code(good(), ctxOf({ restored_changes: restored }))).toBe('repeat_restored');

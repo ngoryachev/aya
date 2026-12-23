@@ -264,6 +264,57 @@ describe('memory compression: disputes, restores, withdrawn entries, rules', () 
   });
 });
 
+describe('memory compression: the owner acting while a pass runs', () => {
+  it('entries withdrawn or deleted while the pass runs are kept for the next pass; only the ones it was given are cleared', async () => {
+    const m = memTeam();
+    m.note('Старая запись А.'); m.note('Старая запись Б.');
+    await goLive(m);
+    const withdraw = (part: string) => { const b = m.project().memory; const a = b.split('\n').filter((l) => !l.includes(part)).join('\n'); m.team.memory.journalEdited('project', m.p.id, b, a); m.db.update('projects', m.p.id, { memory: a }); };
+    withdraw('запись А');
+    m.note('Новая запись.');
+    m.model.answers.push((input) => {
+      // the owner edits the journal while the model works: another old entry, and the new tail entry
+      withdraw('запись Б'); withdraw('Новая запись');
+      return { output: plainAnswer(input, { topics: [{ slug: 'notes', text: 'Старая запись Б.\nНовая запись.' }],
+        changes: [{ kind: 'removed', topic: 'notes', before: 'Старая запись А.', after: '', reason: 'снята', source_ref: `withdrawn:${input.withdrawn[0]!.hash}` }] }) };
+    });
+    expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
+    const w = m.team.memory.section('project', m.p.id).withdrawn;
+    expect(w.map((x) => x.text).sort()).toEqual([expect.stringContaining('Новая запись.'), expect.stringContaining('Старая запись Б.')]);
+    expect(Object.keys(m.team.memory.live('project', m.p.id)!.consumed)).toHaveLength(0);
+  });
+
+  it('a pin, a dispute answer or a rule taken away while the pass runs makes it stale, not a failure', async () => {
+    const m = memTeam();
+    m.note('Запись.');
+    await goLive(m);
+    m.note('Ещё запись.');
+    m.model.answers.push((input) => { m.team.memory.pin('project', m.p.id, 'notes', 'index'); return { output: plainAnswer(input) }; });
+    const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
+    expect(r).toMatchObject({ status: 'stale' });
+    expect(m.team.memory.topics('project', m.p.id)[0]).toMatchObject({ pin: 'index' });
+    expect(m.team.memory.section('project', m.p.id).fails).toBe(0);
+  });
+
+  it('a declined rule replacement proposed again is dropped: no new question to the owner', async () => {
+    const m = memTeam();
+    m.note('Владелец: релизы по средам.');
+    await goLive(m, 'project', m.p.id, (input) => ({ topics: [{ slug: 'notes', title: 'З', summary: 's', place: 'body', text: '—' }], consumed: [{ hash: input.tail[0]!.hash, to: 'rule' }], ...NONE, rules_new: [{ text: 'Релизы по средам.', source_hash: input.tail[0]!.hash }] }));
+    const rule = m.team.memory.rules('project', m.p.id, ['approved'])[0]!;
+    m.note('Владелец: релизы теперь по четвергам.');
+    const conflict = (input: PassInput) => ({ output: plainAnswer(input, { rule_conflicts: [{ rule_id: rule.id, new_text: 'Релизы по четвергам.', source_ref: `entry:${input.tail.find((e) => e.text.includes('четвергам'))!.hash}`, reason: 'новое указание' }] }) });
+    m.model.answers.push(conflict);
+    expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
+    m.team.memory.answerConflict(m.team.memory.rules('project', m.p.id, ['proposed'])[0]!.id, false);
+    // the entry is back in the tail (edit 2); the model raises the same conflict again
+    expect(m.team.memory.tail('project', m.p.id).map((e) => e.text)).toEqual([expect.stringContaining('четвергам')]);
+    m.model.answers.push(conflict);
+    expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
+    expect(m.team.memory.rules('project', m.p.id, ['proposed'])).toEqual([]);
+    expect(events(m, 'memory.dispute')).toHaveLength(1);
+  });
+});
+
 describe('memory compression: failures and limits', () => {
   it('two rejected passes in a row tell the owner; a good pass resets the count', async () => {
     const m = memTeam();

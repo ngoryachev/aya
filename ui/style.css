@@ -165,7 +165,9 @@ button.more { display: block; margin: 4px 0 16px; }
 .gw-b-external { background: var(--b-external-soft); border-color: var(--b-external); border-style: dashed; border-left-style: solid; }
 .gw-done { opacity: .6; } .gw-done .gw-ext { text-decoration: line-through; }
 @media (max-width: 760px) { .gw-track { flex-basis: 160px; min-width: 160px; } }
-.guard-row > summary { color: inherit; } .guard-row code.cmd, td code.cmd { white-space: pre-wrap; word-break: break-all; }
+.guard-row > summary { color: inherit; } .guard-row code.cmd, td code.cmd, .guard-card code.cmd { white-space: pre-wrap; word-break: break-all; }
+.guard-card code.cmd { display: block; margin: 6px 0; }
+.guard-opinion { margin-top: 6px; padding: 6px 8px; border-left: 3px dashed var(--accent); background: var(--accent-soft); }
 
 /* compressed memory */
 .mem > .card + .card { margin-top: 8px; }

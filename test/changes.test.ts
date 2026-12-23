@@ -89,6 +89,13 @@ describe('changed', () => {
     db.update('tasks', landing.id, { intake: { ready: true, gaps: [] } });
     await team.exec.start(landing.id, dasha.id, 'сделай'); await team.exec.sync(); team.setTaskStatus(landing.id, 'done', OWNER);
     const role = db.one<{ id: string }>('roles', "name = 'pm'")!;
+    // the guard's table: a host of each list to remove, and a log row to mark
+    const prodHost = team.guardHosts.setProdHost({ projectId: P, host: '198.51.100.7', folders: ['/srv/demo'], services: ['demo-api'] });
+    const listedHost = team.guardHosts.addListed({ host: 'status.example.com', projectId: P });
+    db.insert('guard_checks', { id: 'gc_mark', at: now(), toolUseId: null, command: 'git push origin feat', class: 'repo.write', parts: [], source: 'parser', decision: 'shadow', mode: 'current', agentId: dasha.id, role: 'developer', projectId: P, taskId: null, why: null, parserVersion: 'x', classesVersion: 1, level: 2, sample: false });
+    // a stopped command of the guard: a card on that row, and a model for its "Explain"
+    const card = team.guardCards.open({ agentId: dasha.id, role: 'developer', projectId: P, taskId: null, mode: 'table', klass: 'repo.write', call: { kind: 'shell', command: 'git push origin feat' }, hash: 'h_demo' }, { why: 'уровень 1', guardRowId: 'gc_mark' });
+    team.guardCards.explainer = { model: 'stub-model', explain: async () => 'Отправляет ветку feat на удалённый репозиторий.' };
 
     // compressed memory: an agent's section live after two passes, with a change, a dispute and a rule conflict (invented)
     const memModel = new FakeCompressModel(); team.memory.compressor = new MemoryCompressor(team, memModel);
@@ -124,6 +131,7 @@ describe('changed', () => {
       { route: 'DELETE /api/secrets/:name', run: () => call('DELETE', '/secrets/X_KEY'), want: 'none', note: 'keys live in a file, not in the database' },
       { route: 'POST /api/knowledge/learn', run: () => call('POST', '/knowledge/learn', {}), want: [{ kind: 'meta', id: 'learn.last_result' }] },
       { route: 'POST /api/knowledge/:id/revert', run: () => call('POST', `/knowledge/${kn.id}/revert`, { reason: 'misread' }), want: [{ kind: 'meta', id: kn.id }] },
+      { route: 'PATCH /api/knowledge/:id', run: () => call('PATCH', `/knowledge/${kn.id}`, { text: 'Пиши людям коротко и по делу.' }), want: [{ kind: 'meta', id: kn.id }] },
       { route: 'POST /api/knowledge/:id/restore', run: () => call('POST', `/knowledge/${kn.id}/restore`, {}), want: [{ kind: 'meta', id: kn.id }] },
       { route: 'POST /api/setup/import', run: () => call('POST', '/setup/import', { format: 'aya-setup', version: 1, globalMemory: 'из файла' }), want: [{ kind: 'meta', id: 'memory' }] },
       { route: 'POST /api/gaps/:id/close', run: () => call('POST', `/gaps/${gap.id}/close`, { note: 'дали доступ' }), want: [{ kind: 'meta', id: gap.id, projectId: P }, { kind: 'agent', id: dasha.id }] },
@@ -142,6 +150,16 @@ describe('changed', () => {
       { route: 'POST /api/decisions/:id/resume', run: () => call('POST', `/decisions/${dLater.id}/resume`), want: [{ kind: 'decision', id: dLater.id, projectId: P }] },
       { route: 'POST /api/decisions/:id/cancel', run: () => call('POST', `/decisions/${dCancel.id}/cancel`, {}), want: [{ kind: 'decision', id: dCancel.id, projectId: P }] },
       { route: 'POST /api/autonomy', run: () => call('POST', '/autonomy', { roleId: role.id, klass: 'process', level: 2, projectId: P }), want: [{ kind: 'meta', id: 'autonomy', projectId: P }] },
+      { route: 'POST /api/guard/levels', run: () => call('POST', '/guard/levels', { klass: 'repo.write', role: 'developer', level: 3, projectId: P }), want: [{ kind: 'meta', id: 'guard-table', projectId: P }] },
+      { route: 'POST /api/guard/allow-always', run: () => call('POST', '/guard/allow-always', { klass: 'repo.read', on: true }), want: [{ kind: 'meta', id: 'guard-table' }] },
+      { route: 'POST /api/guard/prod-hosts', run: () => call('POST', '/guard/prod-hosts', { projectId: P, host: '203.0.113.10', folders: ['/srv/orders'], services: ['orders-api'] }), want: [{ kind: 'meta', id: 'guard-table', projectId: P }] },
+      { route: 'DELETE /api/guard/prod-hosts/:id', run: () => call('DELETE', `/guard/prod-hosts/${prodHost.id}`), want: [{ kind: 'meta', id: 'guard-table' }] },
+      { route: 'POST /api/guard/listed-hosts', run: () => call('POST', '/guard/listed-hosts', { host: 'docs.example.org', projectId: null }), want: [{ kind: 'meta', id: 'guard-table' }] },
+      { route: 'DELETE /api/guard/listed-hosts/:id', run: () => call('DELETE', `/guard/listed-hosts/${listedHost.id}`), want: [{ kind: 'meta', id: 'guard-table' }] },
+      { route: 'POST /api/guard/cards/:id/explain', run: () => call('POST', `/guard/cards/${card.id}/explain`, {}), want: [{ kind: 'meta', id: 'guard-cards', projectId: P }] },
+      { route: 'POST /api/guard/cards/:id/press', run: () => call('POST', `/guard/cards/${card.id}/press`, { action: 'once' }), want: [{ kind: 'meta', id: 'guard-cards', projectId: P }, { kind: 'agent', id: dasha.id }] },
+      { route: 'POST /api/guard/digest', run: () => call('POST', '/guard/digest', { at: '18:30' }), want: 'none', note: 'a setting of the guard: the class table page reads it with its ETag' },
+      { route: 'POST /api/guard/checks/:id/reviewed', run: () => call('POST', '/guard/checks/gc_mark/reviewed', { reviewed: true }), want: [{ kind: 'meta', id: 'guard', projectId: P }] },
       { route: 'POST /api/messages/:id/approve', run: () => call('POST', `/messages/${mApprove.id}/approve`, {}), want: [{ kind: 'message', id: mApprove.id, projectId: P }] },
       { route: 'POST /api/messages/:id/reject', run: () => call('POST', `/messages/${mReject.id}/reject`, { reason: 'нет' }), want: [{ kind: 'message', id: mReject.id, projectId: P }] },
       { route: 'POST /api/reports/:id/settle', run: () => call('POST', `/reports/${report.id}/settle`, {}), want: [{ kind: 'meta', projectId: P }] },
@@ -242,6 +260,7 @@ describe('changed', () => {
         try { return await as(pm, 'artifact_read', { url: 'https://claude.ai/artifact/Fix1' })(); } finally { globalThis.fetch = real; }
       }, want: 'none' },
       { tool: 'outside_read', run: as(pm, 'outside_read', { request: 'прочитай канал', reason: 'нужно для задачи' }), want: [{ kind: 'message', projectId: P }] },
+      { tool: 'outside_call', run: as(pm, 'outside_call', { server: 'Acme Notes', tool: 'notes_search', params: { q: 'релиз' }, why: 'нужно для задачи' }), want: 'none', note: 'no hand in tests: hand_off; its log row is not a change the console is told about, as for every new log row' },
       { tool: 'agent_message', run: as(pm, 'agent_message', { to: 'Тимур', text: 'посмотри задачу' }), want: [{ kind: 'agent', id: lead.id, projectId: P }] },
       { tool: 'memory_append', run: async () => { await as(pm, 'memory_append', { scope: 'agent', text: 'своё' })(); await as(pm, 'memory_append', { scope: 'project', text: 'общее' })(); await as(pm, 'memory_append', { scope: 'role', text: 'роли' })(); }, want: [{ kind: 'agent', id: pm.id, projectId: P }, { kind: 'project', id: P }, { kind: 'meta', id: pm.roleId }] },
       { tool: 'memory_read', run: as(pm, 'memory_read', { slug: 'notes' }), want: 'none' },

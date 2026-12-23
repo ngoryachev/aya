@@ -73,7 +73,7 @@ export function consoleApi(team: Team, runtime: Runtime) {
         proposedPivotal: d.proposedPivotal, proposedDecider: d.proposedDecider, proposedDeciderName: d.proposedDecider.kind === 'self' ? all.find((a) => a.id === d.agentId)?.alias ?? 'агент' : d.proposedDecider.kind === 'agent' ? all.find((a) => a.id === d.proposedDecider.id)?.alias ?? 'агент' : d.proposedDecider.kind === 'persona' && d.proposedDecider.id ? team.persona(d.proposedDecider.id).name : 'владелец',
         executorUrl: t ? team.exec.pageUrl(t) : null, prUrl: t?.prUrl ?? null }; })),
       ...ps.flatMap((p) => team.gateway.messages(p.id, 'pending_approval').map((m) => ({ projectId: p.id, project: p.name, kind: 'message' as const, page: 'messages', id: m.id, at: m.createdAt, title: m.draftText.replace(/\s+/g, ' ').slice(0, 200), draft: m.draftText,
-        by: all.find((a) => a.id === m.agentId)?.alias ?? '', to: m.action?.type === 'tracker_update' ? `трекер ${m.action.key}` : m.action?.type === 'tracker_create' ? `трекер ${m.action.project}, новая задача` : m.action?.type === 'thread_reply' ? `тред в канале ${m.action.conversation}` : m.action?.type === 'reaction' ? `реакция в канале ${m.action.conversation}` : m.kind === 'read' ? 'чтение Slack' : m.action ? 'канал ревью' : m.personaId ? team.persona(m.personaId).name : '' }))),
+        by: all.find((a) => a.id === m.agentId)?.alias ?? '', to: m.action?.type === 'tracker_update' ? `трекер ${m.action.key}` : m.action?.type === 'tracker_create' ? `трекер ${m.action.project}, новая задача` : m.action?.type === 'thread_reply' ? `тред в канале ${m.action.conversation}` : m.action?.type === 'reaction' ? `реакция в канале ${m.action.conversation}` : m.kind === 'read' ? 'чтение Slack' : m.action?.type === 'outside_call' ? `коннектор ${m.action.server} / ${m.action.tool}` : m.action ? 'канал ревью' : m.personaId ? team.persona(m.personaId).name : '' }))),
       // finished work the owner merges himself: it goes nowhere until he does
       ...ps.filter((p) => p.mergeBy === 'owner').flatMap((p) => team.tasks(p.id).filter((t) => (t.executorRef || t.prUrl) && t.executorKind !== 'review' && !t.merged && !team.prClosed(t) && (t.status === 'verify' || t.status === 'done')).map((t) => ({
         projectId: p.id, project: p.name, kind: 'merge' as const, page: 'tasks', id: t.id, title: t.title, at: t.updatedAt, status: t.status, prUrl: t.prUrl, executorUrl: team.exec.pageUrl(t),
@@ -317,29 +317,59 @@ export function consoleApi(team: Team, runtime: Runtime) {
   const agents = (q?: string | null) => { const projectId = projectIdOf(q); return { projectId, agents: projectId ? agentsOf(projectId, 1500) : [] }; };
 
   // ------------------------------------------------------------------ the guard's check log
-  /** The shadow log of the agents' shell commands, newest first, in pages: filtered by class and agent, with counts by class. Last 30 days (the rest is archived). */
-  function guardChecks(q: string | null | undefined, klass?: string, agentId?: string, c?: string, limit?: string) {
+  /**
+   * The shadow log of the agents' shell commands, newest first, in pages: filtered by class, agent, rows for review
+   * (level 2) and rows in the spot check, with counts by class and of the two flags. Last 30 days (the rest is archived).
+   */
+  // a hand call that did not run (it waits for the owner, was refused, or the hand was off) is nothing to review
+  // nor is one the owner approved before it ran (its run row: decision 'run' with the approval's request id)
+  const FINAL_REVIEW = "level = 2 AND COALESCE(outcome, 'ok') IN ('ok', 'error') AND NOT (source = 'hand' AND decision = 'run' AND request_id IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM guard_checks m WHERE m.check_id = guard_checks.id)";
+  function guardChecks(q: string | null | undefined, klass?: string, agentId?: string, c?: string, limit?: string, f: { review?: boolean; sample?: boolean } = {}) {
     const projectId = projectIdOf(q);
-    const empty = { projectId, items: [], next: null, classes: CLASSES, strictness: STRICTNESS, counts: {} as Record<string, number>, agents: [] as { id: string; alias: string }[] };
+    const empty = { projectId, items: [], next: null, classes: CLASSES, strictness: STRICTNESS, counts: {} as Record<string, number>, flags: { review: 0, sample: 0 }, agents: [] as { id: string; alias: string }[] };
     if (!projectId) return empty;
     const projectAgents = team.agents(projectId).map((a) => ({ id: a.id, alias: a.alias }));
     if (klass && !(CLASSES as readonly string[]).includes(klass)) return { ...empty, agents: projectAgents };
     const where = ['project_id = ?']; const params: SqlValue[] = [projectId];
     if (agentId) { where.push('agent_id = ?'); params.push(agentId); }
-    // a command counts once: the model's second opinion on it is a row of its own
-    const counts = Object.fromEntries(db.query<{ k: string; n: number }>(`SELECT class k, COUNT(*) n FROM guard_checks WHERE ${where.join(' AND ')} AND source = 'parser' GROUP BY class`, ...params).map((r) => [r.k, r.n]));
+    const flagRow = db.query<{ review: number | null; sample: number | null }>(`SELECT SUM(${FINAL_REVIEW}) review, SUM(sample) sample FROM guard_checks WHERE ${where.join(' AND ')}`, ...params)[0];
+    const flags = { review: flagRow?.review ?? 0, sample: flagRow?.sample ?? 0 };
+    // "for review" is level 2 of the final row of a command (derived from the level, not stored): a parser row that
+    // the model reviewed counts by the model's row, so a command is listed and counted once
+    if (f.review) where.push(FINAL_REVIEW);
+    if (f.sample) where.push('sample = 1');
+    // a command counts once in the class counts: the model's second opinion on it is a row of its own
+    const counts = Object.fromEntries(db.query<{ k: string; n: number }>(`SELECT class k, COUNT(*) n FROM guard_checks WHERE ${where.join(' AND ')} AND (source = 'parser' OR (source = 'hand' AND outcome IN ('ok', 'error'))) GROUP BY class`, ...params).map((r) => [r.k, r.n]));
     if (klass) { where.push('class = ?'); params.push(klass); }
     const n = limitOf(limit); const k = after(cursor.decode(c), 'at', 'id');
     const rows = db.all<GuardCheckRow>('guard_checks', `${where.join(' AND ')}${k.sql} ORDER BY at DESC, id DESC LIMIT ${n + 1}`, ...params, ...k.params);
     const page = rows.slice(0, n); const last = page[page.length - 1];
     const alias = new Map(projectAgents.map((a) => [a.id, a.alias]));
     return {
-      projectId, classes: CLASSES, strictness: STRICTNESS, counts, agents: projectAgents,
-      items: page.map((r) => ({ id: r.id, at: r.at, toolUseId: r.toolUseId, command: r.command, class: r.class, parts: r.parts ?? [], why: r.why, mode: r.mode, decision: r.decision, source: r.source, agentId: r.agentId, agent: alias.get(r.agentId) ?? r.agentId, role: r.role, taskId: r.taskId })),
+      projectId, classes: CLASSES, strictness: STRICTNESS, counts, flags, agents: projectAgents,
+      items: page.map((r) => ({ id: r.id, at: r.at, toolUseId: r.toolUseId, command: r.command, class: r.class, parts: r.parts ?? [], why: r.why, mode: r.mode, decision: r.decision, source: r.source, agentId: r.agentId, agent: alias.get(r.agentId) ?? r.agentId, role: r.role, taskId: r.taskId,
+        level: r.level ?? null, sample: !!r.sample, reviewedBy: r.reviewedBy ?? null, reviewedAt: r.reviewedAt ?? null,
+        server: r.server ?? null, tool: r.tool ?? null, outcome: r.outcome ?? null, error: r.error ?? null, requestId: r.requestId ?? null })),
       next: rows.length > n && last ? cursor.encode(last.at, last.id) : null,
     };
   }
 
-  return { projectIdOf, assignmentsOf, exportAll, agentsOf, metrics, meta, summary, tasks, task, decisions, decision, messages, message, thread, messageStats, inbox, assignments, assignment, projectMemory, globalMemory, agentMemory, roleText, lessons, autonomy, knowledge, world, packages, agents, guardChecks };
+  /** The guard's class table with the hosts of the project: what the "Таблица классов" page shows. */
+  function guardTable(q: string | null | undefined) {
+    const projectId = projectIdOf(q);
+    return { ...team.guardTable.view(projectId), prodHosts: projectId ? team.guardHosts.prodHosts(projectId) : [], listedHosts: team.guardHosts.listedHosts(projectId), digestAt: team.guardDigest.at() };
+  }
+
+  /**
+   * The cards of stopped commands of a project: open ones, or (`all`) the latest answered too. Each carries the
+   * answers it offers now (`options`, from the one function the server checks every press against) and the service
+   * model's opinion apart from everything else.
+   */
+  function guardCards(q: string | null | undefined, status?: string) {
+    const projectId = projectIdOf(q);
+    return { projectId, mode: db.setting('guard') === 'table' ? 'table' : 'current', cards: projectId ? team.guardCards.list(projectId, status === 'all' ? 'all' : 'open') : [] };
+  }
+
+  return { projectIdOf, assignmentsOf, exportAll, agentsOf, metrics, meta, summary, tasks, task, decisions, decision, messages, message, thread, messageStats, inbox, assignments, assignment, projectMemory, globalMemory, agentMemory, roleText, lessons, autonomy, knowledge, world, packages, agents, guardChecks, guardTable, guardCards };
 }
 export type ConsoleApi = ReturnType<typeof consoleApi>;
