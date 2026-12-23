@@ -7,6 +7,7 @@ import { classify, defaultTmpDirs, PARSER_VERSION, unknownVerdict, type GuardEnv
 import { mask } from './mask.js';
 import { compareByLevels, DEFAULT_LEVELS, type Level, type Levels } from './table.js';
 import { MODEL_TIMEOUT_MS, modelStep, type ModelCache, type ServiceClassifier } from './model.js';
+import type { GuardAction } from './decide.js';
 
 const run = promisify(execFile);
 
@@ -28,11 +29,20 @@ export const guardMode = (db: { setting(key: string): string | null }): GuardMod
  */
 export interface GuardCheckRow {
   id: string; at: string; toolUseId: string | null; command: string; class: ClassId; parts: Part[];
-  source: 'parser' | 'model'; checkId: string | null; decision: 'shadow'; mode: GuardMode;
+  source: 'parser' | 'model' | 'hand'; checkId: string | null; decision: GuardDecisionValue; mode: GuardMode;
   agentId: string; role: string; projectId: string; taskId: string | null;
   why: string | null; parserVersion: string; classesVersion: number;
   level: Level; sample: boolean; reviewedBy?: string | null; reviewedAt?: string | null;
+  /** Hand rows only (source 'hand'): the connector server and tool, what came of the call, the masked error, the approval's message. */
+  server?: string | null; tool?: string | null; outcome?: HandOutcome | null; error?: string | null; requestId?: string | null;
 }
+/**
+ * The `decision` of a log row, one vocabulary for the guard's parts: `shadow` (the shell hook only watches), `pending`,
+ * the decision point's actions, and `passed_once` / `passed_task` (a grant of the owner was spent on the row).
+ */
+export type GuardDecisionValue = 'shadow' | 'pending' | GuardAction | 'passed_once' | 'passed_task';
+/** What came of a hand call, as its log row says. */
+export type HandOutcome = 'ok' | 'error' | 'pending' | 'refused' | 'hand_off';
 
 /** What a turn hands the hook: who runs the commands, where, what to mask, and where the rows go. */
 export interface GuardRunCtx {

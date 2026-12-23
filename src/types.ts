@@ -230,7 +230,8 @@ export interface Decision {
 }
 
 /** `read` is a request to read the outside world (the owner's Slack): the same door as writing, its own approval rule. */
-export type MessageKind = 'decision_package' | 'question' | 'status' | 'qa_handoff' | 'tracker' | 'tracker_status' | 'read' | 'review_mark' | 'review_request' | 'thread_reply' | 'reaction';
+/** `outside_call`: a call of a connector tool through the guard's hand, waiting for the owner (and its result, incoming). */
+export type MessageKind = 'decision_package' | 'question' | 'status' | 'qa_handoff' | 'tracker' | 'tracker_status' | 'read' | 'review_mark' | 'review_request' | 'thread_reply' | 'reaction' | 'outside_call';
 export type MessageStatus = 'pending_contact' | 'pending_approval' | 'sent' | 'blocked' | 'rejected' | 'received';
 export interface Message {
   id: string; projectId: string; direction: 'out' | 'in'; channel: string;
@@ -253,7 +254,11 @@ export interface Message {
     /** a message to a person in one of the team's chat channels, mentioning them, instead of a direct message */
     | { type: 'channel_post'; conversation: string }
     /** a standing read: a watcher reads these Slack sources by the clock; the request waits for the owner, the finds are its results */
-    | { type: 'watch'; scheduleId: string } | null;
+    | { type: 'watch'; scheduleId: string }
+    /** a call of a connector tool the guard put to the owner: on approval the hand makes exactly this call */
+    | { type: 'outside_call'; server: string; tool: string; params: Record<string, unknown>; klass: string; hash: string; guardRowId: string; why: string }
+    /** a read of Slack in `table` mode: one read tool with its parameters, made by the hand, no model */
+    | { type: 'hand_read'; tool: string; params: Record<string, unknown> } | null;
   createdAt: string; sentAt: string | null;
   /** who wrote an incoming message: in a channel's thread anyone may answer, not only a known person */
   author?: string | null;

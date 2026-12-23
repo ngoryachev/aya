@@ -6,7 +6,14 @@ import { promisify } from 'node:util';
 import { PREVIEW, newId, now } from './db.js';
 import type { Agent, Contact, Decision, Message, MessageKind, Persona, Project, StyleLesson, TrackerIssue } from './types.js';
 import { OWNER, SYSTEM, TeamError, type Team } from './team.js';
-import type { Reader, WatchRead, WatchReadResult } from './connector.js';
+import { MAX_READ_CHARS, READ, SERVER, SLACK, type Reader, type WatchRead, type WatchReadResult } from './connector.js';
+import { guardMode } from './guard/hook.js';
+import type { ClassId } from './guard/axes.js';
+import { HandOff, wrapExternal } from './hand.js';
+import { HandSlackChannel } from './hand-slack.js';
+
+/** The Slack read tools an agent may name in `outside_read` in `table` mode, by their short names. */
+export const READ_TOOLS = READ.map((t) => t.slice(SLACK.length));
 
 /** A way to reach people. Real adapters (Slack, mail) implement this; the mock one only records. */
 export interface Channel {
@@ -572,12 +579,21 @@ export class Gateway {
    * An agent asks to read something outside. Let through at once the result is returned; when the owner wants to see
    * such requests first, the agent is woken with the result after the approval.
    */
-  async submitRead(input: { agentId: string; request: string; reason: string; taskId?: string | null }): Promise<{ request: Message; result: Message | null }> {
+  async submitRead(input: { agentId: string; request: string; reason: string; taskId?: string | null; tool?: string | null; params?: Record<string, unknown> | null }): Promise<{ request: Message; result: Message | null }> {
     const { team } = this; const agent = team.agent(input.agentId);
-    if (!this.reader) throw new TeamError('чтение внешнего мира не подключено');
+    // `table`: the hand reads, one read tool with its parameters, no model; `current`: the connector session, as before
+    const hand = this.handFor();
+    let action: Message['action'] = null;
+    if (hand) {
+      const tool = input.tool?.trim().replace(/^mcp__claude_ai_Slack__/, '') ?? '';
+      if (!tool) throw new TeamError('в режиме table укажи tool и params: один вызов инструмента чтения Slack');
+      if (!READ_TOOLS.includes(tool)) throw new TeamError(`${tool} — не инструмент чтения Slack. Можно: ${READ_TOOLS.join(', ')}`);
+      const off = hand.offReason(); if (off) throw new TeamError(off);
+      action = { type: 'hand_read', tool, params: input.params ?? {} };
+    } else if (!this.reader) throw new TeamError('чтение внешнего мира не подключено');
     const m: Message = {
       id: newId('m'), projectId: agent.projectId, direction: 'out', channel: 'slack', agentId: agent.id, personaId: null, kind: 'read', threadId: null, decisionId: null, taskId: input.taskId ?? null,
-      draftText: input.request.trim(), finalText: null, status: 'pending_approval', edited: false, violations: [], externalId: null, rejectReason: null, action: null, createdAt: now(), sentAt: null,
+      draftText: input.request.trim(), finalText: null, status: 'pending_approval', edited: false, violations: [], externalId: null, rejectReason: null, action, createdAt: now(), sentAt: null,
     };
     team.db.insert('messages', m);
     team.emit({ type: 'gateway.read_requested', projectId: m.projectId, actor: { kind: 'agent', id: agent.id }, taskId: m.taskId, summary: `${agent.alias} просит прочитать в Slack: ${m.draftText.slice(0, 140)}`, payload: { messageId: m.id, reason: input.reason } });
@@ -592,7 +608,7 @@ export class Gateway {
   private async performRead(id: string, request: string, wake: boolean): Promise<Message> {
     const { team } = this; const m = this.message(id); const agent = team.agent(m.agentId!);
     let read;
-    try { read = await this.reader!.read(request); } catch (e) {
+    try { read = m.action?.type === 'hand_read' ? await this.handRead(m, m.action.tool, m.action.params) : await this.reader!.read(request); } catch (e) {
       const reason = `Прочитать не удалось: ${e instanceof Error ? e.message : String(e)}`;
       team.db.update('messages', m.id, { status: 'rejected', rejectReason: reason });
       team.emit({ type: 'gateway.read_failed', projectId: m.projectId, actor: SYSTEM, taskId: m.taskId, summary: `Чтение для ${agent.alias} не удалось: ${reason.slice(0, 200)}`, payload: { messageId: m.id } });
@@ -606,16 +622,82 @@ export class Gateway {
     return result;
   }
 
+  /** The hand, when the gateway works through it: `table` mode with the hand assembled. Null: the old channels and reader. */
+  private handFor() { return this.team.hand && guardMode(this.team.db) === 'table' ? this.team.hand : null; }
+
+  /** A read in `table` mode: one exact call of a Slack read tool through the hand, logged as `ext.read`. */
+  private async handRead(m: Message, tool: string, params: Record<string, unknown>): Promise<{ calls: { tool: string; input: unknown; output: string; isError: boolean }[]; text: string }> {
+    const hand = this.team.hand;
+    if (!hand) throw new Error('рука не подключена');
+    const agent = this.team.agent(m.agentId!); const role = this.team.role(agent.roleId).name;
+    const level = this.team.guardTable.decide('ext.read', role, m.projectId);
+    const r = await hand.call(SERVER, tool, params, { agentId: agent.id, role, projectId: m.projectId, taskId: m.taskId, klass: 'ext.read', level, decision: 'run', mode: guardMode(this.team.db), why: m.draftText.slice(0, 300), requestId: m.id });
+    if (r.isError) throw new Error(`Slack ответил ошибкой: ${r.output.slice(0, 300)}`);
+    let text = `### ${tool} ${JSON.stringify(params)}\n${r.text}`;
+    if (text.length > MAX_READ_CHARS) text = `${text.slice(0, MAX_READ_CHARS)}\n\n[обрезано: ответ длиннее ${MAX_READ_CHARS} знаков, уточни параметры]`;
+    return { calls: [{ tool, input: params, output: r.output, isError: false }], text };
+  }
+
+  // ------------------------------------------------------------------ connector calls through the hand
+  /**
+   * A call of a connector tool the guard put to the owner (level 1, or every call in `current`). It waits for the
+   * approval like a message; on approval the hand makes exactly this call and the agent is woken with what it brought.
+   */
+  async submitOutsideCall(input: { agentId: string; taskId: string | null; server: string; tool: string; params: Record<string, unknown>; klass: string; hash: string; guardRowId: string; why: string }): Promise<Message> {
+    const { team } = this; const agent = team.agent(input.agentId);
+    let shown = JSON.stringify(input.params, null, 1); if (shown.length > 2000) shown = `${shown.slice(0, 2000)}…`;
+    const m: Message = {
+      id: newId('m'), projectId: agent.projectId, direction: 'out', channel: 'hand', agentId: agent.id, personaId: null, kind: 'outside_call', threadId: null, decisionId: null, taskId: input.taskId,
+      draftText: `${input.server} / ${input.tool} (${input.klass})\nЗачем: ${input.why}\nПараметры: ${shown}`, finalText: null, status: 'pending_approval', edited: false, violations: [], externalId: null, rejectReason: null,
+      action: { type: 'outside_call', server: input.server, tool: input.tool, params: input.params, klass: input.klass, hash: input.hash, guardRowId: input.guardRowId, why: input.why }, createdAt: now(), sentAt: null,
+    };
+    team.db.insert('messages', m);
+    team.emit({ type: 'gateway.drafted', projectId: m.projectId, actor: { kind: 'agent', id: agent.id }, taskId: m.taskId, summary: `${agent.alias} просит вызвать ${input.server} / ${input.tool}: ${input.why.slice(0, 140)}`, payload: { messageId: m.id, kind: m.kind } });
+    team.emit({ type: 'gateway.approval_needed', projectId: m.projectId, actor: SYSTEM, taskId: m.taskId, summary: 'Вызов коннектора ждёт одобрения владельца', payload: { messageId: m.id } });
+    return m;
+  }
+
+  /** The approved call: the hand makes it, the result is kept like a read's, the agent is woken with it. */
+  private async performOutsideCall(m: Message): Promise<void> {
+    const { team } = this; const a = m.action;
+    if (a?.type !== 'outside_call') throw new TeamError('у сообщения нет вызова коннектора');
+    if (!team.hand) throw new TeamError('рука не подключена: вызов не выполнить');
+    const agent = team.agent(m.agentId!); const role = team.role(agent.roleId).name;
+    const klass = a.klass as ClassId;
+    const level = team.guardTable.decide(klass, role, m.projectId);
+    let r;
+    try {
+      r = await team.hand.call(a.server, a.tool, a.params, { agentId: agent.id, role, projectId: m.projectId, taskId: m.taskId, klass, level, decision: 'run', mode: guardMode(team.db), why: `одобрено владельцем: ${a.why}`, requestId: m.id, approved: true });
+    } catch (e) { throw new TeamError(e instanceof HandOff ? e.message : `вызов не выполнен: ${e instanceof Error ? e.message : String(e)}`); }
+    team.db.update('messages', m.id, { status: 'sent', finalText: m.draftText, threadId: m.id, sentAt: now() });
+    const result = this.storeReadResult(m, `${r.isError ? '[коннектор ответил ошибкой]\n' : ''}${r.text}`, 'outside_call', 'hand');
+    team.emit({ type: 'gateway.sent', projectId: m.projectId, actor: { kind: 'agent', id: agent.id }, taskId: m.taskId, summary: `Вызов ${a.server} / ${a.tool} для ${agent.alias} выполнен${r.isError ? ' (коннектор ответил ошибкой)' : ''}`, payload: { messageId: m.id, resultId: result.id, kind: m.kind } });
+    team.wake(agent.id, 'outside_result', { messageId: result.id, requestId: m.id });
+  }
+
+  /**
+   * Where an approved Slack text goes out: through the hand in `table` (exact calls, no model, a log row each), the
+   * connector session in `current`. The watchers' reads stay on the connector either way.
+   */
+  private slackOut(m: Message): Channel | undefined {
+    const hand = this.handFor();
+    if (!hand || !m.agentId) return this.channels.get('slack');
+    const agent = this.team.agent(m.agentId); const role = this.team.role(agent.roleId).name;
+    return new HandSlackChannel(hand, { agentId: agent.id, role, projectId: m.projectId, taskId: m.taskId, mode: 'table', requestId: m.id, readLevel: this.team.guardTable.decide('ext.read', role, m.projectId) }, { upload: this.upload ?? undefined });
+  }
+  /** Posts a file's bytes to Slack's upload address in `table` mode; replaced in tests. */
+  upload: ((url: string, bytes: Buffer, type: string) => Promise<void>) | null = null;
+
   /**
    * What a read brought back, kept as an incoming message of the request's thread. Raw Slack output runs to tens of
    * thousands of characters: the message keeps its beginning, the whole text is kept apart.
    */
-  private storeReadResult(m: Message, text: string): Message {
+  private storeReadResult(m: Message, text: string, kind: MessageKind = 'read', channel = 'slack'): Message {
     // counted in characters, as the migration's substr() counts them: a cut never splits a character in two
     let end = 0; for (let n = 0; end < text.length && n < PREVIEW; n++) end += text.codePointAt(end)! > 0xffff ? 2 : 1;
     const truncated = end < text.length; const preview = truncated ? text.slice(0, end) : text;
     const result: Message = {
-      id: newId('m'), projectId: m.projectId, direction: 'in', channel: 'slack', agentId: m.agentId, personaId: null, kind: 'read', threadId: m.id, decisionId: null, taskId: m.taskId,
+      id: newId('m'), projectId: m.projectId, direction: 'in', channel, agentId: m.agentId, personaId: null, kind, threadId: m.id, decisionId: null, taskId: m.taskId,
       draftText: preview, finalText: preview, status: 'received', edited: false, violations: [], externalId: null, rejectReason: null, action: null, createdAt: now(), sentAt: null, truncated,
     };
     this.team.db.tx(() => {
@@ -750,7 +832,7 @@ export class Gateway {
       throw e;
     }
     // it left after the agent's turn was over: the agent goes on from here (a read wakes it with what was read)
-    if (m.agentId && m.kind !== 'read' && sent.status === 'sent') this.team.wake(m.agentId, 'message_sent', { messageId: m.id });
+    if (m.agentId && m.kind !== 'read' && m.kind !== 'outside_call' && sent.status === 'sent') this.team.wake(m.agentId, 'message_sent', { messageId: m.id });
     return sent;
   }
 
@@ -808,6 +890,7 @@ export class Gateway {
       return this.message(m.id);
     }
     if (m.kind === 'read') { await this.performRead(m.id, text, true); return this.message(m.id); }
+    if (m.kind === 'outside_call') { await this.performOutsideCall(m); return this.message(m.id); }
     const agent = m.agentId ? team.agent(m.agentId) : null;
     const mode = m.projectId ? team.project(m.projectId).signature : 'full';
     const sign = (body: string) => (!agent || mode === 'none' ? body : `[${mode === 'role' ? '' : `${agent.alias} · `}${team.role(agent.roleId).title}] ${body}`);
@@ -821,7 +904,7 @@ export class Gateway {
       const made = await this.tracker.open({ project: a.project, type: a.issueType, title, description: sign(description), labels: a.labels, components: a.components });
       externalId = made.key; threadId = made.key;
     } else if (m.action?.type === 'thread_reply') {
-      const channel = this.channels.get('slack');
+      const channel = this.slackOut(m);
       if (!channel) throw new TeamError('канал Slack не подключён');
       const r = m.attachment ? await this.sendFile(m, channel, signed) : await channel.send({ to: m.action.conversation, text: signed, threadId: m.threadId });
       team.db.update('messages', m.id, { status: 'sent', finalText: signed, externalId: r.externalId, sentAt: now() });
@@ -829,14 +912,14 @@ export class Gateway {
       if (m.attachment && !r.externalId) this.unheard(m);
       return this.message(m.id);
     } else if (m.action?.type === 'reaction') {
-      const channel = this.channels.get('slack');
+      const channel = this.slackOut(m);
       if (!channel?.react) throw new TeamError('канал Slack не подключён');
       await channel.react(m.action.conversation, m.action.ts, m.action.emoji);
       team.db.update('messages', m.id, { status: 'sent', finalText: m.draftText, sentAt: now() });
       team.emit({ type: 'gateway.sent', projectId: m.projectId, actor: agent ? { kind: 'agent', id: agent.id } : SYSTEM, taskId: m.taskId, summary: `Реакция ${m.draftText} поставлена в канале ${m.action.conversation}`, payload: { messageId: m.id, kind: m.kind } });
       return this.message(m.id);
     } else if (m.action?.type === 'review_request') {
-      const channel = this.channels.get('slack');
+      const channel = this.slackOut(m);
       if (!channel) throw new TeamError('канал Slack не подключён');
       const r = await channel.send({ to: m.action.conversation, text: m.draftText, threadId: null });
       team.db.update('messages', m.id, { status: 'sent', finalText: m.draftText, externalId: r.externalId, threadId: r.threadId, sentAt: now() });
@@ -844,7 +927,7 @@ export class Gateway {
       return this.message(m.id);
     } else if (m.action?.type === 'review_mark') {
       // the owner's own status in the owner's own words: no agent's name in front of it, and the text is not edited on the way
-      const channel = this.channels.get('slack');
+      const channel = this.slackOut(m);
       if (!channel?.react) throw new TeamError('канал Slack не подключён');
       const r = await channel.send({ to: m.action.conversation, text: m.draftText, threadId: m.threadId });
       await channel.react(m.action.conversation, m.action.ts, m.action.emoji);
@@ -854,7 +937,7 @@ export class Gateway {
       return this.message(m.id);
     } else {
       const persona = team.persona(m.personaId!);
-      const channel = this.channels.get(m.channel);
+      const channel = m.channel === 'slack' ? this.slackOut(m) : this.channels.get(m.channel);
       if (!channel) throw new TeamError(`канал «${m.channel}» не подключён`);
       // in a channel the person is mentioned, so it reaches them and everyone there sees it
       const inChannel = m.action?.type === 'channel_post';

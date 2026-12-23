@@ -338,6 +338,25 @@ describe('storage', () => {
     db.close();
   });
 
+  it('adds the hand columns to the check log of the previous version and to its archive; old rows stay as they were', () => {
+    const dir = tmp(); const file = path.join(dir, 'aya.db');
+    const raw = new DatabaseSync(file);
+    raw.exec('PRAGMA journal_mode = WAL; CREATE TABLE schema_version (v INTEGER NOT NULL)');
+    const before = SCHEMA_STEPS.findIndex((m) => m.includes('ADD COLUMN request_id'));
+    expect(before).toBe(SCHEMA_STEPS.length - 1);
+    SCHEMA_STEPS.slice(0, before).forEach((m, i) => { raw.exec(m); raw.prepare('INSERT INTO schema_version (v) VALUES (?)').run(i + 1); });
+    raw.prepare("INSERT INTO guard_checks (id, at, command, class, mode, agent_id, role, project_id, parser_version, classes_version, level) VALUES ('gc_old', ?, 'npm test', 'local', 'current', 'a', 'r', 'p', 'v', 1, 3)").run(new Date().toISOString());
+    const ddl = (raw.prepare("SELECT sql FROM sqlite_master WHERE name = 'guard_checks'").get() as { sql: string }).sql;
+    raw.close();
+    const arch = new DatabaseSync(path.join(dir, 'archive.db')); arch.exec(ddl); arch.close();
+    const db = new Db(file);
+    expect(db.opened).toMatchObject({ migrated: 1 });
+    for (const schema of ['main', 'archive']) expect(db.columns('guard_checks', schema)).toEqual(expect.arrayContaining(['server', 'tool', 'outcome', 'error', 'request_id']));
+    expect(db.get<any>('guard_checks', 'gc_old')).toMatchObject({ command: 'npm test', source: 'parser', server: null, tool: null, outcome: null, error: null, requestId: null });
+    expect(db.query("SELECT name FROM sqlite_master WHERE name = 'guard_checks_request'")).toHaveLength(1);
+    db.close();
+  });
+
   it('keeps the archive in a file next to the database', () => {
     const dir = tmp(); const db = new Db(path.join(dir, 'aya.db'));
     db.run('INSERT INTO archive.events (id, ts, type, actor_kind) VALUES (?,?,?,?)', 1, 'x', 't', 'system');

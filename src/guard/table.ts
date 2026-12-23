@@ -149,7 +149,9 @@ export class GuardTable {
    * side cannot push the day past the cap.
    */
   record(row: GuardCheckRow, at = new Date()): GuardCheckRow {
-    const candidate = row.level === 3 && row.class !== 'local';
+    // a hand call that did not run (waits for the owner, refused, hand off) or that the owner approved is no spot check
+    const ran = row.outcome == null || row.outcome === 'ok' || row.outcome === 'error';
+    const candidate = row.level === 3 && row.class !== 'local' && ran && !row.reviewedBy;
     const sample = candidate && inSample({ level: row.level, klass: row.class, random: this.team.random(), todayCount: this.samplesToday(at) });
     const out = { ...row, sample };
     this.team.db.insert('guard_checks', out);

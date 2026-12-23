@@ -321,7 +321,8 @@ export function consoleApi(team: Team, runtime: Runtime) {
    * The shadow log of the agents' shell commands, newest first, in pages: filtered by class, agent, rows for review
    * (level 2) and rows in the spot check, with counts by class and of the two flags. Last 30 days (the rest is archived).
    */
-  const FINAL_REVIEW = 'level = 2 AND NOT EXISTS (SELECT 1 FROM guard_checks m WHERE m.check_id = guard_checks.id)';
+  // a hand call that did not run (it waits for the owner, was refused, or the hand was off) is nothing to review
+  const FINAL_REVIEW = "level = 2 AND COALESCE(outcome, 'ok') IN ('ok', 'error') AND NOT EXISTS (SELECT 1 FROM guard_checks m WHERE m.check_id = guard_checks.id)";
   function guardChecks(q: string | null | undefined, klass?: string, agentId?: string, c?: string, limit?: string, f: { review?: boolean; sample?: boolean } = {}) {
     const projectId = projectIdOf(q);
     const empty = { projectId, items: [], next: null, classes: CLASSES, strictness: STRICTNESS, counts: {} as Record<string, number>, flags: { review: 0, sample: 0 }, agents: [] as { id: string; alias: string }[] };
@@ -337,7 +338,7 @@ export function consoleApi(team: Team, runtime: Runtime) {
     if (f.review) where.push(FINAL_REVIEW);
     if (f.sample) where.push('sample = 1');
     // a command counts once in the class counts: the model's second opinion on it is a row of its own
-    const counts = Object.fromEntries(db.query<{ k: string; n: number }>(`SELECT class k, COUNT(*) n FROM guard_checks WHERE ${where.join(' AND ')} AND source = 'parser' GROUP BY class`, ...params).map((r) => [r.k, r.n]));
+    const counts = Object.fromEntries(db.query<{ k: string; n: number }>(`SELECT class k, COUNT(*) n FROM guard_checks WHERE ${where.join(' AND ')} AND source IN ('parser', 'hand') GROUP BY class`, ...params).map((r) => [r.k, r.n]));
     if (klass) { where.push('class = ?'); params.push(klass); }
     const n = limitOf(limit); const k = after(cursor.decode(c), 'at', 'id');
     const rows = db.all<GuardCheckRow>('guard_checks', `${where.join(' AND ')}${k.sql} ORDER BY at DESC, id DESC LIMIT ${n + 1}`, ...params, ...k.params);
@@ -346,7 +347,8 @@ export function consoleApi(team: Team, runtime: Runtime) {
     return {
       projectId, classes: CLASSES, strictness: STRICTNESS, counts, flags, agents: projectAgents,
       items: page.map((r) => ({ id: r.id, at: r.at, toolUseId: r.toolUseId, command: r.command, class: r.class, parts: r.parts ?? [], why: r.why, mode: r.mode, decision: r.decision, source: r.source, agentId: r.agentId, agent: alias.get(r.agentId) ?? r.agentId, role: r.role, taskId: r.taskId,
-        level: r.level ?? null, sample: !!r.sample, reviewedBy: r.reviewedBy ?? null, reviewedAt: r.reviewedAt ?? null })),
+        level: r.level ?? null, sample: !!r.sample, reviewedBy: r.reviewedBy ?? null, reviewedAt: r.reviewedAt ?? null,
+        server: r.server ?? null, tool: r.tool ?? null, outcome: r.outcome ?? null, error: r.error ?? null, requestId: r.requestId ?? null })),
       next: rows.length > n && last ? cursor.encode(last.at, last.id) : null,
     };
   }

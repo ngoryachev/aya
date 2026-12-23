@@ -11,6 +11,7 @@ import { maskValues } from './guard/mask.js';
 import { SYSTEM, type Team } from './team.js';
 import { toolsFor, type ToolCtx, type ToolDef } from './tools.js';
 import { spentByProject } from './archive.js';
+import { wrapExternal } from './hand.js';
 
 export interface RunSpec {
   agent: Agent; role: Role; project: Project; systemPrompt: string; prompt: string; resume: string | null;
@@ -332,8 +333,14 @@ export class Runtime {
         return `${per.name} — внешний исполнитель: переданную задачу делает сам, целиком. С прошлого раза от исполнителя пришло сообщений: ${ms.length}, после последнего тишина уже ${mins} мин. Ниже они все, это журнал работы.${last?.taskId ? ` Задача: ${last.taskId}.` : ''}\n\nЗакончена ли работа, суди не по его словам, а по трекеру и PR: тикет переведён, PR открыт или влит. Тогда обнови статус задачи и доску цели. Переданное исполнителю сам не делай и команде не поручай. Если в журнале вопрос к тебе или работа застряла, ответь (message_send, reply_to ${last?.id ?? ''}): сообщение уйдёт после одобрения владельца. Если работа просто идёт дальше, ничего не пиши. Этот журнал в следующих ходах у тебя не останется: что важно для задачи (результаты, найденное, что осталось), запиши в задачу (task_update) или в память. Перечитать переписку целиком можно через correspondence.\n\n${external(per.name, log)}`;
       }
       case 'message_rejected': { const m = team.db.get<Message>('messages', p.messageId)!; if (m.kind === 'read' && m.action?.type === 'watch') { const s = team.db.get<{ id: string; title: string }>('schedules', m.action.scheduleId); return `Владелец не разрешил постоянное чтение Slack для наблюдения${s ? ` «${s.title}» (${s.id})` : ''}. Причина: ${m.rejectReason}\n\nНаблюдение выключено. Измени его источники (routine_watch, с пустым списком оно станет обычным делом) или отключи его (routine_off).\n\nЗапрос был:\n${m.draftText}`; }
+        if (m.kind === 'outside_call' && m.action?.type === 'outside_call') return `Владелец не одобрил твой вызов коннектора ${m.action.server} / ${m.action.tool}. Причина: ${m.rejectReason}\n\nВызов был:\n${m.draftText}\n\nНе повторяй его так же: учти причину или обойдись без него.`;
         if (m.kind === 'read') return `Твой запрос на чтение не выполнен. Причина: ${m.rejectReason}\n\nЗапрос был:\n${m.draftText}`; return `Владелец отклонил твоё сообщение. Причина: ${m.rejectReason}\n\nТвой текст был:\n${m.draftText}\n\nЕсли сообщение всё ещё нужно, перепиши его с учётом причины.`; }
       case 'read_result': { const m = team.db.get<Message>('messages', p.messageId)!; const req = team.db.get<Message>('messages', p.requestId)!; return `Владелец одобрил твой запрос на чтение${m.taskId ? ` (задача ${m.taskId})` : ''}: «${req.finalText ?? req.draftText}».\n\n${external('Slack', team.gateway.readText(m.id))}`; }
+      case 'outside_result': {
+        const m = team.db.get<Message>('messages', p.messageId)!; const req = team.db.get<Message>('messages', p.requestId)!;
+        const a = req.action?.type === 'outside_call' ? req.action : null; const source = a ? `${a.server}/${a.tool}` : 'коннектор';
+        return `Владелец одобрил твой вызов коннектора ${source}${m.taskId ? ` (задача ${m.taskId})` : ''}${a ? `: «${a.why}»` : ''}. Рука выполнила его ровно с теми параметрами. Результат:\n\n${wrapExternal(source, team.gateway.readText(m.id))}`;
+      }
       case 'schedule': return `Поручение по расписанию «${p.title}»:\n\n${p.text}`;
       case 'watch': {
         // the watcher's code has already looked: the agent is told what changed, or that the look itself keeps failing
@@ -383,12 +390,12 @@ function waitingTo(team: Team, agentId: string, personaId: string): string {
   return `\n\nТвои сообщения этому человеку ещё ждут одобрения владельца:\n${rows.map((r) => `- ${r.id}: ${r.draftText.replace(/\s+/g, ' ').slice(0, 200)}`).join('\n')}\nЕсли ответ сделал какое-то из них ненужным, сними его (message_withdraw).`;
 }
 
-const ACTIVE_TOOLS = ['owner_report', 'message_send', 'thread_reply', 'slack_react', 'agent_message', 'memory_append', 'task_create', 'task_update', 'decision_propose', 'tracker_update', 'tracker_create', 'review_mark', 'review_request', 'escalate', 'package_result', 'task_accept'];
+const ACTIVE_TOOLS = ['owner_report', 'message_send', 'thread_reply', 'slack_react', 'outside_call', 'agent_message', 'memory_append', 'task_create', 'task_update', 'decision_propose', 'tracker_update', 'tracker_create', 'review_mark', 'review_request', 'escalate', 'package_result', 'task_accept'];
 
 export const REASON_TITLES: Record<string, string> = {
   goal_changed: 'изменения по цели',
   project_started: 'старт проекта', external_issue: 'задача из трекера', tasks_to_assign: 'назначение задач', task_assigned: 'новая задача', task_blocked: 'задача заблокирована',
   tasks_to_package: 'сбор пакета', dependents_review: 'пересмотр зависимых задач', decision_to_decide: 'принять решение', decision_send_package: 'пакет решения эксперту',
-  decision_resolved: 'решение принято', decision_cancelled: 'вопрос снят владельцем', decision_postponed: 'решение отложено владельцем', decision_overridden: 'решение изменено владельцем', message_reply: 'ответ эксперта', handoff_pause: 'внешний исполнитель затих', message_rejected: 'сообщение отклонено', read_result: 'прочитанное в Slack', owner_slack: 'владельцу написали в Slack', schedule: 'по расписанию', watch: 'наблюдение: изменилось',
+  decision_resolved: 'решение принято', decision_cancelled: 'вопрос снят владельцем', decision_postponed: 'решение отложено владельцем', decision_overridden: 'решение изменено владельцем', message_reply: 'ответ эксперта', handoff_pause: 'внешний исполнитель затих', message_rejected: 'сообщение отклонено', read_result: 'прочитанное в Slack', outside_result: 'вызов коннектора выполнен', owner_slack: 'владельцу написали в Slack', schedule: 'по расписанию', watch: 'наблюдение: изменилось',
   agent_message: 'сообщение от коллеги', base_changed: 'базовая ветка изменилась', task_stalled: 'задача стоит без движения', tasks_to_land: 'слияние принятых задач', gap_closed: 'эскалация закрыта', assistant_note: 'ответ ассистента', task_done: 'задача закончена', executor_updated: 'исполнитель обновлён', quota_released: 'квота снова доступна', tasks_to_test: 'приёмка работы', acceptance_failed: 'работу вернули', message_sent: 'сообщение ушло', contact_approved: 'контакт утверждён', decision_made: 'решение в проекте', owner_change: 'правка владельца', agent_failed: 'сбой у коллеги', task_merged: 'задача слита', checkpoint: 'чекпоинт исполнителя', executor_finished: 'исполнитель закончил', executor_failed: 'исполнитель не справился', owner_note: 'сообщение владельца',
 };
