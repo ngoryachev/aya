@@ -4,6 +4,7 @@ import { consoleLink } from './login-pass.js';
 import { attachmentLabel } from './gateway.js';
 import type { DecideCtx } from './guard/decide.js';
 import type { CardAction } from './guard/cards.js';
+import { grantKindsFor } from './guard/grants.js';
 
 /** A button under a chat message: what it says and what pressing it sends back. */
 export interface Button { text: string; data: string }
@@ -224,7 +225,7 @@ export function guardCard(team: Team, cardId: string, publicUrl: string): Card |
     '',
     clip(c.command, DRAFT),
     '',
-    `${o.task || o.always ? '' : 'Для этого класса доступно только «один раз». '}Ответь на это сообщение текстом, чтобы отклонить с комментарием. Карточка в консоли: ${consoleLink(team, publicUrl, 'guard', c.projectId)}`,
+    `${!grantKindsFor({ klass: c.class, modelClass: c.modelClass }).includes('task') ? 'Для этого класса доступно только «один раз». ' : !o.task ? 'Нет открытой задачи: «на задачу» недоступно. ' : ''}Ответь на это сообщение текстом, чтобы отклонить с комментарием. Карточка в консоли: ${consoleLink(team, publicUrl, 'guard', c.projectId)}`,
   ];
   const first: Button[] = [{ text: '✅ Один раз', data: `go:${c.id}` }];
   if (o.task) first.push({ text: '📌 На задачу', data: `gt:${c.id}` });

@@ -368,3 +368,39 @@ describe('the guard fails closed in table mode', () => {
     expect(f.cards()).toHaveLength(0);
   });
 });
+
+describe('review fixes', () => {
+  it('a model row in table mode never carries the parser\'s pending; the decision stays on the parser row', async () => {
+    const f = gateFixture();
+    f.classes.set('$DEMO_CMD wipe', 'unknown');
+    f.opinion.model = { model: 'stub-model', classify: async () => 'prod.irreversible' };
+    await f.run('$DEMO_CMD wipe');
+    const model = f.db.all<{ decision: string }>('guard_checks', "source = 'model'");
+    expect(model).toHaveLength(1);
+    expect(model[0]!.decision).toBe('shadow');
+    expect(f.lastParser().decision).toBe('ask_owner');
+    expect(f.db.query("SELECT 1 FROM guard_checks WHERE decision = 'pending'")).toHaveLength(0);
+  });
+
+  it('after an approval of a command with a secret the agent is told to repeat its own command, not the masked text', async () => {
+    const f = gateFixture();
+    await f.run('sync-cache --token demo-secret-value-123');
+    const card = f.cards()[0]!;
+    expect(card.command).toBe('sync-cache --token ***');
+    f.team.guardCards.press(card.id, 'once');
+    const prompt = f.runtime.wakePrompt(f.wakes('guard_card').at(-1)!);
+    expect(prompt).toContain('повтори свою исходную команду из этой сессии, а не этот текст');
+    expect(prompt).not.toContain('demo-secret-value-123');
+    // without a mask marker the hint is not there
+    await f.run('sync-cache --plain');
+    f.team.guardCards.press(f.cards().find((c) => c.status === 'open')!.id, 'once');
+    expect(f.runtime.wakePrompt(f.wakes('guard_card').at(-1)!)).not.toContain('исходную команду');
+  });
+
+  it('the hosts on a card are masked', async () => {
+    const f = gateFixture();
+    const classify = async (command: string, env: any) => { env.hosts.place('demo-secret-value-123.example.test'); return { class: 'repo.write.bulk' as const, parts: [{ text: command, axes: { action: 'write' as const, place: 'repo' as const, reversibility: 'reversible' as const, scope: 'bulk' as const }, class: 'repo.write.bulk' as const, why: 'x' }], why: 'x' }; };
+    await f.run('sync-cache --all', { classify });
+    expect(f.cards()[0]!.hosts).toEqual(['***.example.test']);
+  });
+});

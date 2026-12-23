@@ -25,6 +25,8 @@ export interface RunSpec {
   onAction?: (tool: string, what: string) => void;
   /** With a working copy: what the guard's shadow needs to classify and log the agent's shell commands. */
   guard?: GuardRunCtx;
+  /** With a working copy in `guard=table`, when the guard's context could not be built: every Bash call is denied. */
+  guardFailed?: boolean;
 }
 /** Tokens of a turn's main loop as the SDK reports them; a field it did not send is null. */
 export interface TurnUsage { input: number | null; output: number | null; cacheCreation: number | null; cacheRead: number | null }
@@ -172,7 +174,7 @@ export class Runtime {
       resume, tools: toolsFor(role.name, role.tools), ctx: { team, agent }, cwd: workspace?.path ?? (project.repoPath && fs.existsSync(project.repoPath) ? project.repoPath : process.cwd()),
       model: agent.model ?? role.model ?? this.opts.defaultModel ?? null, signal: abort.signal, wakeups, workspace,
       onAction: (tool, what) => team.emit({ type: 'agent.action', projectId: project.id, actor: { kind: 'agent', id: agent.id }, summary: `${agent.alias} ${tool === 'Bash' ? '$' : `${tool}:`} ${what.replace(/\s+/g, ' ').slice(0, 300)}`, payload: { runId: run.id, tool, what: what.slice(0, 4000) } }),
-      ...(workspace ? { guard: this.guardCtx(agent, role, project, wakeups, workspace) } : {}),
+      ...(workspace ? this.guardSpec(agent, role, project, wakeups, workspace) : {}),
     };
     let result: RunResult;
     try {
@@ -208,6 +210,18 @@ export class Runtime {
   private guardModel(): ServiceClassifier | undefined {
     if (this.opts.guardModel !== undefined) return this.opts.guardModel ?? undefined;
     return (this.sdkGuardModel ??= sdkClassifier({ model: this.opts.serviceModel ?? (process.env.AYA_SERVICE_MODEL || 'claude-haiku-5-5') }));
+  }
+
+  /**
+   * The guard of a turn with a working copy: its context, or, when that cannot be built in `table`, the mark that
+   * denies every Bash call of the turn (fail closed). In `current` a missing context only loses the log.
+   */
+  private guardSpec(agent: Agent, role: Role, project: Project, wakeups: Wakeup[], workspace: Workspace): Pick<RunSpec, 'guard' | 'guardFailed'> {
+    const guard = this.guardCtx(agent, role, project, wakeups, workspace);
+    if (guard) return { guard };
+    let table = false;
+    try { table = guardMode(this.team.db) === 'table'; } catch { table = true; }
+    return table ? { guardFailed: true } : {};
   }
 
   /**
@@ -387,9 +401,11 @@ export class Runtime {
         const c = team.db.get<GuardCardRow>('guard_cards', String(p.cardId));
         if (!c) return `Карточка остановленной команды ${p.cardId} не найдена.`;
         const cmd = `\n\n${c.command}\n\n`;
+        // the card keeps the masked text: a copy of it with *** would pass the hash and run broken
+        const masked = c.command.includes('***') ? 'Значения, показанные здесь как ***, скрыты только в этом сообщении: повтори свою исходную команду из этой сессии, а не этот текст. ' : '';
         if (c.status === 'rejected') return `Владелец отклонил команду (карточка №${c.id}):${cmd}Комментарий владельца: ${c.comment ?? 'без комментария'}\n\nНе выполняй эту команду и не обходи запрет другими командами. Продолжай с учётом комментария; если без неё работа не имеет смысла, скажи об этом (заметкой в задаче или PM).`;
-        if (c.status === 'task') return `Владелец одобрил (карточка №${c.id}): команды класса ${c.class} разрешены тебе до закрытия задачи ${c.taskId}. Повтори команду:${cmd}и продолжай работу.`;
-        return `Владелец одобрил команду (карточка №${c.id})${c.status === 'always' ? `, класс ${c.class} теперь разрешён всегда` : ''}. Повтори её ровно так же, она пройдёт один раз:${cmd}${c.comment ? `Комментарий владельца: ${c.comment}\n\n` : ''}Потом продолжай работу.`;
+        if (c.status === 'task') return `Владелец одобрил (карточка №${c.id}): команды класса ${c.class} разрешены тебе до закрытия задачи ${c.taskId}. Повтори команду:${cmd}${masked}Потом продолжай работу.`;
+        return `Владелец одобрил команду (карточка №${c.id})${c.status === 'always' ? `, класс ${c.class} теперь разрешён всегда` : ''}. Повтори её ровно так же, она пройдёт один раз:${cmd}${masked}${c.comment ? `Комментарий владельца: ${c.comment}\n\n` : ''}Потом продолжай работу.`;
       }
       case 'guard_digest': return `Сводка связиста по проекту за день (${p.day}):\n\n${p.text}\n\nЭто для сведения. Если в ней есть то, о чём владельцу стоит знать (одна и та же команда раз за разом останавливается, много команд неизвестного класса), коротко скажи ему (owner_report). Иначе ничего не делай.`;
       default: return `${w.reason}: ${JSON.stringify(p)}`;

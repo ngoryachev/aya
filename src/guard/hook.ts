@@ -134,6 +134,8 @@ export async function checkRow(command: string, ctx: GuardRunCtx, toolUseId: str
 export function modelRow(parser: GuardCheckRow, v: Verdict, ctx: Pick<GuardRunCtx, 'secrets'>, levels: Levels = DEFAULT_LEVELS): GuardCheckRow {
   return {
     ...parser, id: newId('gc'), at: now(), source: 'model', checkId: parser.id, class: v.class,
+    // the decision lives on the parser row only: a model row never carries its working value (`pending`)
+    decision: parser.decision === 'pending' ? 'shadow' : parser.decision,
     parts: maskParts(v.parts, ctx.secrets), why: v.why === null ? null : mask(v.why, ctx.secrets),
     level: levelOf(levels, v.class), sample: false,
   };
@@ -206,7 +208,7 @@ export function guardHook(ctx: GuardRunCtx): HookCallback {
       }
       if (!gate) return { continue: true };
       const description = typeof ti?.description === 'string' && ti.description.trim() ? mask(ti.description.trim(), ctx.secrets) : null;
-      return await decideShell(ctx, row, command, { description, hosts: [...seen], levels });
+      return await decideShell(ctx, row, command, { description, hosts: [...seen].map((h) => mask(h, ctx.secrets)), levels });
     } catch (e) {
       console.warn(`[aya] guard ${gate ? 'decision' : 'log'} failed: ${e instanceof Error ? e.message : String(e)}`);
       // in `table` a command the guard could not decide on does not run
@@ -245,6 +247,14 @@ async function decideShell(ctx: GuardRunCtx & Required<Pick<GuardRunCtx, 'decide
   const { requestId } = await ctx.ownerAsk.ask(dctx, { why: d.reason, guardRowId: row.id });
   ctx.setDecision(row.id, 'ask_owner');
   return deny(stopText(requestId));
+}
+
+/**
+ * The hook of a turn in `table` whose guard context could not be built: nothing can be checked, so no Bash call runs
+ * (fail closed), and the agent is told to report it.
+ */
+export function denyAllHook(): HookCallback {
+  return async () => deny(GUARD_ERROR);
 }
 
 /** The hook as it was named while it only logged. */

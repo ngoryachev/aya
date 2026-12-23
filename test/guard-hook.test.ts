@@ -311,3 +311,35 @@ describe('the hook decides in table mode, with what the decision needs', () => {
     expect(prompt(c.runtime)).not.toContain('# Проверка команд');
   });
 });
+
+describe('table mode fails closed when the guard context cannot be built', () => {
+  afterEach(() => { vi.restoreAllMocks(); sdk.options.length = 0; });
+  const turn = async (mode: 'current' | 'table') => {
+    const { Runtime } = await import('../src/runtime.js');
+    const c = makeTeam();
+    c.db.setSetting('guard', mode);
+    const p = createProject(c.team, { name: 'Демо', goal: 'цель', executor: 'fake', start: false });
+    const dev = c.team.agentsByRole(p.id, 'developer')[0]!;
+    const r = new Runtime(c.team, c.runner);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(c.team.guardHosts, 'provider').mockImplementation(() => { throw new Error('hosts unavailable'); });
+    return (r as any).guardSpec(dev, c.team.role(dev.roleId), c.team.project(p.id), [], { path: '/opt/demo/wc', env: {} });
+  };
+  it('table: the turn gets guardFailed, and the runner denies every Bash call', async () => {
+    const spec = await turn('table');
+    expect(spec).toEqual({ guardFailed: true });
+    const base = {
+      agent: { id: 'a_demo' }, role: { name: 'developer', mcp: [], tools: [] }, project: {}, systemPrompt: '', prompt: 'go', resume: null, tools: [],
+      ctx: { team: { secret: () => undefined } }, cwd: '/opt/demo/wc', model: null, signal: new AbortController().signal, wakeups: [],
+    } as unknown as RunSpec;
+    await new SdkRunner().run({ ...base, workspace: { path: '/opt/demo/wc', copies: [], write: true, env: {}, deny: [] } as never, ...spec });
+    const [o] = sdk.options;
+    expect(o.hooks.PreToolUse).toHaveLength(1);
+    const out = await o.hooks.PreToolUse[0].hooks[0](input('ls'), 'toolu_f', signal);
+    expect(out.hookSpecificOutput).toMatchObject({ hookEventName: 'PreToolUse', permissionDecision: 'deny' });
+    expect(out.hookSpecificOutput.permissionDecisionReason).toContain('owner_report');
+  });
+  it('current: only the log is lost, nothing is denied', async () => {
+    expect(await turn('current')).toEqual({});
+  });
+});

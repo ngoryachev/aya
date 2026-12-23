@@ -66,6 +66,19 @@ describe('the guard\'s daily digest for the PM', () => {
     expect(pmWakes(f).at(-1)!.payload).toMatchObject({ day: '2026-12-24' });
   });
 
+  it('goes out once a day even if its time is moved later the same day', async () => {
+    const f = await day('current');
+    f.team.guardDigest.setAt('18:00');
+    expect(f.team.guardDigest.tick(local(18, 5))).toBe(1);
+    // the first wake is no longer queued, so the dedupe key would not stop a second one
+    f.db.run("UPDATE wakeups SET status = 'done' WHERE reason = 'guard_digest'");
+    f.team.guardDigest.setAt('21:00');
+    expect(f.team.guardDigest.tick(local(21, 1))).toBe(0);
+    // the next day it is due again (nothing new happened since, so nobody is woken, but the day moves on)
+    f.team.guardDigest.tick(new Date(2026, 11, 24, 21, 1));
+    expect(f.db.setting('guard.digest_day')).toBe('2026-12-24');
+  });
+
   it('the time is HH:MM; null brings back the default', () => {
     const f = gateFixture();
     expect(f.team.guardDigest.at()).toBe('19:00');

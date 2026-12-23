@@ -56,6 +56,16 @@ describe('the guard card in Telegram', () => {
     expect(f.cards()[0]!.status).toBe('open');
   });
 
+  it('without a task the card says so, not that the class allows only Once', async () => {
+    const f = gateFixture();
+    f.classes.set('$DEMO_CMD x', 'unknown');
+    await f.run('$DEMO_CMD x', { taskId: null });
+    const card = guardCard(f.team, f.cards()[0]!.id, URL)!;
+    expect(card.text).toContain('Нет открытой задачи: «на задачу» недоступно.');
+    expect(card.text).not.toContain('доступно только «один раз»');
+    expect(f.team.guardCards.view(f.cards()[0]!).onlyOnce).toBe(false);
+  });
+
   it('presses: once, for this task, and an answered card is settled', async () => {
     const f = gateFixture();
     await f.run('sync-cache --a'); await f.run('sync-cache --b');

@@ -178,7 +178,9 @@ export class GuardCards {
     const { db } = this.team;
     const agent = db.get<{ alias: string }>('agents', c.agentId);
     const task = c.taskId ? db.get<{ title: string; status: string }>('tasks', c.taskId) : undefined;
-    return { ...c, agent: agent?.alias ?? c.agentId, task: task ? { id: c.taskId, title: task.title, status: task.status } : null, options: c.status === 'open' ? this.options(c) : { once: false, task: false, always: false, reject: false } };
+    // only «once» because of the class (irreversible), not because the task is missing or closed
+    const onlyOnce = !grantKindsFor({ klass: c.class, modelClass: c.modelClass }).includes('task');
+    return { ...c, onlyOnce, agent: agent?.alias ?? c.agentId, task: task ? { id: c.taskId, title: task.title, status: task.status } : null, options: c.status === 'open' ? this.options(c) : { once: false, task: false, always: false, reject: false } };
   }
 }
 

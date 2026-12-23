@@ -1045,7 +1045,7 @@ function GuardCard({ c }) {
         ${o.task ? html`<${Act} path=${`/guard/cards/${c.id}/press`} body=${press('task')} ok="Разрешено на задачу">На задачу<//>` : null}
         ${o.always ? html`<${Act} path=${`/guard/cards/${c.id}/press`} body=${press('always')} ok=${`«${c.class}» разрешено всегда`} confirm=${`Разрешать всегда класс «${c.class}»? Для всех ролей это будет уровень 3: такие команды пойдут сразу, тебе придёт только выборка. Уровень проекта может это только ужесточить.`}>Разрешать всегда<//>` : null}
         <${Act} path=${`/guard/cards/${c.id}/explain`} body=${{}} ok="Мнение модели получено">Объяснить<//>
-        ${!o.task && !o.always ? html`<span class="muted small">для этого класса доступно только «один раз»</span>` : null}</div>
+        ${!o.task ? html`<span class="muted small">${c.onlyOnce ? 'для этого класса доступно только «один раз»' : 'нет открытой задачи: «на задачу» недоступно'}</span>` : null}</div>
       <div class="row"><${TextInput} wide draft=${comment} placeholder="Комментарий агенту, если отклоняешь" />
         <${Act} cls="danger" path=${`/guard/cards/${c.id}/press`} body=${() => press('reject', { comment: comment.value.trim() || null })} ok="Отклонено" then=${() => comment.reset('')}>Отклонить<//></div>` : null}`;
 }
@@ -1077,7 +1077,7 @@ function GuardLog() {
     ${rows.length ? rows.map((r) => html`<details key=${r.id} class="card guard-row"><summary>
         <div class="row"><span class="muted small">${date(r.at)}</span><b>${r.agent}</b><span class="muted small">${r.role}</span><${Chip} cls=${tone(r.class)}>${r.class}<//>
           ${r.level ? html`<${Chip} cls=${LEVEL_TONE[r.level]} title=${LEVEL_RU[r.level]}>уровень ${r.level}<//>` : null}${r.level === 2 ? html`<${Chip} cls="warn">на проверку<//>` : null}${r.sample ? html`<${Chip} cls="acc">в выборке<//>` : null}
-          ${DECISION_RU[r.decision] ? html`<${Chip} cls=${DECISION_RU[r.decision][1]}>${DECISION_RU[r.decision][0]}<//>` : null}
+          ${r.source === 'parser' && DECISION_RU[r.decision] ? html`<${Chip} cls=${DECISION_RU[r.decision][1]}>${DECISION_RU[r.decision][0]}<//>` : null}
           ${r.level === 2 || r.sample ? (r.reviewedAt ? html`<span class="muted small" title=${r.reviewedBy ?? ''}>проверено ${date(r.reviewedAt)}</span>` : html`<${Act} path=${`/guard/checks/${r.id}/reviewed`} body=${{ reviewed: true }} ok="Отмечено">Проверено<//>`) : null}</div>
         <code class="cmd">${r.command}</code>${r.why ? html`<div class="small muted">${r.why}</div>` : null}</summary>
       <div class="scroll"><table class="small"><tbody><tr><th>Часть</th>${AXES.map(([, t]) => html`<th key=${t}>${t}</th>`)}<th>Класс</th><th>Причина</th></tr>

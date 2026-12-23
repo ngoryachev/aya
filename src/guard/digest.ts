@@ -11,6 +11,8 @@ import { finalVerdict, guardMode } from './hook.js';
 /** The setting with the time of day (`HH:MM`, the server's local time) and the one with when it last went out. */
 export const DIGEST_AT = 'guard.digest_at';
 export const DIGEST_LAST = 'guard.digest_last';
+/** The server's local day the digest last went out (`YYYY-MM-DD`): once a day, even if the time is moved later. */
+export const DIGEST_DAY = 'guard.digest_day';
 export const DEFAULT_DIGEST_AT = '19:00';
 const HHMM = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
@@ -69,11 +71,12 @@ export class GuardDigest {
     const due = new Date(at.getFullYear(), at.getMonth(), at.getDate(), h, m);
     if (at < due) return 0;
     const last = db.setting(DIGEST_LAST);
-    if (last && last >= due.toISOString()) return 0;
+    const today = `${due.getFullYear()}-${String(due.getMonth() + 1).padStart(2, '0')}-${String(due.getDate()).padStart(2, '0')}`;
+    if (db.setting(DIGEST_DAY) === today || (last && last >= due.toISOString())) return 0;
     const until = at.toISOString();
     const since = last ?? new Date(at.getTime() - 86_400_000).toISOString();
-    const day = `${due.getFullYear()}-${String(due.getMonth() + 1).padStart(2, '0')}-${String(due.getDate()).padStart(2, '0')}`;
-    db.setSetting(DIGEST_LAST, until);
+    const day = today;
+    db.setSetting(DIGEST_LAST, until); db.setSetting(DIGEST_DAY, today);
     let n = 0;
     for (const p of db.query<{ id: string }>('SELECT id FROM projects ORDER BY created_at')) {
       const text = this.text(p.id, since, until);
