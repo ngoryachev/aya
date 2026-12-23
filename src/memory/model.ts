@@ -2,8 +2,8 @@ import { query } from '@anthropic-ai/claude-agent-sdk';
 import { cleanEnv } from '../connector.js';
 import { COMPRESS_JSON_SCHEMA } from './schema.js';
 
-/** How long one call of the pass may take. */
-export const COMPRESS_TIMEOUT_MS = 10 * 60_000;
+/** How long one call of the pass may take. The first pass over a large section (a project journal of ~250k characters) writes every topic out at once and runs past ten minutes. */
+export const COMPRESS_TIMEOUT_MS = 30 * 60_000;
 
 export interface CompressCall { system: string; prompt: string; model: string | null; maxBudgetUsd: number; signal?: AbortSignal }
 /**
