@@ -1018,9 +1018,9 @@ function prodPathsInside(name: string, rest: Arg[], c: Ctx, folders: string[]): 
 }
 
 /** Whether a path read on a prod host lies under `/var/log` or a project folder (see `prodPathsInside`). */
-function prodPathOk(text: string | null, glob: boolean, c: Ctx, folders: string[]): boolean {
+function prodPathOk(text: string | null, glob: boolean, c: Ctx, folders: string[], base: string | null = c.dir.cur): boolean {
   if (text === null || text.startsWith('~') || (glob && text.split('/').some(matchesDotDot))) return false;
-  const p = resolveFrom(c.dir.cur, text);
+  const p = resolveFrom(base, text);
   return p !== null && [PROD_LOGS, ...folders].some((r) => inside(p, r));
 }
 
@@ -1073,8 +1073,12 @@ function remoteRule(name: string, rest: Arg[], c: Ctx, text: string) {
       if (sub === 'diff') {
         const noIndex = args.some((a) => a.lit === '--no-index');
         const reaches = (a: Arg) => noIndex || a.lit === null || /^[/~]/.test(a.lit) || a.lit.split('/').includes('..');
-        const files = args.filter((a) => !isOpt(a) && a.lit !== '--' && a.lit !== '/dev/null' && reaches(a));
-        if (!files.every((a) => prodPathOk(pathText(a), a.pattern !== null, c, prod.folders))) return outside('read', `git diff reads a file outside /var/log and the project folders`);
+        // after `--` every word is an operand, even one that starts with `-`
+        const end = args.findIndex((a) => a.lit === '--');
+        const operands = end < 0 ? args.filter((a) => !isOpt(a)) : [...args.slice(0, end).filter((a) => !isOpt(a)), ...args.slice(end + 1)];
+        const files = operands.filter((a) => a.lit !== '/dev/null' && reaches(a));
+        // git resolves a relative operand from where it runs: the `-C` directory, not the remote cd
+        if (!files.every((a) => prodPathOk(pathText(a), a.pattern !== null, c, prod.folders, dir))) return outside('read', `git diff reads a file outside /var/log and the project folders`);
       }
       return read();
     }

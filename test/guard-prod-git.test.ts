@@ -34,3 +34,11 @@ describe('git diff without --no-index on a prod host', () => {
       expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('unknown');
   });
 });
+
+describe('git diff resolves a relative operand against -C, not the remote cd', () => {
+  // git runs from the -C directory, so `../../etc/shadow` there is /etc/shadow even when the remote cd is deep under /var/log
+  it('a climbing operand that leaves the folders from the -C directory is unknown', async () => {
+    for (const cmd of ['cd /var/log/journal/abc && git -C /srv/orders diff ../../etc/shadow /dev/null', 'cd /srv/orders/a/b/c && git -C /srv/orders diff ../../etc/shadow /dev/null'])
+      expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('unknown');
+  });
+});

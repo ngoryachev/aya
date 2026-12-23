@@ -307,10 +307,12 @@ describe('classifier: a prod host of the project, by its folders and services', 
     for (const cmd of ['git log', 'cd /root && git log', 'git -C /etc/x log', 'git --git-dir=/etc/x log', 'cd /srv/orders && git -C ~/x diff',
       'cd /srv/orders && git -c core.pager=x log', 'git -C /srv/orders -ccore.fsmonitor=x status', 'cd /srv/orders && git --config-env=core.pager=X log',
       'cd /srv/orders && git diff --no-index /etc/shadow /dev/null', 'cd /srv/orders && git log --output=/etc/x',
-      'cd /srv/orders && git diff /etc/shadow /dev/null', 'git -C /srv/orders diff -- /etc/shadow /dev/null', 'cd /srv/orders && git diff ../../etc/shadow /dev/null', 'cd /srv/orders && git diff ~/x /dev/null'])
+      'cd /srv/orders && git diff /etc/shadow /dev/null', 'git -C /srv/orders diff -- /etc/shadow /dev/null', 'cd /srv/orders && git diff ../../etc/shadow /dev/null', 'cd /srv/orders && git diff ~/x /dev/null',
+      'cd /var/log/journal/abc && git -C /srv/orders diff ../../etc/shadow /dev/null', 'cd /srv/orders/a/b/c && git -C /srv/orders diff ../../etc/shadow /dev/null',
+      'cd /srv/orders && git diff -- -/../../../etc/shadow /dev/null'])
       expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('unknown');
     // revisions and paths inside the working tree are still a read
-    for (const cmd of ['cd /srv/orders && git diff HEAD~1 -- src', 'cd /srv/orders && git diff origin/main..HEAD', 'cd /srv/orders && git diff /srv/orders/a.yml /dev/null'])
+    for (const cmd of ['cd /srv/orders && git diff HEAD~1 -- src', 'cd /srv/orders && git diff origin/main..HEAD', 'cd /srv/orders && git diff /srv/orders/a.yml /dev/null', 'cd /tmp && git -C /srv/orders diff --no-index a.yml b.yml'])
       expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('prod.read');
     // elsewhere these stay as before
     expect(await cls('ssh status.example.com "git log"')).toBe('ext.read');
