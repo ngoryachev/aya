@@ -204,7 +204,7 @@ describe('storage', () => {
     // a second run has nothing more to move
     const again = await runArchive(db, NOW);
     expect([again.events, again.agentRuns, again.wakeups, again.readBodies]).toEqual([0, 0, 0, 0]);
-    expect(ARCHIVE_POLICY).toEqual({ chattyDays: 30, eventDays: 180, runDays: 90, bodyDays: 30, guardDays: 30 });
+    expect(ARCHIVE_POLICY).toEqual({ chattyDays: 30, eventDays: 180, runDays: 90, bodyDays: 30, guardDays: 30, memoryVersionDays: 90, memoryVersionKeep: 10, memoryChangeDays: 180 });
   });
 
   it('moves a guard check older than the policy to the archive and keeps a fresh one', async () => {
@@ -270,19 +270,68 @@ describe('storage', () => {
     const raw = new DatabaseSync(file);
     raw.exec('PRAGMA journal_mode = WAL; CREATE TABLE schema_version (v INTEGER NOT NULL)');
     const before = SCHEMA_STEPS.findIndex((m) => m.includes('CREATE TABLE guard_model_cache'));
-    expect(before).toBe(SCHEMA_STEPS.length - 1);
+    // later migrations (compressed memory) come after it: the migrations keep their order
+    expect(SCHEMA_STEPS.findIndex((m) => m.includes('CREATE TABLE memory_sections'))).toBeGreaterThan(before);
     SCHEMA_STEPS.slice(0, before).forEach((m, i) => { raw.exec(m); raw.prepare('INSERT INTO schema_version (v) VALUES (?)').run(i + 1); });
     raw.prepare("INSERT INTO guard_checks (id, at, command, class, mode, agent_id, role, project_id, parser_version, classes_version) VALUES ('gc_old', ?, 'npm test', 'local', 'current', 'a', 'r', 'p', 'v', 1)").run(new Date().toISOString());
     const ddl = (raw.prepare("SELECT sql FROM sqlite_master WHERE name = 'guard_checks'").get() as { sql: string }).sql;
     raw.close();
     const arch = new DatabaseSync(path.join(dir, 'archive.db')); arch.exec(ddl); arch.close();
     const db = new Db(file);
-    expect(db.opened).toMatchObject({ migrated: 1 });
+    expect(db.opened).toMatchObject({ migrated: SCHEMA_STEPS.length - before });
     expect(db.columns('guard_checks')).toContain('check_id');
     expect(db.columns('guard_checks', 'archive')).toContain('check_id');
     expect(db.columns('guard_model_cache')).toEqual(['text_hash', 'parser_version', 'classes_version', 'prompt_version', 'class', 'model', 'at']);
     expect(db.get<any>('guard_checks', 'gc_old')).toMatchObject({ command: 'npm test', checkId: null, source: 'parser' });
     expect(db.query("SELECT name FROM sqlite_master WHERE name = 'guard_checks_check'")).toHaveLength(1);
+    db.close();
+  });
+
+  it('adds compressed memory as the last migration to a database of the previous version, keeping the journals', () => {
+    const dir = tmp(); const file = path.join(dir, 'aya.db');
+    const raw = new DatabaseSync(file);
+    raw.exec('PRAGMA journal_mode = WAL; CREATE TABLE schema_version (v INTEGER NOT NULL)');
+    const step = SCHEMA_STEPS.findIndex((m) => m.includes('CREATE TABLE memory_sections'));
+    expect(step).toBe(SCHEMA_STEPS.length - 1);
+    // the database as the step before it left it, whatever that step is
+    SCHEMA_STEPS.slice(0, step).forEach((m, i) => { raw.exec(m); raw.prepare('INSERT INTO schema_version (v) VALUES (?)').run(i + 1); });
+    raw.prepare("INSERT INTO projects (id, name, policy, memory, created_at) VALUES ('p1', 'Выдуманный', '{\"denyPatterns\":[],\"maxChars\":4000,\"allowCode\":true}', '- 2026-01-02: запись', ?)").run(new Date().toISOString());
+    raw.close();
+    const db = new Db(file);
+    expect(db.opened).toMatchObject({ migrated: 1 });
+    expect(db.query<{ memory: string }>("SELECT memory FROM projects WHERE id = 'p1'")[0]!.memory).toBe('- 2026-01-02: запись');
+    for (const t of ['memory_sections', 'memory_topics', 'memory_rules', 'memory_versions', 'memory_changes', 'memory_fts']) expect(db.query('SELECT name FROM sqlite_master WHERE name = ?', t), t).toHaveLength(1);
+    expect(db.columns('memory_sections')).toEqual(['scope', 'owner_id', 'live_version_id', 'rules_reviewed_at', 'compressed_at', 'attempted_at', 'last_full_check_at', 'fails', 'withdrawn']);
+    expect(db.columns('memory_versions', 'archive')).toEqual(db.columns('memory_versions'));
+    expect(db.columns('memory_changes', 'archive')).toEqual(db.columns('memory_changes'));
+    // the search index folds the case of Cyrillic words
+    db.run("INSERT INTO memory_fts (scope, owner_id, kind, ref, title, summary, text) VALUES ('project', 'p1', 'topic', 't', 'Выкладка', '', 'Ёлка на СТЕНДЕ')");
+    expect(db.query("SELECT ref FROM memory_fts WHERE memory_fts MATCH '\"стенде\" \"выкладка\"'")).toEqual([{ ref: 't' }]);
+    db.close();
+  });
+
+  it('archives old rejected and superseded memory versions but keeps the newest ten of a section, and old changes but not an open dispute', async () => {
+    const db = new Db(':memory:'); const NOW = Date.now();
+    const days = (d: number, plus = 0) => new Date(NOW - d * 86_400_000 + plus).toISOString();
+    const v = (id: string, status: string, at: string, owner = 'p1') => db.insert('memory_versions', { id, scope: 'project', ownerId: owner, createdAt: at, by: 'model', status, baseVersionId: null, snapshot: { topics: [] }, consumed: {}, rejectReason: null, model: null, costUsd: 0.1, notes: null });
+    for (let i = 0; i < 12; i++) v(`old${String(i).padStart(2, '0')}`, i % 2 ? 'rejected' : 'superseded', days(120, i * 1000));
+    v('live', 'live', days(200)); v('fresh', 'rejected', days(10));
+    v('other', 'superseded', days(120), 'p2');   // the only version of another section: among its newest ten
+    const ch = (id: string, kind: string, topic: string, at: string) => db.insert('memory_changes', { id, versionId: 'live', scope: 'project', ownerId: 'p1', kind, topic, before: 'было', after: '', reason: 'выдумано', sourceRef: null, createdAt: at, restoredAt: null });
+    ch('c_old', 'removed', 'deploy', days(200)); ch('c_new', 'removed', 'deploy', days(20));
+    ch('c_open', 'disputed', 'csv', days(200)); ch('c_done', 'disputed', 'ids', days(200));
+    db.insert('memory_topics', { scope: 'project', ownerId: 'p1', slug: 'csv', title: 'CSV', summary: '', text: 'x', place: 'index', pin: null, redirectTo: null, disputed: { question: '?', a: { text: 'a', source_ref: 'topic:csv' }, b: { text: 'b', source_ref: 'topic:csv' }, asked_at: days(200), answer: null }, updatedAt: days(200) });
+    const r = await runArchive(db, NOW);
+    expect(ARCHIVE_POLICY).toMatchObject({ memoryVersionDays: 90, memoryVersionKeep: 10, memoryChangeDays: 180 });
+    // newest ten of p1 by time: fresh, then old11..old03; old00..old02 are old, not live, and not among them
+    expect(db.query<{ id: string }>('SELECT id FROM archive.memory_versions ORDER BY id').map((x) => x.id)).toEqual(['old00', 'old01', 'old02']);
+    expect(r.memoryVersions).toBe(3);
+    expect(db.query<{ id: string }>('SELECT id FROM main.memory_versions WHERE id IN (\'live\', \'fresh\', \'other\') ORDER BY id').map((x) => x.id)).toEqual(['fresh', 'live', 'other']);
+    expect(db.query<{ id: string }>('SELECT id FROM archive.memory_changes ORDER BY id').map((x) => x.id)).toEqual(['c_done', 'c_old']);
+    expect(r.memoryChanges).toBe(2);
+    // the console reads them back from the archive
+    const team = new Team({ db }); ensureBasics(team);
+    expect(team.memory.version('old00')?.status).toBe('superseded');
     db.close();
   });
 

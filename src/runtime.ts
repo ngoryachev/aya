@@ -161,7 +161,9 @@ export class Runtime {
     // the system prompt stays the same from turn to turn, so a new session reads it from the prompt cache; what changes
     // (the digest of the last turns for a session that starts from scratch) goes at the start of the prompt
     const wake = wakeups.map((w) => this.wakePrompt(w)).join('\n\n---\n\n');
-    const freshPrompt = [this.digest(agent), wake].filter(Boolean).join('\n\n---\n\n');
+    // a session that starts from scratch also gets the memory entries written since the last pass of compression;
+    // a session that goes on had them already
+    const freshPrompt = [this.digest(agent), team.memory.tailBlock(agent, project), wake].filter(Boolean).join('\n\n---\n\n');
     const spec: RunSpec = {
       agent, role: runRole, project, systemPrompt: this.systemPrompt(agent, role, project), prompt: resume ? wake : freshPrompt,
       resume, tools: toolsFor(role.name, role.tools), ctx: { team, agent }, cwd: workspace?.path ?? (project.repoPath && fs.existsSync(project.repoPath) ? project.repoPath : process.cwd()),
@@ -271,9 +273,11 @@ export class Runtime {
       ((own) => (own ? `# Правила владельца для всех проектов\n\n${own}` : ''))([team.globalMemory(), project.isolated ? '' : team.knowledge.rules('all')].filter(Boolean).join('\n')),
       ((mem) => (mem ? `# Память роли «${role.title}» (общая для всех проектов)\n\n${mem}` : ''))([role.memory, project.isolated ? '' : team.knowledge.rules('role', role.id)].filter(Boolean).join('\n')),
       ((own) => (own ? `# Правила, выученные в этом проекте\n\n${own}` : ''))(team.knowledge.rules('project', project.id)),
-      project.memory ? `# Память проекта\n\n${project.memory}` : '',
+      // project and agent memory are compressed (rules, body, index) once a pass is live; role memory, the owner's
+      // common rules and the learnt rules are shown whole, as before
+      team.memory.sectionSystem('project', project.id, project.memory),
       agent.mcp?.length ? `# Твои внешние инструменты\n\nКроме инструментов роли, тебе лично подключены:\n${agent.mcp.map((m) => `- ${m.name}: ${m.tools.join(', ')}`).join('\n')}\nДругим агентам команды они не доступны: что нужно им, передавай сам.` : '',
-      agent.memory ? `# Твоя память\n\n${agent.memory}` : '',
+      team.memory.sectionSystem('agent', agent.id, agent.memory),
     ].filter(Boolean).join('\n\n');
   }
 

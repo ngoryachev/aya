@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { serve } from '@hono/node-server';
-import { makeTeam, type Script } from '../test/fakes.js';
+import { FakeCompressModel, makeTeam, plainAnswer, type Script } from '../test/fakes.js';
+import { MemoryCompressor } from '../src/memory/compress.js';
+import type { PassInput } from '../src/memory/schema.js';
 import { createHttpApp, ensureToken } from '../src/http.js';
 import { createPersona, createProject } from '../src/seed.js';
 import { OWNER } from '../src/team.js';
@@ -70,6 +72,7 @@ createPersona(c.team, { name: 'Анна Соколова', title: 'Дизайн�
 (c.team.gateway.tracker as any).create({ key: 'DEMO-7', project: 'DEMO', title: 'Заказы: первая версия', description: 'Нужны хранение, API и выгрузка заказов.' });
 const project = createProject(c.team, { name: 'Сервис заказов', goal: 'Сделать первую версию сервиса заказов: модель данных, API и выгрузку в CSV.', repoPath: process.cwd(), executor: 'fake', trackerProject: 'DEMO' });
 await seedGoal(project.id);
+await seedMemory(project.id);
 c.team.exec.startTicker(1500);
 // as the service does: old rows go to the archive at start and once a day (the demo's rows are all fresh)
 scheduleArchive(c.db);
@@ -140,6 +143,78 @@ async function seedGuard(projectId: string, dasha: string, dima: string, taskId:
     const row = await checkRow(command, { agentId, role: 'developer', projectId, taskId, protectedBranches: ['main', 'master', 'develop'], cwd: '/opt/demo/work', secrets: [], mode: 'current', hosts: EMPTY_HOSTS, record: () => {}, branchOf: async () => 'feat/orders-api' }, `toolu_demo_${k}`);
     c.db.insert('guard_checks', { ...row, at: new Date(start + k * 400_000).toISOString() });
   }
+}
+
+/**
+ * Compressed memory, invented: the project's section live after two passes (a rule, body and index topics, a change,
+ * a merge, a dispute waiting for the owner) and a rejected pass with its entry still in the tail; a developer's
+ * section after its first pass, waiting for the owner's look at the rules. «Сжать сейчас» answers with a plain pass.
+ */
+async function seedMemory(projectId: string) {
+  const { team } = c;
+  const pm = team.pm(projectId)!; const [dasha] = team.agentsByRole(projectId, 'developer');
+  const asPm = { kind: 'agent' as const, id: pm.id }; const asDasha = { kind: 'agent' as const, id: dasha!.id };
+  const model = new FakeCompressModel();
+  model.fallback = (input) => ({ output: plainAnswer(input), cost: 0.12 });
+  const comp = new MemoryCompressor(team, model, { defaultModel: 'demo-model' });
+  team.memory.compressor = comp;
+  const none = { changes: [], merges: [], disputes: [], answers_applied: [], rule_conflicts: [] };
+  const hashOf = (input: PassInput, part: string) => input.tail.find((e) => e.text.includes(part))!.hash;
+  const to = (input: PassInput, map: [string, string][]) => input.tail.map((e) => ({ hash: e.hash, to: map.find(([part]) => e.text.includes(part))?.[1] ?? 'superseded' }));
+
+  for (const [topic, text] of [
+    ['выкладка', 'Выкладка на стенд по пятницам после 16:00, делает Даша.'],
+    ['приёмка', 'Задачу принимают тестировщики из канала #qa-orders, без их «ок» задачу не закрываем.'],
+    [null, 'Владелец: PR в ветку release сливает только он сам.'],
+    ['идентификаторы', 'Идентификатор заказа — UUID v7, так решил Олег.'],
+    ['csv', 'Экспорт в CSV: разделитель точка с запятой, кодировка UTF-8.'],
+    ['стенд', 'Стенд: https://orders-stage.example.test, тестовые карты в вики проекта.'],
+  ] as const) team.appendMemory('project', projectId, text, asPm, topic);
+  model.answers.push((input) => ({ cost: 0.84, output: {
+    topics: [
+      { slug: 'deploy', title: 'Выкладка', summary: 'Когда и кто выкладывает на стенд', place: 'body', text: 'Выкладка на стенд по пятницам после 16:00, делает Даша.' },
+      { slug: 'acceptance', title: 'Приёмка задач', summary: 'Кто принимает задачи и когда их закрывать', place: 'body', text: 'Задачу принимают тестировщики из канала #qa-orders. Без их «ок» задачу не закрываем.' },
+      { slug: 'order-ids', title: 'Идентификаторы заказов', summary: 'Формат идентификатора заказа и кто его выбрал', place: 'index', text: 'Идентификатор заказа — UUID v7. Решение Олега Петрова.' },
+      { slug: 'csv-export', title: 'Экспорт в CSV', summary: 'Формат файла выгрузки заказов', place: 'index', text: 'Разделитель — точка с запятой, кодировка UTF-8.' },
+      { slug: 'stand', title: 'Стенд', summary: 'Адрес стенда и где тестовые карты', place: 'index', text: 'Стенд: https://orders-stage.example.test. Тестовые карты описаны в вики проекта.' },
+    ],
+    consumed: to(input, [['пятницам', 'deploy'], ['#qa-orders', 'acceptance'], ['release', 'rule'], ['UUID', 'order-ids'], ['CSV', 'csv-export'], ['Стенд', 'stand']]),
+    rules_new: [{ text: 'PR в ветку release сливает только владелец.', source_hash: hashOf(input, 'release') }], ...none,
+  } }));
+  await comp.run('project', projectId, { trigger: 'now' });
+  await team.memory.review('project', projectId);
+
+  team.appendMemory('project', projectId, 'Выкладка на стенд теперь по вторникам, делает Даша.', asPm, 'выкладка-2');
+  team.appendMemory('project', projectId, 'Бухгалтерия просит CSV без BOM, иначе ломается их импорт.', asPm, 'csv-bom');
+  team.appendMemory('project', projectId, 'Анна: в CSV нужен BOM, иначе таблица открывает файл кракозябрами.', asDasha, 'csv-bom-2');
+  model.answers.push((input) => ({ cost: 0.41, output: {
+    topics: [
+      { slug: 'deploy', title: 'Выкладка и стенд', summary: 'Когда и кто выкладывает, адрес стенда', text: 'Выкладка на стенд по вторникам, делает Даша.\n\nСтенд: https://orders-stage.example.test. Тестовые карты описаны в вики проекта.' },
+      { slug: 'acceptance' }, { slug: 'order-ids' },
+      { slug: 'csv-export', text: 'Разделитель — точка с запятой, кодировка UTF-8.\n\nСпорно: нужен ли BOM (бухгалтерия против, Анна за).' },
+    ],
+    consumed: to(input, [['вторникам', 'deploy'], ['BOM', 'csv-export']]), rules_new: [],
+    changes: [{ kind: 'removed', topic: 'deploy', before: 'по пятницам после 16:00', after: 'по вторникам', reason: 'день выкладки сменился', source_ref: `entry:${hashOf(input, 'вторникам')}` }],
+    merges: [{ from: ['stand'], to: 'deploy', reason: 'стенд нужен только для выкладки' }],
+    disputes: [{ topic: 'csv-export', question: 'Нужен ли BOM в выгрузке CSV?', a: { text: 'Без BOM: так просит бухгалтерия.', source_ref: `entry:${hashOf(input, 'Бухгалтерия')}` }, b: { text: 'С BOM: иначе таблица показывает кракозябры.', source_ref: `entry:${hashOf(input, 'Анна')}` } }],
+    answers_applied: [], rule_conflicts: [],
+  } }));
+  await comp.run('project', projectId, { trigger: 'now' });
+
+  team.appendMemory('project', projectId, 'Автотесты на стенде запускаются сами после выкладки.', asDasha, 'автотесты');
+  model.answers.push((input) => ({ cost: 0.2, output: { ...plainAnswer(input), consumed: [] } }));
+  await comp.run('project', projectId, { trigger: 'now' });
+
+  for (const text of ['Миграции лежат в db/migrations, запускать через make migrate.', 'Владелец: ветки называть feat/<задача>-<кратко>.', 'Олег Петров предпочитает короткие сообщения на «ты».']) team.appendMemory('agent', dasha!.id, text, asDasha);
+  model.answers.push((input) => ({ cost: 0.3, output: {
+    topics: [
+      { slug: 'repo-layout', title: 'Устройство репозитория', summary: 'Где миграции и как их запускать', place: 'body', text: 'Миграции — в db/migrations, запуск: make migrate.' },
+      { slug: 'people', title: 'Люди', summary: 'Как писать людям проекта', place: 'index', text: 'Олег Петров: короткие сообщения на «ты».' },
+    ],
+    consumed: to(input, [['Миграции', 'repo-layout'], ['ветки', 'rule'], ['Олег', 'people']]),
+    rules_new: [{ text: 'Ветки называть feat/<задача>-<кратко>.', source_hash: hashOf(input, 'ветки') }], ...none,
+  } }));
+  await comp.run('agent', dasha!.id, { trigger: 'now' });
 }
 
 serve({ fetch: createHttpApp(c.team, c.runtime).fetch, port, hostname: '127.0.0.1' }, () => console.log(`demo: http://127.0.0.1:${port}/?t=${ensureToken(c.team)}`));

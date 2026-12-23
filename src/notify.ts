@@ -77,6 +77,10 @@ export class OwnerNotifier {
       // an escalation the assistant got comes to the owner only if it needs him, from the assistant himself
       case 'gap.reported': return p.escalated ? null : { text: e.summary, page: 'inbox' };
       case 'agent.report': return { text: e.summary, page: 'inbox' };
+      // compressed memory: the first pass waits for the owner's look at the rules (one line for every section of a
+      // pass), passes keep failing, the spend limit, a size over its limit, a dispute only the owner can settle
+      case 'memory.review_needed': case 'memory.budget_exhausted': return { text: e.summary, page: 'knowledge' };
+      case 'memory.compress_failed': case 'memory.limit': case 'memory.dispute': return { text: e.summary, page: p.scope === 'agent' ? 'team' : 'overview' };
       default: return null;
     }
   }

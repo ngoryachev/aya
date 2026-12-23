@@ -11,6 +11,8 @@ import { Schedules } from './schedules.js';
 import { Alarms } from './alarms.js';
 import { KnowledgeBase } from './knowledge.js';
 import { Goals } from './goals.js';
+import { MemoryStore } from './memory/store.js';
+import { splitJournal } from './memory/journal.js';
 
 export class TeamError extends Error { constructor(message: string, public status = 400) { super(message); } }
 
@@ -50,6 +52,8 @@ export class Team {
   readonly alarms: Alarms;
   readonly knowledge: KnowledgeBase;
   readonly goals: Goals;
+  /** The compressed state of project and agent memory; the journals themselves stay in `memory` of their rows. */
+  readonly memory: MemoryStore;
   readonly auditRate: number;
   readonly random: () => number;
   private listeners = new Set<(e: TeamEvent) => void>();
@@ -66,6 +70,7 @@ export class Team {
     this.alarms = new Alarms(this);
     this.knowledge = new KnowledgeBase(this);
     this.goals = new Goals(this);
+    this.memory = new MemoryStore(this);
   }
 
   // ------------------------------------------------------------------ events
@@ -513,7 +518,7 @@ export class Team {
     const table = scope === 'agent' ? 'agents' : scope === 'role' ? 'roles' : 'projects';
     const cur = this.db.get<{ memory: string }>(table, id)?.memory ?? '';
     const tag = topic?.trim().replace(/[\[\]\n]/g, ' ').trim() || null;
-    const entries = cur ? cur.split(/\n(?=- \d{4}-\d{2}-\d{2}(?: \[[^\]\n]*\])?: )/) : [];
+    const entries = splitJournal(cur);
     const kept = tag ? entries.filter((e) => !e.startsWith('- ') || e.slice(13, 13 + tag.length + 3).toLowerCase() !== `[${tag}]:`.toLowerCase()) : entries;
     const line = `- ${now().slice(0, 10)}${tag ? ` [${tag}]` : ''}: ${text.trim()}`;
     this.db.update(table, id, { memory: [...kept, line].join('\n') });

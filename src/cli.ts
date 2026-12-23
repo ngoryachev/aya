@@ -18,6 +18,8 @@ import { JiraTracker } from './jira.js';
 import { Workspaces } from './workspace.js';
 import { CommandChannel } from './command-channel.js';
 import { scheduleArchive } from './archive.js';
+import { MemoryCompressor } from './memory/compress.js';
+import { sdkCompressModel } from './memory/model.js';
 
 function arg(name: string, def?: string): string | undefined { const i = process.argv.indexOf(`--${name}`); return i >= 0 ? process.argv[i + 1] : def; }
 
@@ -94,6 +96,9 @@ async function main() {
   }
   // what the owner taught one team is taken out for every team
   team.knowledge.start(Number(process.env.AYA_LEARN_MS ?? 3_600_000));
+  // project and agent memory: compressed once a day into rules, body and topic index (memory.* settings)
+  team.memory.compressor = new MemoryCompressor(team, sdkCompressModel(), { defaultModel: arg('model', process.env.AYA_MODEL) ?? null });
+  team.memory.compressor.start();
   // old rows go to archive.db next to the database: now, in portions, and then once a day
   const stopArchive = scheduleArchive(db);
 
@@ -101,7 +106,7 @@ async function main() {
     console.log(`[aya] data: ${home}`);
     console.log(`[aya] open: http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${port}/?t=${ensureToken(team)}`);
   });
-  const stop = () => { stopArchive(); runtime.stop(); team.exec.stopTicker(); team.schedules.stop(); team.knowledge.stop(); process.exit(0); };
+  const stop = () => { stopArchive(); team.memory.compressor?.stop(); runtime.stop(); team.exec.stopTicker(); team.schedules.stop(); team.knowledge.stop(); process.exit(0); };
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
 }
 

@@ -296,6 +296,21 @@ export const TOOLS: ToolDef[] = [
     },
   },
   {
+    name: 'memory_read', description: 'Прочитать тему сжатой памяти целиком: в начале промпта у темы из раздела «Темы» только одна строка. slug — имя темы из индекса. Сначала ищется в памяти проекта, потом в твоей; scope ограничивает одной из них.',
+    schema: { slug: z.string().min(1).max(60), scope: z.enum(['project', 'agent']).optional().describe('project: память проекта; agent: твоя память. Без него: сначала проекта, потом твоя') },
+    handler: ({ team, agent }, a) => team.memory.read(agent, a.slug, a.scope),
+  },
+  {
+    name: 'memory_search', description: 'Поиск по словам в памяти проекта и в твоей памяти: в темах и в записях после последнего сжатия. Сначала ищет записи со всеми словами, если таких нет — с любым. До 20 совпадений с отрывком.',
+    schema: { query: z.string().min(1).max(300), scope: z.enum(['project', 'agent']).optional().describe('project: только память проекта; agent: только твоя') },
+    handler: ({ team, agent }, a) => {
+      const r = team.memory.search(agent, a.query, a.scope);
+      if (!r.hits.length) return 'Ничего не найдено.';
+      const head = r.mode === 'any' ? 'Записей со всеми словами нет, вот с любым из них:\n' : '';
+      return head + r.hits.map((h) => `- ${h.scope === 'project' ? 'проект' : 'твоя'}, ${h.kind === 'topic' ? `тема ${h.ref} «${h.title}»` : 'новая запись'}: ${h.snippet.replace(/\s+/g, ' ')}`).join('\n');
+    },
+  },
+  {
     name: 'tracker_list', description: 'Открытые задачи в трекере компании. Без аргументов показывает задачи этого проекта: так и вызывай. Свою область задавай, только когда нужна именно другая.',
     schema: { scope: z.string().optional().describe('Другая область: ключ проекта в трекере или условие поиска. Обычно не нужна') },
     handler: async ({ team, agent }, a) => (await team.gateway.tracker.list(a.scope ?? team.project(agent.projectId).trackerProject ?? undefined)).map((i) => ({ key: i.key, title: i.title, status: i.status, updated: i.updatedAt })),
@@ -655,7 +670,7 @@ function ownOpenDecision(team: Team, agent: Agent, id: string) {
   return d;
 }
 
-const COMMON = ['correspondence', 'artifact_read', 'slack_react', 'decision_withdraw', 'message_withdraw', 'message_settle', 'goal_list', 'goal_widget_get', 'escalate', 'escalation_close', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'watch_set', 'routine_watch', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
+const COMMON = ['correspondence', 'artifact_read', 'slack_react', 'decision_withdraw', 'message_withdraw', 'message_settle', 'goal_list', 'goal_widget_get', 'escalate', 'escalation_close', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'watch_set', 'routine_watch', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'memory_read', 'memory_search', 'tracker_get'];
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
   pm: [...COMMON, 'goal_create', 'goal_layout_set', 'person_propose', 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'tracker_create', 'package_create', 'package_mark_sent', 'package_result'],

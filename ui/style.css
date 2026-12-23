@@ -166,3 +166,12 @@ button.more { display: block; margin: 4px 0 16px; }
 .gw-done { opacity: .6; } .gw-done .gw-ext { text-decoration: line-through; }
 @media (max-width: 760px) { .gw-track { flex-basis: 160px; min-width: 160px; } }
 .guard-row > summary { color: inherit; } .guard-row code.cmd, td code.cmd { white-space: pre-wrap; word-break: break-all; }
+
+/* compressed memory */
+.mem > .card + .card { margin-top: 8px; }
+.mem-topic { margin-top: 6px; }
+.mem-topic > summary { cursor: pointer; }
+pre.diff { white-space: pre-wrap; max-height: 420px; overflow: auto; margin: 6px 0 0; }
+.diff-add { background: rgba(46, 160, 67, 0.15); }
+.diff-del { background: rgba(248, 81, 73, 0.15); }
+td.bad { color: var(--bad, #c0392b); }
