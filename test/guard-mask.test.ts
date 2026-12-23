@@ -1,0 +1,78 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mask, maskValues } from '../src/guard/mask.js';
+import { checkRow, type GuardRunCtx } from '../src/guard/hook.js';
+import { EMPTY_HOSTS } from '../src/guard/classify.js';
+import { Secrets } from '../src/secrets.js';
+import { makeTeam } from './fakes.js';
+import { createProject } from '../src/seed.js';
+
+const ctx = (secrets: string[], o: Partial<GuardRunCtx> = {}): GuardRunCtx => ({
+  agentId: 'a_demo', role: 'developer', projectId: 'p_demo', taskId: null, protectedBranches: ['main'], cwd: '/opt/demo/wc', secrets, mode: 'current',
+  hosts: EMPTY_HOSTS, record: () => {}, branchOf: async () => 'feat', ...o,
+});
+
+describe('masking', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('masks every value the shell may hold, in the command and in every part', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aya-mask-'));
+    const { team } = makeTeam();
+    team.secrets = new Secrets(path.join(dir, 'secrets.env'));
+    team.secrets.set('DEMO_OWNER_KEY', 'owner-key-value-456');
+    team.secrets.set('STAGING_LOGIN', 'shell-key-value-789');
+    const p = createProject(team, { name: 'Демо', goal: 'цель', executor: 'fake', start: false });
+    team.db.update('projects', p.id, { shellKeys: 'STAGING_LOGIN' });
+    const values = maskValues({ wsEnv: { ANY_NAME: 'demo-secret-value-123' }, team, env: { GH_TOKEN: 'gh-env-token-000', BITBUCKET_API_TOKEN: 'bb-env-token-111', PATH: '/usr/bin' } });
+    expect(values).toEqual(expect.arrayContaining(['demo-secret-value-123', 'owner-key-value-456', 'shell-key-value-789', 'gh-env-token-000', 'bb-env-token-111']));
+    expect(values).not.toContain('/usr/bin');
+    const cmd = 'curl -u demo-secret-value-123 https://example.org/a && echo owner-key-value-456 shell-key-value-789 | tee out.txt; echo gh-env-token-000 bb-env-token-111';
+    const row = await checkRow(cmd, ctx(values));
+    const all = JSON.stringify([row.command, row.parts, row.why]);
+    for (const v of values) expect(all).not.toContain(v);
+    expect(row.command).toBe('curl -u *** https://example.org/a && echo *** *** | tee out.txt; echo *** ***');
+    expect(row.parts.map((x) => x.text)).toEqual(['curl -u *** https://example.org/a', 'echo *** ***', 'tee out.txt', 'echo *** ***']);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('masks what looks like a credential', () => {
+    const cases: [string, string][] = [
+      ['echo ghp_FAKEdemo000000000000', 'echo ***'],
+      ['echo github_pat_FAKE_demo_000', 'echo ***'],
+      ['echo gho_FAKE1 ghs_FAKE2 ghu_FAKE3', 'echo *** *** ***'],
+      ['echo xoxb-000-FAKE-demo', 'echo ***'],
+      ['curl -H "Authorization: bearer abc.def" https://example.org', 'curl -H "Authorization: ***" https://example.org'],
+      ['curl -H "X: BEARER abc" https://example.org', 'curl -H "X: BEARER ***" https://example.org'],
+      ["curl -H 'authorization: Basic YWJjOmRlZg==' https://example.org", "curl -H 'authorization: ***' https://example.org"],
+      ['curl -H "AUTHORIZATION: x" https://example.org', 'curl -H "AUTHORIZATION: ***" https://example.org'],
+      ['curl "https://example.org/a?token=abc&x=1"', 'curl "https://example.org/a?token=***&x=1"'],
+      ['mysql --password=hunter2 -e x', 'mysql --password=*** -e x'],
+      ['git clone https://user:pass@example.com/r.git', 'git clone https://***@example.com/r.git'],
+    ];
+    for (const [input, out] of cases) expect(mask(input, [])).toBe(out);
+  });
+
+  it('patterns mask at any length; a known value shorter than 4 characters is left as it is, silently', () => {
+    expect(mask('x?token=ab', [])).toBe('x?token=***');
+    expect(mask('echo ghp_x', [])).toBe('echo ***');
+    expect(mask('echo Basic YQ==', [])).toBe('echo Basic ***');
+    expect(mask('curl https://a:b@example.com', [])).toBe('curl https://***@example.com');
+    const spies = (['log', 'warn', 'error', 'info', 'debug'] as const).map((m) => vi.spyOn(console, m));
+    expect(mask('echo abc and abcd', ['abc', 'abcd'])).toBe('echo abc and ***');
+    expect(maskValues({ wsEnv: { A: 'abc' }, env: {} })).toEqual(['abc']);
+    for (const s of spies) expect(s).not.toHaveBeenCalled();
+  });
+
+  it('masks the reason too: a parse error quoting a token', async () => {
+    const row = await checkRow('echo "ghp_FAKEdemo123 demo-secret-value-123', ctx(['demo-secret-value-123']));
+    expect(row.class).toBe('unknown');
+    expect(row.why).toMatch(/^parse error/);
+    expect(JSON.stringify(row)).not.toMatch(/ghp_FAKEdemo123|demo-secret-value-123/);
+  });
+
+  it('a longer value is masked before a shorter one it contains', () => {
+    expect(mask('echo secret-value-long', ['secret', 'secret-value-long'])).toBe('echo ***');
+  });
+});

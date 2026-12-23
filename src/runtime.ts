@@ -4,7 +4,10 @@ import { fileURLToPath } from 'node:url';
 import { newId, now } from './db.js';
 import type { Agent, AgentRun, Checkpoint, Decision, Message, Project, Role, Task, Wakeup } from './types.js';
 import type { OwnerMessage } from './gateway.js';
-import type { Workspace, Workspaces } from './workspace.js';
+import { protectedBranches, type Workspace, type Workspaces } from './workspace.js';
+import { guardMode, type GuardRunCtx } from './guard/hook.js';
+import { EMPTY_HOSTS } from './guard/classify.js';
+import { maskValues } from './guard/mask.js';
 import { SYSTEM, type Team } from './team.js';
 import { toolsFor, type ToolCtx, type ToolDef } from './tools.js';
 import { spentByProject } from './archive.js';
@@ -19,6 +22,8 @@ export interface RunSpec {
   workspace?: Workspace | null;
   /** What the agent did in its working copy: a shell command or a file it changed. */
   onAction?: (tool: string, what: string) => void;
+  /** With a working copy: what the guard's shadow needs to classify and log the agent's shell commands. */
+  guard?: GuardRunCtx;
 }
 export interface RunResult { sessionId: string | null; costUsd: number; turns: number; text: string; error?: string }
 /** Runs one turn of an agent. The real one talks to Claude through the Agent SDK; tests use a scripted one. */
@@ -149,6 +154,7 @@ export class Runtime {
       resume, tools: toolsFor(role.name, role.tools), ctx: { team, agent }, cwd: workspace?.path ?? (project.repoPath && fs.existsSync(project.repoPath) ? project.repoPath : process.cwd()),
       model: agent.model ?? role.model ?? this.opts.defaultModel ?? null, signal: abort.signal, wakeups, workspace,
       onAction: (tool, what) => team.emit({ type: 'agent.action', projectId: project.id, actor: { kind: 'agent', id: agent.id }, summary: `${agent.alias} ${tool === 'Bash' ? '$' : `${tool}:`} ${what.replace(/\s+/g, ' ').slice(0, 300)}`, payload: { runId: run.id, tool, what: what.slice(0, 4000) } }),
+      ...(workspace ? { guard: this.guardCtx(agent, role, project, wakeups, workspace) } : {}),
     };
     let result: RunResult;
     try {
@@ -176,6 +182,26 @@ export class Runtime {
     if (!aborted && !result.error) team.emit({ type: 'agent.run_finished', projectId: project.id, actor: { kind: 'agent', id: agent.id }, summary: `${agent.alias}: ${result.text.replace(/\s+/g, ' ').slice(0, 220) || 'ход завершён'}`, payload: { runId: run.id, costUsd: result.costUsd, turns: result.turns, text: result.text.slice(0, 4000) } });
     if (!this.stopped) this.pump();
     for (const w of this.waiters.splice(0)) w();
+  }
+
+  /**
+   * What the guard's shadow gets for a turn with a working copy. The values to mask are taken once per turn: a key
+   * changed during the turn is masked from the next one. Without them nothing is logged rather than something unmasked.
+   */
+  private guardCtx(agent: Agent, role: Role, project: Project, wakeups: Wakeup[], workspace: Workspace): GuardRunCtx | undefined {
+    const { team } = this;
+    try {
+      const taskId = wakeups.map((w) => w.payload.taskId).find((t): t is string => typeof t === 'string' && !!t) ?? null;
+      return {
+        agentId: agent.id, role: role.name, projectId: project.id, taskId,
+        protectedBranches: protectedBranches(...team.repos(project).map((r) => r.baseBranch)),
+        cwd: workspace.path, secrets: maskValues({ wsEnv: workspace.env, team }), mode: guardMode(team.db), hosts: EMPTY_HOSTS,
+        record: (row) => { team.db.insert('guard_checks', row); },
+      };
+    } catch (e) {
+      console.warn(`[aya] guard shadow off for this turn: ${e instanceof Error ? e.message : String(e)}`);
+      return undefined;
+    }
   }
 
   /**

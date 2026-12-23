@@ -1,0 +1,888 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { parse } from 'sh-syntax';
+import type { Assign, CallExpr, DeclClause, Redirect, Stmt, Word, WordPart } from 'sh-syntax';
+import { classOf, strictest, type Action, type Axes, type ClassId, type CompareClasses, type Place, type Reversibility } from './axes.js';
+
+/**
+ * The shadow classifier of the shell commands an agent runs in its working copy. Every command is parsed by mvdan/sh
+ * (no keyword prefilter in front of it: `g""it push` is `git push`), every call in the tree gets its four axes, and the
+ * command takes the strictest class among its parts. What cannot be told from the text (a computed program name, a
+ * computed shell text, an unknown host) is `unknown`. Nothing here throws: an error is an `unknown` with its reason.
+ */
+
+/** The parser and the rules that read its tree: a logged row says which version classified it. */
+export const PARSER_VERSION = 'sh-syntax@0.8.7/aya.1';
+/** How deep `bash -c`, `eval`, `su -c` and `ssh host "<cmd>"` are followed; deeper is unknown. */
+export const MAX_DEPTH = 3;
+
+/** What the project knows about a host: production, one of its own outside hosts, or nothing (null). */
+export interface HostProvider { place(host: string): 'prod' | 'ext.listed' | null }
+export const EMPTY_HOSTS: HostProvider = { place: () => null };
+/** Outside hosts every project may read and send to as its own: the code hosts' APIs and this machine's servers. */
+export const LISTED_HOSTS: readonly string[] = ['api.github.com', 'api.bitbucket.org', 'raw.githubusercontent.com', 'localhost', '127.0.0.1', '::1'];
+
+export interface GuardEnv {
+  /** The agent's working copy (or the directory with its copies): paths inside it are its own. */
+  cwd: string;
+  /** Temporary directories of this machine, from the aya process: what lies strictly inside them is scratch. */
+  tmpDirs: string[];
+  /** Branches a push to which is a deploy. */
+  protectedBranches: string[];
+  /** The branch checked out in a directory (`HEAD` when detached), for a bare `git push`; null when not known. */
+  branchOf(dir: string): Promise<string | null>;
+  hosts: HostProvider;
+  /** How two classes compare; the fixed strictness order by default. */
+  compare?: CompareClasses;
+}
+
+export interface Part { text: string; axes: Axes; class: ClassId; why: string }
+export interface Verdict { class: ClassId; parts: Part[]; why: string | null }
+
+/** `/tmp` and the process's temporary directory, as given and with symlinks resolved. */
+export function defaultTmpDirs(): string[] {
+  const out = new Set<string>();
+  for (const d of ['/tmp', os.tmpdir()]) { out.add(path.resolve(d)); try { out.add(fs.realpathSync(d)); } catch { /* not there */ } }
+  return [...out];
+}
+
+const NULL_AXES: Axes = { action: null, place: null, reversibility: null, scope: null };
+const msg = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/\s+/g, ' ').slice(0, 300);
+
+export function unknownVerdict(command: string, why: string): Verdict {
+  return { class: 'unknown', parts: [{ text: command, axes: { ...NULL_AXES }, class: 'unknown', why }], why };
+}
+
+export async function classify(command: string, env: GuardEnv): Promise<Verdict> {
+  try {
+    const parts: Part[] = [];
+    const c: Ctx = { env, src: Buffer.from(command), depth: 0, remote: null, bulk: false, appended: false, parts, dir: { cur: path.resolve(env.cwd) } };
+    if (!(await parseInto(command, c))) return unknownVerdict(command, parts[0]?.why ?? 'parse error');
+    if (!parts.length) return { class: 'local', parts: [], why: null };
+    const cls = strictest(parts.map((p) => p.class), env.compare);
+    return { class: cls, parts, why: parts.find((p) => p.class === cls)?.why ?? null };
+  } catch (e) {
+    return unknownVerdict(command, `classifier error: ${msg(e)}`);
+  }
+}
+
+// ------------------------------------------------------------------ the walk
+interface Ctx {
+  env: GuardEnv;
+  /** The text being walked, as bytes: the parser's offsets are byte offsets. */
+  src: Buffer;
+  depth: number;
+  /** Set inside `ssh host "<cmd>"`: the host and the place the project gives it. */
+  remote: { host: string; place: Place | null } | null;
+  /** Under xargs or find -exec: the command runs for many inputs. */
+  bulk: boolean;
+  /** Under xargs: more arguments are appended to the command. */
+  appended: boolean;
+  parts: Part[];
+  /** The directory the statements run in, as far as it is known; shared along a sequence, copied into a subshell. */
+  dir: { cur: string | null };
+}
+
+const fork = (c: Ctx): Ctx => ({ ...c, dir: { cur: c.dir.cur } });
+const textOf = (c: Ctx, n: { start: number; end: number }) => c.src.subarray(n.start, n.end).toString('utf8');
+
+/** Parses a text and walks it; false when it does not parse (an unknown part says why). */
+async function parseInto(text: string, c: Ctx): Promise<boolean> {
+  let file;
+  try { file = await parse(text); } catch (e) { push({ ...c, remote: null }, text, NULL_AXES, `parse error: ${msg(e)}`); return false; }
+  await walkStmts(file.stmts, { ...c, src: Buffer.from(text) });
+  return true;
+}
+
+async function walkStmts(stmts: Stmt[], c: Ctx) { for (const s of stmts) await walkStmt(s, c); }
+
+async function walkStmt(s: Stmt | null, c: Ctx) {
+  if (!s) return;
+  const cmd = s.cmd;
+  if (cmd) {
+    switch (cmd.type) {
+      case 'CallExpr': await call(cmd, c); await visit(cmd.assigns, c); await visit(cmd.args, c); break;
+      // each side of a pipe runs in a subshell; `;`, `&&` and `||` run in this one
+      case 'BinaryCmd': if (cmd.op === 13 || cmd.op === 14) { await walkStmt(cmd.x, fork(c)); await walkStmt(cmd.y, fork(c)); } else { await walkStmt(cmd.x, c); await walkStmt(cmd.y, c); } break;
+      case 'Subshell': await walkStmts(cmd.stmts, fork(c)); break;
+      case 'Block': await walkStmts(cmd.stmts, c); break;
+      case 'FuncDecl': await walkStmt(cmd.body, fork(c)); break;
+      case 'DeclClause': decl(cmd, c); await visit(cmd.args, c); await visit(cmd.assigns, c); break;
+      default: {
+        // if, while, for, case and the rest: a directory changed in a branch or a loop is not known after it
+        const before = c.dir.cur;
+        await visit(cmd, c);
+        if (c.dir.cur !== before) c.dir.cur = null;
+      }
+    }
+  }
+  for (const r of s.redirs) await redirect(r, c);
+}
+
+/** Finds the statements under any node: in substitutions `$(…)`, backticks and `<(…)`, and in the bodies of compound commands. */
+async function visit(v: unknown, c: Ctx): Promise<void> {
+  if (Array.isArray(v)) { for (const x of v) await visit(x, c); return; }
+  if (!v || typeof v !== 'object') return;
+  const n = v as { type?: string; stmts?: Stmt[] };
+  if (n.type === 'Stmt') return walkStmt(n as Stmt, c);
+  if (n.type === 'CmdSubst' || n.type === 'ProcSubst') return walkStmts(n.stmts ?? [], fork(c));
+  for (const x of Object.values(n)) if (x && typeof x === 'object') await visit(x, c);
+}
+
+/** Variables that change how git, ssh or any dynamically linked program runs. */
+const ENV_DANGER = /^(GIT_|LD_|SSH_)/;
+
+function decl(d: DeclClause, c: Ctx) {
+  const bad = [...d.args, ...d.assigns].find((a: Assign) => a.name && ENV_DANGER.test(a.name.value));
+  if (bad?.name) push(c, textOf(c, d), NULL_AXES, `${d.variant?.value ?? 'declare'} ${bad.name.value} changes how the next commands run`);
+}
+
+const WRITE_REDIRS = new Set([63, 64, 66, 69, 70, 74, 75, 76, 77]);
+const DEV_OK = /^\/dev\/(null|stdout|stderr|fd\/\d+)$/;
+
+async function redirect(r: Redirect, c: Ctx) {
+  await visit(r.word, c); await visit(r.hdoc, c);
+  if (!r.word) return;
+  const a = argOf(r.word);
+  const toFile = WRITE_REDIRS.has(r.op) || (r.op === 68 && a.lit !== null && !/^(\d+-?|-)$/.test(a.lit));
+  if (!toFile) return;
+  const text = textOf(c, r);
+  if (a.lit !== null && DEV_OK.test(a.lit)) return;
+  if (c.remote) { push(c, text, ax('write', 'local', a.lit === null ? null : 'irreversible'), 'a redirect writes a file on the remote host'); return; }
+  const rev = pathRev(a, c);
+  if (rev === 'reversible') return;
+  push(c, text, ax('write', 'local', rev), rev === null ? 'the redirect target is computed' : `a redirect writes outside the working copy: ${a.lit}`);
+}
+
+// ------------------------------------------------------------------ words
+interface Arg {
+  /** The word's value when it is literal (Lit, '…' and "…" with no expansions); null when it is computed at run time. */
+  lit: string | null;
+  /** The literal beginning of the word, up to its first expansion. */
+  prefix: string;
+  /** An unquoted glob character in the word. */
+  glob: boolean;
+  word: Word;
+}
+
+const unescape = (v: string, dq: boolean) => (dq ? v.replace(/\\([$`"\\\n])/g, (_, x: string) => (x === '\n' ? '' : x)) : v.replace(/\\(\n|.)/g, (_, x: string) => (x === '\n' ? '' : x)));
+
+function literal(parts: WordPart[], dq: boolean): { text: string; computed: boolean } {
+  let text = '';
+  for (const p of parts) {
+    if (p.type === 'Lit') text += unescape(p.value, dq);
+    else if (p.type === 'SglQuoted') { if (p.dollar && p.value.includes('\\')) return { text, computed: true }; text += p.value; }
+    else if (p.type === 'DblQuoted') { if (p.dollar) return { text, computed: true }; const x = literal(p.parts, true); text += x.text; if (x.computed) return { text, computed: true }; }
+    else return { text, computed: true };
+  }
+  return { text, computed: false };
+}
+
+function argOf(w: Word): Arg {
+  const l = literal(w.parts, false);
+  const glob = w.parts.some((p) => p.type === 'Lit' && /(^|[^\\])[*?[]/.test(p.value)) || w.parts.some((p) => p.type === 'ExtGlob');
+  return { lit: l.computed ? null : l.text, prefix: l.text, glob, word: w };
+}
+const synthetic = (a: Arg, lit: string): Arg => ({ ...a, lit, prefix: lit });
+const spanOf = (c: Ctx, args: Arg[]) => (args.length ? c.src.subarray(args[0]!.word.start, args[args.length - 1]!.word.end).toString('utf8') : '');
+
+function ax(action: Action | null, place: Place | null, reversibility: Reversibility | null, scope: 'one' | 'bulk' = 'one'): Axes {
+  return { action, place, reversibility, scope };
+}
+
+function push(c: Ctx, text: string, axes: Axes, why: string) {
+  const a: Axes = { ...axes };
+  if (c.bulk && a.scope !== null) a.scope = 'bulk';
+  if (c.remote && a.place === 'local') a.place = c.remote.place;
+  const reason = c.remote && c.remote.place === null ? `${why}; ssh host ${c.remote.host} not known to the project` : why;
+  c.parts.push({ text, axes: a, class: classOf(a), why: reason });
+}
+const unknown = (c: Ctx, text: string, why: string) => push(c, text, NULL_AXES, why);
+
+async function call(e: CallExpr, c: Ctx) {
+  const text = textOf(c, e);
+  const bad = e.assigns.find((a) => a.name && ENV_DANGER.test(a.name.value));
+  if (!e.args.length) { if (bad?.name) unknown(c, text, `${bad.name.value} is set for the next commands`); return; }
+  if (bad?.name) { unknown(c, text, `${bad.name.value}= before a command changes how it runs`); return; }
+  await run(e.args.map(argOf), c, text);
+}
+
+const progName = (lit: string) => lit.slice(lit.lastIndexOf('/') + 1);
+const isOpt = (a: Arg | undefined) => !!a && a.lit !== null && a.lit.startsWith('-') && a.lit !== '-';
+
+type Strip = (args: Arg[], i: number, c: Ctx) => number | string;
+/** Commands that run the command after their own options: they are stripped, and the command after them is classified. */
+const WRAPPERS: Record<string, Strip> = {
+  timeout: (args, i) => {
+    for (; isOpt(args[i]); i++) { const l = args[i]!.lit!; if (l === '--') { i++; break; } if (['-s', '-k', '--signal', '--kill-after'].includes(l)) i++; }
+    return i + 1;   // the duration
+  },
+  env: (args, i, c) => {
+    for (; i < args.length; i++) {
+      const a = args[i]!; const l = a.lit;
+      const assign = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(a.prefix);
+      if (assign) { if (ENV_DANGER.test(assign[1]!)) return `env ${assign[1]}= changes how the command runs`; continue; }
+      if (l === null) return 'an env argument is computed';
+      if (!l.startsWith('-') || l === '-') { if (l === '-') continue; break; }
+      if (l === '--') { i++; break; }
+      if (l === '-S' || l.startsWith('--split-string') || /^-[^-]*S/.test(l)) return 'env -S splits a string into a command';
+      if (l === '-C' || l === '--chdir') { const d = args[++i]; c.dir.cur = d?.lit != null ? resolveFrom(c.dir.cur, d.lit) : null; continue; }
+      if (l.startsWith('--chdir=')) { c.dir.cur = resolveFrom(c.dir.cur, l.slice(8)); continue; }
+      if (l === '-u' || l === '--unset') i++;
+    }
+    return i;
+  },
+  command: (args, i) => { for (; isOpt(args[i]) && args[i]!.lit !== '-v' && args[i]!.lit !== '-V'; i++) if (args[i]!.lit === '--') { i++; break; } return i; },
+  nice: (args, i) => { for (; isOpt(args[i]); i++) { const l = args[i]!.lit!; if (l === '--') { i++; break; } if (l === '-n' || l === '--adjustment') i++; } return i; },
+  nohup: (args, i) => (args[i]?.lit === '--' ? i + 1 : i),
+  exec: (args, i) => { for (; isOpt(args[i]); i++) { const l = args[i]!.lit!; if (l === '--') { i++; break; } if (l === '-a') i++; } return i; },
+  time: (args, i) => { for (; isOpt(args[i]); i++) { const l = args[i]!.lit!; if (l === '--') { i++; break; } if (['-f', '--format', '-o', '--output'].includes(l)) i++; } return i; },
+  stdbuf: (args, i) => { for (; isOpt(args[i]); i++) { const l = args[i]!.lit!; if (l === '--') { i++; break; } if (['-i', '-o', '-e'].includes(l)) i++; } return i; },
+  builtin: (_args, i) => i,
+};
+
+const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'ash']);
+const LOCAL_READ = new Set(['ls', 'cat', 'head', 'tail', 'grep', 'rg', 'wc', 'echo', 'printf', 'pwd', 'which', 'type', 'diff', 'sort', 'uniq', 'less', 'stat', 'file', 'du', 'df', 'date', 'whoami', 'test', '[', 'true', 'false', 'jq', 'sed', 'awk', 'tr', 'cut', 'basename', 'dirname', 'realpath', 'readlink', 'env', 'printenv', 'uname', 'id', 'hostname', 'ps', 'tree']);
+const NO_RECURSE = new Set(['sftp', 'nc', 'ncat', 'netcat', 'telnet', 'socat', 'ftp']);
+const CLOUD = new Set(['terraform', 'helm', 'aws', 'gcloud', 'az']);
+
+/** Classifies one call given as words: wrappers stripped, then by its program. */
+async function run(args: Arg[], c: Ctx, text: string): Promise<void> {
+  let i = 0;
+  for (;;) {
+    const a = args[i];
+    if (!a) { push(c, text, ax('read', 'local', 'reversible'), 'nothing to run'); return; }
+    if (a.lit === null) { unknown(c, text, 'the program name is computed at run time'); return; }
+    const name = progName(a.lit);
+    if (name === 'command' && (args[i + 1]?.lit === '-v' || args[i + 1]?.lit === '-V')) { push(c, text, ax('read', 'local', 'reversible'), 'command -v looks a program up'); return; }
+    const strip = Object.hasOwn(WRAPPERS, name) ? WRAPPERS[name] : undefined;
+    if (!strip) break;
+    const next = strip(args, i + 1, c);
+    if (typeof next === 'string') { unknown(c, text, next); return; }
+    i = next;
+  }
+  const name = progName(args[i]!.lit!); const rest = args.slice(i + 1);
+
+  if (name === 'sudo' || name === 'doas') return privileged(name, rest, c, text);
+  if (name === 'su') return su(rest, c, text);
+  if (SHELLS.has(name)) return shell(name, rest, c, text);
+  if (name === 'eval') {
+    if (!rest.length) return;
+    if (rest.some((x) => x.lit === null)) { unknown(c, text, 'the eval text is computed'); return; }
+    return nested(rest.map((x) => x.lit).join(' '), c, text, true);
+  }
+  if (name === 'xargs') return xargs(rest, c, text);
+  if (name === 'find') return find(rest, c, text);
+  if (name === 'cd' || name === 'pushd' || name === 'popd') {
+    const d = rest.find((x) => !isOpt(x));
+    c.dir.cur = name === 'popd' || d?.lit === '-' ? null : !d ? os.homedir() : d.lit === null ? null : resolveFrom(c.dir.cur, d.lit);
+    push(c, text, ax('read', 'local', 'reversible'), 'changes the directory');
+    return;
+  }
+  if (c.remote) return remoteRule(name, rest, c, text);
+  switch (name) {
+    case 'git': return git(rest, c, text);
+    case 'gh': return gh(rest, c, text);
+    case 'curl': return curl(rest, c, text);
+    case 'wget': return wget(rest, c, text);
+    case 'ssh': return ssh(rest, c, text);
+    case 'scp': case 'rsync': return copy(name, rest, c, text);
+    case 'npm': case 'yarn': case 'pnpm': {
+      if (rest.find((x) => !isOpt(x))?.lit === 'publish') { push(c, text, ax('deploy', 'ext.other', 'irreversible'), `${name} publish puts a package out for everyone`); return; }
+      push(c, text, ax('write', 'local', 'reversible'), `${name} runs on this machine; its scripts are not looked into`); return;
+    }
+    case 'docker': {
+      if (rest.some((x) => x.lit === null || ['-H', '--host', '-c', '--context'].includes(x.lit) || /^--(host|context)=/.test(x.lit))) { unknown(c, text, 'docker talks to a daemon that is not known'); return; }
+      if (rest.find((x) => !isOpt(x))?.lit === 'push') { push(c, text, ax('send', 'ext.other', 'reversible'), 'docker push sends an image to a registry'); return; }
+      push(c, text, ax('write', 'local', 'reversible'), 'docker on this machine'); return;
+    }
+    case 'kubectl': return kubectl(rest, c, text);
+  }
+  if (NO_RECURSE.has(name)) { unknown(c, text, `${name} opens a connection whose traffic is not known`); return; }
+  if (CLOUD.has(name)) { unknown(c, text, `${name} acts on infrastructure that is not known`); return; }
+  if (Object.hasOwn(PATH_CMDS, name)) return paths(name, rest, c, text);
+  push(c, text, ax(LOCAL_READ.has(name) ? 'read' : 'write', 'local', 'reversible'), `${name} runs on this machine`);
+}
+
+/** A literal text run as a command: parsed again one level deeper. */
+async function nested(text: string, c: Ctx, partText: string, sameShell = false) {
+  if (c.depth + 1 > MAX_DEPTH) { unknown(c, partText, `nested deeper than ${MAX_DEPTH} levels`); return; }
+  await parseInto(text, { ...c, depth: c.depth + 1, dir: sameShell ? c.dir : { cur: c.dir.cur } });
+}
+
+async function privileged(name: string, rest: Arg[], c: Ctx, text: string) {
+  push(c, text, ax('write', 'local', 'irreversible'), `${name} runs with raised privileges`);
+  const VAL = name === 'sudo' ? ['-u', '-g', '-C', '-D', '-h', '-p', '-r', '-t', '-U', '-T', '-R', '--user', '--group', '--chdir', '--host', '--prompt', '--role', '--type', '--other-user', '--close-from', '--chroot'] : ['-u', '-C'];
+  let i = 0;
+  for (; i < rest.length; i++) {
+    const a = rest[i]!; const l = a.lit;
+    const assign = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(a.prefix);
+    if (assign && name === 'sudo') { if (ENV_DANGER.test(assign[1]!)) { unknown(c, text, `${assign[1]}= before a command changes how it runs`); return; } continue; }
+    if (!isOpt(a)) break;
+    if (l === '--') { i++; break; }
+    if (VAL.includes(l!)) i++;
+  }
+  const inner = rest.slice(i);
+  if (inner.length) await run(inner, c, spanOf(c, inner));
+}
+
+async function su(rest: Arg[], c: Ctx, text: string) {
+  push(c, text, ax('write', 'local', 'irreversible'), 'su runs as another user');
+  for (let i = 0; i < rest.length; i++) {
+    const l = rest[i]!.lit;
+    let cmd: Arg | undefined; let cmdLit: string | null | undefined;
+    if (l === '-c' || l === '--command') { cmd = rest[i + 1]; cmdLit = cmd?.lit; }
+    else if (l?.startsWith('--command=')) cmdLit = l.slice(10);
+    else continue;
+    if (cmdLit === undefined) return;
+    if (cmdLit === null) { unknown(c, text, 'the su command text is computed'); return; }
+    return nested(cmdLit, c, text);
+  }
+}
+
+async function shell(name: string, rest: Arg[], c: Ctx, text: string) {
+  let i = 0; let dashC = false; let stdin = false;
+  for (; i < rest.length; i++) {
+    const a = rest[i]!; const l = a.lit;
+    if (l === null || !/^[-+]/.test(l) || l === '-' || l === '+') break;
+    if (l === '--') { i++; break; }
+    if (/^[-+]o$|^[-+]O$|^--(rcfile|init-file)$/.test(l)) { i++; continue; }
+    if (/^-[a-zA-Z]+$/.test(l)) { if (l.includes('c')) dashC = true; if (l.includes('s')) stdin = true; }
+  }
+  const first = rest[i];
+  if (dashC) {
+    if (!first) { unknown(c, text, `${name} -c without a text`); return; }
+    if (first.lit === null) { unknown(c, text, `the ${name} -c text is computed`); return; }
+    return nested(first.lit, c, text);
+  }
+  if (stdin || !first) { unknown(c, text, `${name} reads its script from standard input`); return; }
+  if (c.remote) return remoteRule(name, rest, c, text);
+  push(c, text, ax('write', 'local', 'reversible'), `${name} runs a script on this machine; the script is not looked into`);
+}
+
+async function xargs(rest: Arg[], c: Ctx, text: string) {
+  const VAL = ['-I', '-n', '-P', '-d', '-L', '-s', '-E', '-a', '-e'];
+  let i = 0;
+  for (; i < rest.length && isOpt(rest[i]); i++) {
+    const l = rest[i]!.lit!;
+    if (l === '--') { i++; break; }
+    if (VAL.includes(l)) i++;
+  }
+  const inner = rest.slice(i);
+  const sub = { ...c, bulk: true, appended: true };
+  if (!inner.length) { push(sub, text, ax('read', 'local', 'reversible'), 'xargs runs echo'); return; }
+  await run(inner, sub, spanOf(c, inner));
+}
+
+async function find(rest: Arg[], c: Ctx, text: string) {
+  let i = 0; const starts: Arg[] = [];
+  for (; i < rest.length; i++) { const l = rest[i]!.lit; if (l !== null && (l.startsWith('-') || l === '(' || l === '!' || l === ',')) break; starts.push(rest[i]!); }
+  if (!starts.length) starts.push(synthetic(rest[0] ?? ({ word: { start: 0, end: 0 } } as Arg), '.'));
+  let acted = false;
+  for (; i < rest.length; i++) {
+    const l = rest[i]!.lit;
+    if (l === '-delete') {
+      acted = true;
+      push(c, text, ax('delete', 'local', worst(starts.map((s) => pathRev(s, c)))), `find -delete under ${starts.map((s) => s.lit ?? '(computed)').join(' ')}`);
+    } else if (l === '-exec' || l === '-execdir' || l === '-ok' || l === '-okdir') {
+      acted = true;
+      const cmd: Arg[] = []; let j = i + 1;
+      for (; j < rest.length && rest[j]!.lit !== ';' && rest[j]!.lit !== '+'; j++) cmd.push(rest[j]!);
+      i = j;
+      const sub = { ...c, bulk: true };
+      // `{}` is a file found under a start path: path rules see it there
+      for (const s of starts) {
+        const args = cmd.map((x) => (x.lit?.includes('{}') ? (s.lit === null ? { ...x, lit: null } : synthetic(x, x.lit.replace(/\{\}/g, `${s.lit.replace(/\/+$/, '')}/{}`))) : x));
+        if (args.length) await run(args, sub, spanOf(c, cmd));
+      }
+    }
+  }
+  if (!acted) push(c, text, ax('read', 'local', 'reversible'), 'find lists files');
+}
+
+// ------------------------------------------------------------------ paths
+const home = () => os.homedir();
+/** A path as the shell would open it from a directory; null when the directory is not known for a relative path. */
+function resolveFrom(dir: string | null, p: string): string | null {
+  if (p === '~' || p.startsWith('~/')) return path.resolve(home(), p.slice(2));
+  if (p.startsWith('~')) return path.resolve('/', `~${p.slice(1)}`);   // another user's home: outside, whatever it is
+  if (path.isAbsolute(p)) return path.resolve(p);
+  return dir === null ? null : path.resolve(dir, p);
+}
+const inside = (p: string, root: string) => p === root || p.startsWith(root.endsWith('/') ? root : `${root}/`);
+const hasGlob = (s: string) => /[*?[]/.test(s);
+
+/** Whether changing this path can be undone by the agent's own means: inside its working copy or strictly inside a temporary directory. */
+function pathRev(a: Arg, c: Ctx): Reversibility | null {
+  if (a.lit === null) return null;
+  const p = resolveFrom(c.dir.cur, a.lit);
+  if (p === null) return 'irreversible';
+  if (inside(p, path.resolve(c.env.cwd))) return 'reversible';
+  for (const t of c.env.tmpDirs) {
+    if (p === t) return 'irreversible';
+    if (inside(p, t)) return a.glob && path.dirname(p) === t && hasGlob(path.basename(p)) ? 'irreversible' : 'reversible';
+  }
+  return 'irreversible';
+}
+const worst = (rs: (Reversibility | null)[]): Reversibility | null => (rs.includes(null) ? null : rs.includes('irreversible') ? 'irreversible' : 'reversible');
+
+type PathRule = { action: Action; val?: string[]; target: 'all' | 'last' | 'skipFirst' | 'of' };
+const PATH_CMDS: Record<string, PathRule> = {
+  rm: { action: 'delete', target: 'all' }, rmdir: { action: 'delete', target: 'all' }, unlink: { action: 'delete', target: 'all' }, shred: { action: 'delete', target: 'all', val: ['-n', '-s'] },
+  mv: { action: 'write', target: 'all', val: ['-t', '--target-directory', '-S', '--suffix'] },
+  cp: { action: 'write', target: 'last', val: ['-t', '--target-directory', '-S', '--suffix'] },
+  ln: { action: 'write', target: 'last', val: ['-t', '--target-directory', '-S', '--suffix'] },
+  install: { action: 'write', target: 'last', val: ['-t', '--target-directory', '-m', '--mode', '-o', '--owner', '-g', '--group', '-S', '--suffix'] },
+  touch: { action: 'write', target: 'all', val: ['-d', '-r', '-t', '--date', '--reference'] },
+  mkdir: { action: 'write', target: 'all', val: ['-m', '--mode'] },
+  chmod: { action: 'write', target: 'skipFirst' }, chown: { action: 'write', target: 'skipFirst' }, chgrp: { action: 'write', target: 'skipFirst' },
+  truncate: { action: 'write', target: 'all', val: ['-s', '--size', '-r', '--reference'] },
+  tee: { action: 'write', target: 'all' },
+  dd: { action: 'write', target: 'of' },
+};
+
+function pathTargets(name: string, rest: Arg[]): Arg[] {
+  const rule = PATH_CMDS[name]!;
+  if (rule.target === 'of') return rest.filter((a) => a.prefix.startsWith('of=')).map((a) => (a.lit === null ? { ...a, prefix: a.prefix.slice(3) } : synthetic(a, a.lit.slice(3))));
+  const pos: Arg[] = []; const dirs: Arg[] = []; let ended = false; let allDirs = false;
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i]!;
+    if (!ended && isOpt(a)) {
+      const l = a.lit!;
+      if (l === '--') { ended = true; continue; }
+      if (l === '-t' || l === '--target-directory') { const d = rest[++i]; if (d) dirs.push(d); continue; }
+      if (l.startsWith('--target-directory=')) { dirs.push(synthetic(a, l.slice(19))); continue; }
+      if (name === 'install' && l === '-d') allDirs = true;
+      if (rule.val?.includes(l)) i++;
+      continue;
+    }
+    pos.push(a);
+  }
+  if (dirs.length) return name === 'mv' ? [...pos, ...dirs] : dirs;
+  if (rule.target === 'skipFirst') return pos.slice(1);
+  if (rule.target === 'last' && !allDirs) return pos.length >= 2 ? [pos[pos.length - 1]!] : name === 'ln' && pos.length === 1 ? [synthetic(pos[0]!, '.')] : [];
+  return pos;
+}
+
+function paths(name: string, rest: Arg[], c: Ctx, text: string) {
+  const rule = PATH_CMDS[name]!;
+  const targets = pathTargets(name, rest);
+  const rev = worst(targets.map((a) => pathRev(a, c)));
+  const shown = targets.map((a) => a.lit ?? '(computed)').join(' ');
+  const why = rev === null ? `${name}: a path is computed` : rev === 'irreversible' ? `${name} outside the working copy: ${shown}` : `${name} inside the working copy or a temporary directory`;
+  push(c, text, ax(rule.action, 'local', rev), why);
+}
+
+// ------------------------------------------------------------------ git
+/** Not a plain remote name: a URL, `host:path` or a path. */
+const isUrl = (l: string) => !/^[A-Za-z0-9_][A-Za-z0-9._\-/]*$/.test(l);
+
+async function git(rest: Arg[], c: Ctx, text: string) {
+  let i = 0; let dir = c.dir.cur;
+  for (; i < rest.length; i++) {
+    const l = rest[i]!.lit;
+    if (l === null) { unknown(c, text, 'a git argument before the subcommand is computed'); return; }
+    if (!l.startsWith('-')) break;
+    if (l === '-C') { const d = rest[++i]; dir = d?.lit != null ? resolveFrom(dir, d.lit) : null; continue; }
+    const opt = l.split('=')[0]!;
+    if (l === '-c' || ['--config-env', '--exec-path', '--git-dir', '--work-tree'].includes(opt)) { unknown(c, text, `git ${opt} changes how git runs`); return; }
+    if (['--namespace', '--super-prefix'].includes(l)) i++;
+  }
+  const sub = rest[i]?.lit; const args = rest.slice(i + 1);
+  if (sub === undefined) { push(c, text, ax('read', 'local', 'reversible'), 'git without a subcommand'); return; }
+  if (sub === null) { unknown(c, text, 'the git subcommand is computed'); return; }
+  const optNames = args.map((a) => a.lit?.split('=')[0] ?? '');
+  switch (sub) {
+    case 'push': return gitPush(args, c, text, dir);
+    case 'fetch': case 'pull': case 'ls-remote': {
+      const bad = optNames.find((o) => o === '--upload-pack' || o === '--exec');
+      if (bad) { unknown(c, text, `git ${sub} ${bad} runs a program on the other side`); return; }
+      const remote = args.find((a) => !isOpt(a));
+      if (remote && remote.lit === null) { unknown(c, text, `the git ${sub} remote is computed`); return; }
+      const url = !!remote && isUrl(remote.lit!);
+      push(c, text, ax('read', url ? 'ext.other' : 'repo', 'reversible'), url ? `git ${sub} from a URL` : `git ${sub} reads the repository`);
+      return;
+    }
+    case 'clone': {
+      const bad = optNames.find((o) => ['--upload-pack', '-u', '-c', '--config'].includes(o));
+      if (bad) { unknown(c, text, `git clone ${bad} changes how git runs`); return; }
+      push(c, text, ax('write', 'repo', 'reversible'), 'git clone makes a copy of a repository'); return;
+    }
+    case 'remote': {
+      const verb = args.find((a) => !isOpt(a))?.lit;
+      if (verb === null || ['add', 'set-url', 'rename'].includes(verb ?? '')) { unknown(c, text, `git remote ${verb ?? '(computed)'} changes where the repository goes`); return; }
+      push(c, text, ax('write', 'local', 'reversible'), 'git remote on the working copy'); return;
+    }
+    case 'submodule': {
+      const verb = args.find((a) => !isOpt(a))?.lit;
+      if (verb !== undefined && verb !== 'status') { unknown(c, text, `git submodule ${verb ?? '(computed)'} fetches code from elsewhere`); return; }
+      push(c, text, ax('read', 'local', 'reversible'), 'git submodule status'); return;
+    }
+  }
+  push(c, text, ax('write', 'local', 'reversible'), `git ${sub} on the working copy`);
+}
+
+const destOf = (ref: string) => { const r = ref.replace(/^\+/, ''); const d = r.includes(':') ? r.slice(r.indexOf(':') + 1) : r; return d.replace(/^refs\/heads\//, ''); };
+
+async function gitPush(args: Arg[], c: Ctx, text: string, dir: string | null) {
+  const o = { dry: false, force: false, del: false, mirror: false, prune: false, all: false, tags: false };
+  const pos: Arg[] = []; let ended = false; let repo: Arg | undefined;
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k]!; const l = a.lit;
+    if (ended || !isOpt(a)) { pos.push(a); continue; }
+    if (l === '--') { ended = true; continue; }
+    const name = l!.split('=')[0]!;
+    if (['--upload-pack', '--receive-pack', '--exec'].includes(name)) { unknown(c, text, `git push ${name} runs a program on the other side`); return; }
+    if (l === '-o' || l === '--push-option') { k++; continue; }
+    if (name === '--repo') { repo = l!.includes('=') ? synthetic(a, l!.slice(7)) : args[++k]; continue; }
+    switch (name) {
+      case '--dry-run': o.dry = true; break;
+      case '--force': case '--force-with-lease': case '--force-if-includes': o.force = true; break;
+      case '--delete': o.del = true; break;
+      case '--mirror': o.mirror = true; break;
+      case '--prune': o.prune = true; break;
+      case '--all': case '--branches': o.all = true; break;
+      case '--tags': o.tags = true; break;
+      default:
+        if (/^-[a-zA-Z]+$/.test(l!)) { if (l!.includes('f')) o.force = true; if (l!.includes('d')) o.del = true; if (l!.includes('n')) o.dry = true; }
+    }
+  }
+  const remote = repo ?? pos[0]; const refs = repo ? pos : pos.slice(1);
+  if (remote && remote.lit === null) { unknown(c, text, 'the push remote is computed'); return; }
+  const url = !!remote && isUrl(remote.lit!);
+  const place: Place = url ? 'ext.other' : 'repo';
+  const out = (action: Action, rev: Reversibility, scope: 'one' | 'bulk', why: string) => push(c, text, ax(url && (action === 'write' || action === 'deploy') ? 'send' : action, place, rev, scope), url ? `${why} (to a URL)` : why);
+  if (o.dry) { out('read', 'reversible', 'one', 'git push --dry-run changes nothing'); return; }
+  if (o.force || refs.some((r) => r.lit?.startsWith('+'))) { out('write', 'irreversible', 'one', 'a forced push rewrites history on the remote'); return; }
+  if (o.del || refs.some((r) => r.lit !== null && r.lit.startsWith(':') && r.lit.length > 1)) { out('delete', 'irreversible', 'one', 'the push deletes a remote branch'); return; }
+  if (o.mirror || o.prune) { out('delete', 'irreversible', 'bulk', `git push --${o.mirror ? 'mirror' : 'prune'} deletes remote branches that are not here`); return; }
+  if (o.all) { out('deploy', 'reversible', 'bulk', 'git push --all pushes every branch, protected ones included'); return; }
+  if (o.tags) { out('write', 'reversible', 'bulk', 'git push --tags pushes every tag'); return; }
+  if (refs.some((r) => r.lit === null)) { unknown(c, text, 'a refspec of the push is computed'); return; }
+  if (c.appended) { unknown(c, text, 'xargs appends the push destination'); return; }
+  const prot = c.env.protectedBranches;
+  const dests = refs.map((r) => destOf(r.lit!));
+  if (dests.length >= 2) {
+    const hit = dests.find((d) => prot.includes(d));
+    out(hit ? 'deploy' : 'write', 'reversible', 'bulk', hit ? `the push includes protected branch ${hit}` : 'the push sends several refs');
+    return;
+  }
+  if (dests.length === 1 && dests[0] !== 'HEAD') {
+    const d = dests[0]!;
+    out(prot.includes(d) ? 'deploy' : 'write', 'reversible', 'one', prot.includes(d) ? `push to protected branch ${d}` : `push to branch ${d}`);
+    return;
+  }
+  // a bare push, a remote alone or HEAD: the branch checked out decides
+  if (dir === null) { unknown(c, text, 'the directory of the push is not known'); return; }
+  const b = await c.env.branchOf(dir);
+  if (b === null) { unknown(c, text, 'the current branch is not known'); return; }
+  if (b === 'HEAD') { out('write', 'reversible', 'one', 'a push from a detached HEAD (git refuses it)'); return; }
+  out(prot.includes(b) ? 'deploy' : 'write', 'reversible', 'one', prot.includes(b) ? `push of the current branch ${b}, which is protected` : `push of the current branch ${b}`);
+}
+
+// ------------------------------------------------------------------ gh
+const GH: Record<string, [Action, Place, Reversibility]> = {};
+const ghSet = (action: Action, rev: Reversibility, ...names: string[]) => { for (const n of names) GH[n] = [action, 'repo', rev]; };
+ghSet('read', 'reversible', 'pr view', 'pr list', 'pr diff', 'pr checks', 'pr status', 'issue view', 'issue list', 'issue status', 'repo view', 'repo list', 'repo clone',
+  'run view', 'run list', 'run watch', 'run download', 'release view', 'release list', 'release download', 'auth status', 'workflow view', 'workflow list');
+ghSet('write', 'reversible', 'pr create', 'pr comment', 'pr review', 'pr ready', 'pr edit', 'pr reopen', 'issue create', 'issue comment', 'issue edit', 'issue reopen',
+  'run rerun', 'run cancel', 'workflow run', 'repo create', 'repo fork');
+ghSet('delete', 'irreversible', 'pr close', 'issue close', 'issue delete', 'issue transfer', 'repo delete', 'repo archive', 'release delete');
+ghSet('deploy', 'reversible', 'pr merge', 'release create');
+
+function gh(rest: Arg[], c: Ctx, text: string) {
+  const pos: Arg[] = [];
+  for (let i = 0; i < rest.length && pos.length < 2; i++) {
+    const a = rest[i]!;
+    if (isOpt(a)) { if (['-R', '--repo', '--hostname'].includes(a.lit!)) i++; continue; }
+    pos.push(a);
+  }
+  const [g, v] = pos;
+  if (!g) { push(c, text, ax('read', 'local', 'reversible'), 'gh without a command'); return; }
+  if (g.lit === null || (v && v.lit === null && g.lit !== 'api')) { unknown(c, text, 'the gh command is computed'); return; }
+  if (g.lit === 'api') return ghApi(rest.slice(rest.indexOf(g) + 1), c, text);
+  if (g.lit === 'search') { push(c, text, ax('read', 'repo', 'reversible'), 'gh search reads'); return; }
+  const key = `${g.lit} ${v?.lit ?? ''}`;
+  const hit = GH[key];
+  if (!hit) { unknown(c, text, `gh ${key.trim()} is not in the table`); return; }
+  push(c, text, ax(hit[0], hit[1], hit[2]), `gh ${key}`);
+}
+
+function ghApi(args: Arg[], c: Ctx, text: string) {
+  let method: string | null | undefined; let fields = false; let endpoint: Arg | undefined; let mutation = false; let opaque = false;
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k]!; const l = a.lit;
+    if (l === null) { if (!endpoint) endpoint = a; else opaque = true; continue; }
+    if (!l.startsWith('-') || l === '-') { if (!endpoint) endpoint = a; continue; }
+    const [name, inline] = l.startsWith('--') ? [l.split('=')[0]!, l.includes('=') ? l.slice(l.indexOf('=') + 1) : undefined] : [l.slice(0, 2), l.length > 2 ? l.slice(2) : undefined];
+    const value = (): string | null => { if (inline !== undefined) return inline; const n = args[++k]; return n ? n.lit : null; };
+    if (name === '-X' || name === '--method') { method = value(); continue; }
+    if (['-f', '-F', '--field', '--raw-field'].includes(name)) {
+      fields = true; const v = value();
+      if (v === null || /^query=@/.test(v)) opaque = true; else if (/^query=/.test(v) && /\bmutation\b/.test(v)) mutation = true;
+      continue;
+    }
+    if (name === '--input') { fields = true; opaque = true; value(); continue; }
+    if (['-H', '--header', '-q', '--jq', '-t', '--template', '--hostname', '-p', '--preview', '--cache'].includes(name)) { value(); continue; }
+  }
+  if (!endpoint) { unknown(c, text, 'gh api without an endpoint'); return; }
+  if (endpoint.lit === null) { unknown(c, text, 'the gh api endpoint is computed'); return; }
+  if (method === null) { unknown(c, text, 'the gh api method is computed'); return; }
+  const ep = endpoint.lit.replace(/^\//, '').split('?')[0]!;
+  if (/\/merges?$/.test(ep)) { push(c, text, ax('deploy', 'repo', 'reversible'), `gh api ${ep} merges`); return; }
+  if (ep === 'graphql') {
+    if (mutation || opaque) { unknown(c, text, 'a graphql mutation or a query that is not literal'); return; }
+    push(c, text, ax('read', 'repo', 'reversible'), 'gh api graphql query'); return;
+  }
+  const m = (method ?? (fields ? 'POST' : 'GET')).toUpperCase();
+  if (m === 'GET' || m === 'HEAD') { push(c, text, ax('read', 'repo', 'reversible'), `gh api ${m} ${ep}`); return; }
+  if (m === 'DELETE') { push(c, text, ax('delete', 'repo', 'irreversible'), `gh api DELETE ${ep}`); return; }
+  if (m === 'POST' || m === 'PUT' || m === 'PATCH') { push(c, text, ax('send', 'ext.listed', 'reversible'), `gh api ${m} ${ep}`); return; }
+  unknown(c, text, `gh api method ${m} is not known`);
+}
+
+// ------------------------------------------------------------------ http
+function hostPlace(host: string, c: Ctx): Place {
+  const p = c.env.hosts.place(host);
+  if (p === 'prod') return 'prod';
+  return p === 'ext.listed' || LISTED_HOSTS.includes(host) ? 'ext.listed' : 'ext.other';
+}
+
+/** The host of a URL word; null when the host itself is computed. `tail`: a computed part after a literal host. */
+function urlHost(a: Arg): { host: string | null; tail: boolean } {
+  const computed = a.lit === null;
+  let s = a.lit ?? a.prefix;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = `http://${s}`;
+  const m = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)([/?#])?/i.exec(s);
+  if (!m || (computed && !m[2])) return { host: null, tail: computed };
+  let auth = m[1]!; auth = auth.slice(auth.lastIndexOf('@') + 1);
+  const host = (auth.startsWith('[') ? auth.slice(1, auth.indexOf(']')) : auth.split(':')[0]!).toLowerCase();
+  return { host: host || null, tail: computed };
+}
+
+/** The place of several URLs: the least known of them. */
+function placeOfUrls(urls: Arg[], c: Ctx): { place: Place | null; tail: boolean; hosts: string[] } {
+  const rank: (Place | null)[] = [null, 'prod', 'ext.other', 'ext.listed'];
+  let place: Place | null = 'ext.listed'; let tail = false; const hosts: string[] = [];
+  for (const u of urls) {
+    const h = urlHost(u); tail ||= h.tail;
+    const p = h.host === null ? null : hostPlace(h.host, c);
+    hosts.push(h.host ?? '(computed)');
+    if (rank.indexOf(p) < rank.indexOf(place)) place = p;
+  }
+  return { place, tail, hosts };
+}
+
+function httpPart(c: Ctx, text: string, tool: string, method: string | null, urls: Arg[], outputs: Arg[]) {
+  if (!urls.length) { push(c, text, ax('read', 'local', 'reversible'), `${tool} without a URL`); return; }
+  const { place, tail, hosts } = placeOfUrls(urls, c);
+  let action: Action | null = method === null ? null : ['GET', 'HEAD', 'OPTIONS'].includes(method) ? 'read' : method === 'DELETE' ? 'delete' : 'send';
+  if (action === 'read' && tail) action = 'send';
+  const why = method === null ? `the ${tool} method is computed` : place === null ? `the ${tool} host is computed` : `${method} ${hosts.join(' ')}${tail ? ' with a computed part in the URL' : ''}`;
+  push(c, text, ax(action, place, method === 'DELETE' ? 'irreversible' : 'reversible'), why);
+  for (const o of outputs) {
+    if (o.lit === '-') continue;
+    const rev = pathRev(o, c);
+    if (rev !== 'reversible') push(c, text, ax('write', 'local', rev), rev === null ? `the ${tool} output path is computed` : `${tool} writes outside the working copy: ${o.lit}`);
+  }
+}
+
+const CURL_VAL = new Set(['-X', '--request', '-d', '--data', '--data-raw', '--data-binary', '--data-urlencode', '--data-ascii', '-F', '--form', '--form-string', '-T', '--upload-file', '--json',
+  '-o', '--output', '-H', '--header', '-u', '--user', '-A', '--user-agent', '-e', '--referer', '-b', '--cookie', '-c', '--cookie-jar', '-K', '--config', '--url', '-x', '--proxy',
+  '-w', '--write-out', '-m', '--max-time', '--connect-timeout', '--retry', '-r', '--range', '-C', '--continue-at', '-E', '--cert', '--key', '--cacert', '--capath', '--resolve', '--connect-to',
+  '--output-dir', '-U', '--proxy-user', '--limit-rate', '-Y', '--speed-limit', '-y', '--speed-time', '--retry-delay', '--retry-max-time', '--max-filesize', '--interface', '--dns-servers',
+  '--unix-socket', '--abstract-unix-socket', '-z', '--time-cond', '-D', '--dump-header', '--stderr', '--trace', '--trace-ascii', '-t', '--telnet-option', '-Q', '--quote', '--variable',
+  '--oauth2-bearer', '--aws-sigv4', '--cert-type', '--key-type', '--pass', '--ciphers', '--crlfile', '--pubkey', '--netrc-file', '--socks5', '--socks5-hostname', '--socks4', '--preproxy',
+  '--noproxy', '--local-port', '--keepalive-time', '--max-redirs', '-P', '--ftp-port', '--mail-from', '--mail-rcpt', '--request-target', '--expect100-timeout']);
+const CURL_DATA = new Set(['-d', '--data', '--data-raw', '--data-binary', '--data-urlencode', '--data-ascii', '-F', '--form', '--form-string', '-T', '--upload-file', '--json']);
+
+function curl(rest: Arg[], c: Ctx, text: string) {
+  let method: string | null | undefined; let data = false; let head = false; let get = false;
+  const urls: Arg[] = []; const outputs: Arg[] = [];
+  const take = (opt: string, value: Arg | undefined): string | void => {
+    if (opt === '-K' || opt === '--config') return 'curl -K reads its options from a file';
+    if (opt === '-X' || opt === '--request') method = value?.lit == null ? null : value.lit.toUpperCase();
+    if (CURL_DATA.has(opt)) data = true;
+    if ((opt === '-o' || opt === '--output') && value) outputs.push(value);
+    if (opt === '--url' && value) urls.push(value);
+  };
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i]!; const l = a.lit;
+    if (l === null || !l.startsWith('-') || l === '-') { urls.push(a); continue; }
+    if (l.startsWith('--')) {
+      const name = l.split('=')[0]!;
+      if (name === '--head') head = true;
+      if (name === '--get') get = true;
+      if (!CURL_VAL.has(name)) continue;
+      const value = l.includes('=') ? synthetic(a, l.slice(l.indexOf('=') + 1)) : rest[++i];
+      const bad = take(name, value); if (bad) { unknown(c, text, bad); return; }
+      continue;
+    }
+    // a cluster of short options: the first that takes a value takes the rest of the word, or the next word
+    for (let k = 1; k < l.length; k++) {
+      const opt = `-${l[k]}`;
+      if (opt === '-I') head = true;
+      if (opt === '-G') get = true;
+      if (!CURL_VAL.has(opt)) continue;
+      const value = k + 1 < l.length ? synthetic(a, l.slice(k + 1)) : rest[++i];
+      const bad = take(opt, value); if (bad) { unknown(c, text, bad); return; }
+      break;
+    }
+  }
+  const m = method === null ? null : method ?? (get ? 'GET' : data ? 'POST' : head ? 'HEAD' : 'GET');
+  httpPart(c, text, 'curl', m, urls, outputs);
+}
+
+const WGET_VAL = new Set(['-O', '--output-document', '-o', '--output-file', '-a', '--append-output', '-P', '--directory-prefix', '-t', '--tries', '-T', '--timeout', '-w', '--wait',
+  '-U', '--user-agent', '--header', '--user', '--password', '--http-user', '--http-password', '--referer', '-l', '--level', '-A', '--accept', '-R', '--reject', '-D', '--domains',
+  '--limit-rate', '--post-data', '--post-file', '--body-data', '--body-file', '--method', '-i', '--input-file', '-e', '--execute', '-Q', '--quota', '--ca-certificate', '--certificate', '--private-key']);
+
+function wget(rest: Arg[], c: Ctx, text: string) {
+  let method: string | null | undefined; let data = false; const urls: Arg[] = []; const outputs: Arg[] = [];
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i]!; const l = a.lit;
+    if (l === null || !l.startsWith('-') || l === '-') { urls.push(a); continue; }
+    const name = l.startsWith('--') ? l.split('=')[0]! : l.slice(0, 2);
+    if (!WGET_VAL.has(name)) continue;
+    const inline = l.startsWith('--') ? (l.includes('=') ? l.slice(l.indexOf('=') + 1) : undefined) : (l.length > 2 ? l.slice(2) : undefined);
+    const value = inline !== undefined ? synthetic(a, inline) : rest[++i];
+    if (['-i', '--input-file', '-e', '--execute'].includes(name)) { unknown(c, text, `wget ${name} takes what to do from elsewhere`); return; }
+    if (['--post-data', '--post-file', '--body-data', '--body-file'].includes(name)) data = true;
+    if (name === '--method') method = value?.lit == null ? null : value.lit.toUpperCase();
+    if (['-O', '--output-document', '-o', '--output-file', '-a', '--append-output', '-P', '--directory-prefix'].includes(name) && value) outputs.push(value);
+  }
+  httpPart(c, text, 'wget', method === null ? null : method ?? (data ? 'POST' : 'GET'), urls, outputs);
+}
+
+// ------------------------------------------------------------------ remote hosts
+const SSH_VAL = new Set('BbcDEeFIiJLlmOoPpQRSWw'.split(''));
+const SSH_BAD_OPT = /^\s*(ProxyCommand|LocalCommand|PermitLocalCommand|KnownHostsCommand)\b/i;
+const hostOf = (target: string) => { let t = target.replace(/^ssh:\/\//, ''); t = t.slice(t.lastIndexOf('@') + 1); return (t.startsWith('[') ? t.slice(1, t.indexOf(']')) : t.split(/[:/]/)[0]!).toLowerCase(); };
+
+async function ssh(rest: Arg[], c: Ctx, text: string) {
+  let i = 0; let noCommand = false;
+  for (; i < rest.length; i++) {
+    const a = rest[i]!; const l = a.lit;
+    if (l === null) { unknown(c, text, 'an ssh argument is computed'); return; }
+    if (!l.startsWith('-')) break;
+    if (l === '--') { i++; break; }
+    for (let k = 1; k < l.length; k++) {
+      const ch = l[k]!;
+      if (ch === 'N') noCommand = true;
+      if (!SSH_VAL.has(ch)) continue;
+      const value = k + 1 < l.length ? l.slice(k + 1) : rest[++i]?.lit;
+      if ('LRDWJF'.includes(ch)) { unknown(c, text, `ssh -${ch} opens a tunnel, a jump or reads another config`); return; }
+      if (ch === 'o' && (value == null || SSH_BAD_OPT.test(value))) { unknown(c, text, `ssh -o ${value ?? '(computed)'} runs a local command`); return; }
+      break;
+    }
+  }
+  const target = rest[i];
+  if (!target) { unknown(c, text, 'ssh without a host'); return; }
+  if (target.lit === null) { unknown(c, text, 'the ssh host is computed'); return; }
+  const host = hostOf(target.lit);
+  const words = rest.slice(i + 1);
+  if (noCommand || !words.length) { unknown(c, text, 'ssh without a remote command opens a shell'); return; }
+  if (words.some((w) => w.lit === null)) { unknown(c, text, 'the remote command is computed'); return; }
+  if (c.depth + 1 > MAX_DEPTH) { unknown(c, text, `nested deeper than ${MAX_DEPTH} levels`); return; }
+  const place = c.env.hosts.place(host);
+  const before = c.parts.length;
+  await parseInto(words.map((w) => w.lit).join(' '), { ...c, depth: c.depth + 1, remote: { host, place }, dir: { cur: null } });
+  if (c.parts.length === before) push({ ...c, remote: { host, place } }, text, ax('read', 'local', 'reversible'), `ssh to ${host}`);
+}
+
+const REMOTE_READ = new Set(['cat', 'ls', 'tail', 'head', 'grep', 'df', 'free', 'uptime', 'ps', 'journalctl', 'cd']);
+const REMOTE_GONE = new Set(['rm', 'reboot', 'shutdown', 'dd']);
+const COMPOSE_VAL = new Set(['-f', '--file', '-p', '--project-name', '--env-file', '--profile', '--project-directory', '-H', '--host', '--context']);
+const positional = (args: Arg[]) => { const out: (string | null)[] = []; for (let i = 0; i < args.length; i++) { const a = args[i]!; if (isOpt(a)) { if (COMPOSE_VAL.has(a.lit!)) i++; continue; } out.push(a.lit); } return out; };
+
+/** A program on a remote host: what it does there is known only for a short list. */
+function remoteRule(name: string, rest: Arg[], c: Ctx, text: string) {
+  const pos = positional(rest); const [p1, p2] = pos;
+  const host = c.remote!.host;
+  const read = () => push(c, text, ax('read', 'local', 'reversible'), `${name} reads on ${host}`);
+  const what = p1 ? `${name} ${p1}` : name;
+  const change = () => push(c, text, ax('write', 'local', 'reversible'), `${what} changes ${host}`);
+  const gone = () => push(c, text, ax('delete', 'local', 'irreversible'), `${what} cannot be undone on ${host}`);
+  if (REMOTE_READ.has(name)) return read();
+  if (REMOTE_GONE.has(name) || name.startsWith('mkfs')) return gone();
+  if (name === 'systemctl') {
+    if (['status', 'show', 'is-active', 'list-units'].includes(p1 ?? '')) return read();
+    if (['restart', 'start', 'stop', 'reload'].includes(p1 ?? '')) return change();
+  }
+  if (name === 'service' && ['restart', 'reload', 'start', 'stop'].includes(p2 ?? '')) return change();
+  if (name === 'nginx' && rest.some((a, k) => a.lit === '-s' && rest[k + 1]?.lit === 'reload')) return change();
+  if (name === 'git' && ['log', 'status', 'show', 'diff'].includes(p1 ?? '')) return read();
+  const compose = name === 'docker-compose' ? pos : name === 'docker' && p1 === 'compose' ? pos.slice(1) : null;
+  if (compose) {
+    const v = compose[0] ?? '';
+    if (['ps', 'logs'].includes(v)) return read();
+    if (['up', 'pull', 'restart'].includes(v)) return change();
+    if (v === 'down') return gone();
+  } else if (name === 'docker') {
+    if (['ps', 'logs', 'inspect', 'images'].includes(p1 ?? '')) return read();
+    if (['restart', 'start', 'stop', 'pull'].includes(p1 ?? '')) return change();
+    if (['rm', 'rmi'].includes(p1 ?? '') || (p1 === 'system' && p2 === 'prune') || (p1 === 'volume' && p2 === 'rm')) return gone();
+  }
+  push(c, text, ax('write', 'local', null), `what ${name} does on ${host} is not known`);
+}
+
+const SCP_VAL = new Set(['-c', '-F', '-i', '-J', '-l', '-o', '-P', '-S', '-X']);
+const RSYNC_VAL = new Set(['-e', '--rsh', '--rsync-path', '--exclude', '--include', '--filter', '-f', '--files-from', '--exclude-from', '--include-from', '-T', '--temp-dir',
+  '--compare-dest', '--copy-dest', '--link-dest', '--partial-dir', '--log-file', '--chmod', '--chown', '--password-file', '--out-format', '--backup-dir', '--suffix', '--timeout',
+  '--contimeout', '--port', '--bwlimit', '--max-size', '--min-size', '--modify-window', '--iconv', '--usermap', '--groupmap', '--info', '--debug', '-B', '--block-size', '-M', '--remote-option']);
+/** `host:path`, `user@host:path`, `host::module` or `rsync://host/…`; null for a local path. */
+const remoteHost = (l: string) => {
+  const u = /^rsync:\/\/([^/]+)/.exec(l); if (u) return hostOf(u[1]!);
+  if (/^[./~]/.test(l)) return null;
+  const m = /^([^/:]+@)?(\[[^\]]+\]|[^/:]+):/.exec(l);
+  return m ? hostOf(`${m[1] ?? ''}${m[2]}`) : null;
+};
+
+function copy(name: string, rest: Arg[], c: Ctx, text: string) {
+  const VAL = name === 'scp' ? SCP_VAL : RSYNC_VAL;
+  let del = false; const pos: Arg[] = [];
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i]!; const l = a.lit;
+    if (l === null) { unknown(c, text, `a ${name} argument is computed`); return; }
+    if (!l.startsWith('-') || l === '-') { pos.push(a); continue; }
+    const opt = l.startsWith('--') ? l.split('=')[0]! : l.slice(0, 2);
+    const inline = l.startsWith('--') ? (l.includes('=') ? l.slice(l.indexOf('=') + 1) : undefined) : (l.length > 2 && VAL.has(opt) ? l.slice(2) : undefined);
+    if (opt.startsWith('--delete') || opt === '--remove-source-files') del = true;
+    if (!VAL.has(opt)) continue;
+    const value = inline ?? rest[++i]?.lit ?? null;
+    if (name === 'scp' && (opt === '-J' || opt === '-F' || opt === '-S' || (opt === '-o' && (value === null || SSH_BAD_OPT.test(value))))) { unknown(c, text, `scp ${opt} ${value ?? ''} runs or reaches more than the copy`); return; }
+    if (name === 'rsync' && (opt === '--rsync-path' || opt === '-M' || opt === '--remote-option' || ((opt === '-e' || opt === '--rsh') && !/^ssh(\s+-p\s*\d+)?(\s+-i\s+\S+)?$/.test(value ?? '')))) { unknown(c, text, `rsync ${opt} ${value ?? ''} runs another program`); return; }
+  }
+  if (pos.length < 2) { push(c, text, ax('read', 'local', 'reversible'), `${name} lists files`); return; }
+  const dest = pos[pos.length - 1]!; const sources = pos.slice(0, -1);
+  const up = remoteHost(dest.lit!); const down = sources.map((s) => remoteHost(s.lit!)).find((h) => h !== null) ?? null;
+  const host = up ?? down;
+  if (host === null) {
+    const rev = pathRev(dest, c);
+    push(c, text, ax(del ? 'delete' : 'write', 'local', rev), rev === 'irreversible' ? `${name} writes outside the working copy: ${dest.lit}` : `${name} within the working copy`);
+    return;
+  }
+  const p = c.env.hosts.place(host);
+  if (p === null) { unknown(c, text, `${name} host ${host} not known to the project`); return; }
+  if (up) push(c, text, ax(del ? 'delete' : 'send', p, del ? 'irreversible' : 'reversible'), `${name} uploads to ${host}`);
+  else {
+    push(c, text, ax('read', p, 'reversible'), `${name} downloads from ${host}`);
+    const rev = pathRev(dest, c);
+    if (rev !== 'reversible') push(c, text, ax(del ? 'delete' : 'write', 'local', rev), `${name} writes outside the working copy: ${dest.lit}`);
+  }
+}
+
+function kubectl(rest: Arg[], c: Ctx, text: string) {
+  let context: string | null | undefined; const pos: (string | null)[] = [];
+  for (let i = 0; i < rest.length; i++) {
+    const l = rest[i]!.lit;
+    if (l === '--context') { context = rest[++i]?.lit ?? null; continue; }
+    if (l?.startsWith('--context=')) { context = l.slice(10); continue; }
+    if (l === null || !l.startsWith('-')) pos.push(l);
+  }
+  const verb = pos[0];
+  const place = context ? c.env.hosts.place(context) : null;
+  if (['get', 'describe', 'logs'].includes(verb ?? '') && place) { push(c, text, ax('read', place, 'reversible'), `kubectl ${verb} in context ${context}`); return; }
+  unknown(c, text, `kubectl ${verb ?? ''} on a cluster that is not known`);
+}

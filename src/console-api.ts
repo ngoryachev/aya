@@ -5,6 +5,8 @@ import { builtinPrompt } from './seed.js';
 import { REVERT_REASONS } from './knowledge.js';
 import { REASON_TITLES, rolePromptText, type Runtime } from './runtime.js';
 import { ownerActions, spentByAgent } from './archive.js';
+import { CLASSES, STRICTNESS } from './guard/axes.js';
+import type { GuardCheckRow } from './guard/hook.js';
 
 /**
  * What each page of the console reads, one piece at a time, instead of the whole state: the same team functions as
@@ -314,6 +316,29 @@ export function consoleApi(team: Team, runtime: Runtime) {
   const packages = (q?: string | null) => { const projectId = projectIdOf(q); return { projectId, packages: projectId ? db.all<Package>('packages', 'project_id = ? ORDER BY created_at DESC', projectId) : [] }; };
   const agents = (q?: string | null) => { const projectId = projectIdOf(q); return { projectId, agents: projectId ? agentsOf(projectId, 1500) : [] }; };
 
-  return { projectIdOf, assignmentsOf, exportAll, agentsOf, metrics, meta, summary, tasks, task, decisions, decision, messages, message, thread, messageStats, inbox, assignments, assignment, projectMemory, globalMemory, agentMemory, roleText, lessons, autonomy, knowledge, world, packages, agents };
+  // ------------------------------------------------------------------ the guard's check log
+  /** The shadow log of the agents' shell commands, newest first, in pages: filtered by class and agent, with counts by class. Last 30 days (the rest is archived). */
+  function guardChecks(q: string | null | undefined, klass?: string, agentId?: string, c?: string, limit?: string) {
+    const projectId = projectIdOf(q);
+    const empty = { projectId, items: [], next: null, classes: CLASSES, strictness: STRICTNESS, counts: {} as Record<string, number>, agents: [] as { id: string; alias: string }[] };
+    if (!projectId) return empty;
+    const projectAgents = team.agents(projectId).map((a) => ({ id: a.id, alias: a.alias }));
+    if (klass && !(CLASSES as readonly string[]).includes(klass)) return { ...empty, agents: projectAgents };
+    const where = ['project_id = ?']; const params: SqlValue[] = [projectId];
+    if (agentId) { where.push('agent_id = ?'); params.push(agentId); }
+    const counts = Object.fromEntries(db.query<{ k: string; n: number }>(`SELECT class k, COUNT(*) n FROM guard_checks WHERE ${where.join(' AND ')} GROUP BY class`, ...params).map((r) => [r.k, r.n]));
+    if (klass) { where.push('class = ?'); params.push(klass); }
+    const n = limitOf(limit); const k = after(cursor.decode(c), 'at', 'id');
+    const rows = db.all<GuardCheckRow>('guard_checks', `${where.join(' AND ')}${k.sql} ORDER BY at DESC, id DESC LIMIT ${n + 1}`, ...params, ...k.params);
+    const page = rows.slice(0, n); const last = page[page.length - 1];
+    const alias = new Map(projectAgents.map((a) => [a.id, a.alias]));
+    return {
+      projectId, classes: CLASSES, strictness: STRICTNESS, counts, agents: projectAgents,
+      items: page.map((r) => ({ id: r.id, at: r.at, toolUseId: r.toolUseId, command: r.command, class: r.class, parts: r.parts ?? [], why: r.why, mode: r.mode, decision: r.decision, source: r.source, agentId: r.agentId, agent: alias.get(r.agentId) ?? r.agentId, role: r.role, taskId: r.taskId })),
+      next: rows.length > n && last ? cursor.encode(last.at, last.id) : null,
+    };
+  }
+
+  return { projectIdOf, assignmentsOf, exportAll, agentsOf, metrics, meta, summary, tasks, task, decisions, decision, messages, message, thread, messageStats, inbox, assignments, assignment, projectMemory, globalMemory, agentMemory, roleText, lessons, autonomy, knowledge, world, packages, agents, guardChecks };
 }
 export type ConsoleApi = ReturnType<typeof consoleApi>;

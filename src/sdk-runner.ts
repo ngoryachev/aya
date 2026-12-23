@@ -3,6 +3,7 @@ import type { McpHttpServerConfig, McpStdioServerConfig, SDKUserMessage } from '
 import type { RoleMcpServer } from './types.js';
 import { callTool, WEB_TOOLS } from './tools.js';
 import type { AgentRunner, RunResult, RunSpec } from './runtime.js';
+import { shadowHook } from './guard/hook.js';
 
 const BLOCKED = ['Bash', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'WebFetch', 'WebSearch', 'Agent', 'Task', 'AskUserQuestion', 'TodoWrite'];
 
@@ -83,6 +84,8 @@ export class SdkRunner implements AgentRunner {
           cwd: spec.cwd, systemPrompt: spec.systemPrompt, model: spec.model ?? undefined, resume: spec.resume ?? undefined,
           mcpServers: { team: server, ...outside.servers }, allowedTools: [...spec.tools.map((t) => `mcp__team__${t.name}`), ...outside.allowed, ...builtIn], disallowedTools: [...BLOCKED.filter((t) => !builtIn.includes(t)), ...(ws?.deny ?? [])],
           permissionMode: 'dontAsk', maxTurns: this.opts.maxTurns ?? (ws ? 200 : 40), settingSources: ws ? ['project'] : [], strictMcpConfig: true, tools: builtIn, abortController, env: { ...cleanEnv(), ...(ws?.env ?? {}) },
+          // the guard's shadow: every shell command is classified and logged; the hook never blocks, edits or decides
+          ...(ws && spec.guard ? { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [shadowHook(spec.guard)] }] } } : {}),
         },
       });
       for await (const m of q) {

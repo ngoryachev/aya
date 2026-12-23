@@ -15,12 +15,14 @@ export const ARCHIVE_POLICY = {
   runDays: 90,
   /** The whole text of a read: its beginning stays with the message. */
   bodyDays: 30,
+  /** The guard's check log: nothing depends on a shadow row, the console shows the last month. */
+  guardDays: 30,
 };
 
 /** Rows moved per transaction: the server answers between the portions. */
 const PORTION = 2000;
 
-export interface ArchiveReport { events: number; agentRuns: number; wakeups: number; readBodies: number; ms: number; tables: Record<string, number> }
+export interface ArchiveReport { events: number; agentRuns: number; wakeups: number; readBodies: number; guardChecks: number; ms: number; tables: Record<string, number> }
 
 const ago = (now: number, days: number) => new Date(now - days * 86_400_000).toISOString();
 
@@ -49,7 +51,7 @@ export function keepAnswers(db: Db): number {
 }
 
 /** Which rows of each table the policy lets go, as a WHERE over the main table. Needs `keepAnswers` run first. */
-export function archivable(db: Db, now = Date.now()): Record<'events' | 'agent_runs' | 'wakeups' | 'read_bodies', { where: string; params: SqlValue[]; key: string }> {
+export function archivable(db: Db, now = Date.now()): Record<'events' | 'agent_runs' | 'wakeups' | 'read_bodies' | 'guard_checks', { where: string; params: SqlValue[]; key: string }> {
   const cursor = Number(db.setting('learn.cursor') ?? 0);
   return {
     events: {
@@ -65,6 +67,7 @@ export function archivable(db: Db, now = Date.now()): Record<'events' | 'agent_r
     agent_runs: { key: 'id', where: "started_at < ? AND status != 'running' AND id NOT IN (SELECT id FROM temp.archive_keep_runs)", params: [ago(now, ARCHIVE_POLICY.runDays)] },
     wakeups: { key: 'id', where: "created_at < ? AND status NOT IN ('queued', 'running') AND reason != 'owner_note'", params: [ago(now, ARCHIVE_POLICY.runDays)] },
     read_bodies: { key: 'message_id', where: 'message_id IN (SELECT id FROM messages WHERE created_at < ?)', params: [ago(now, ARCHIVE_POLICY.bodyDays)] },
+    guard_checks: { key: 'id', where: 'at < ?', params: [ago(now, ARCHIVE_POLICY.guardDays)] },
   };
 }
 
@@ -96,11 +99,11 @@ export async function runArchive(db: Db, now = Date.now(), portion = PORTION): P
     tables[table] = Math.round(performance.now() - t0);
     counts[table] = moved;
   }
-  return { events: counts.events ?? 0, agentRuns: counts.agent_runs ?? 0, wakeups: counts.wakeups ?? 0, readBodies: counts.read_bodies ?? 0, ms: Math.round(performance.now() - started), tables };
+  return { events: counts.events ?? 0, agentRuns: counts.agent_runs ?? 0, wakeups: counts.wakeups ?? 0, readBodies: counts.read_bodies ?? 0, guardChecks: counts.guard_checks ?? 0, ms: Math.round(performance.now() - started), tables };
 }
 
 /** Runs the archive now and then every `everyMs`. Returns the stop function. */
-export function scheduleArchive(db: Db, everyMs = 24 * 3_600_000, log = (r: ArchiveReport) => console.log(`[aya] archive: ${r.events} events, ${r.agentRuns} turns, ${r.wakeups} wakeups, ${r.readBodies} read texts moved in ${r.ms} ms`)): () => void {
+export function scheduleArchive(db: Db, everyMs = 24 * 3_600_000, log = (r: ArchiveReport) => console.log(`[aya] archive: ${r.events} events, ${r.agentRuns} turns, ${r.wakeups} wakeups, ${r.readBodies} read texts, ${r.guardChecks} guard checks moved in ${r.ms} ms`)): () => void {
   let busy = false;
   const pass = () => { if (busy) return; busy = true; void runArchive(db).then(log, (e) => console.warn(`[aya] archive failed: ${e instanceof Error ? e.message : String(e)}`)).finally(() => { busy = false; }); };
   pass();

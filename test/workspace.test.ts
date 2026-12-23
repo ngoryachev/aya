@@ -8,7 +8,7 @@ import { FakeExecutor, makeTeam } from './fakes.js';
 import { createProject, ensureBasics } from '../src/seed.js';
 import { Db } from '../src/db.js';
 import { Team } from '../src/team.js';
-import { Runtime } from '../src/runtime.js';
+import { Runtime, type RunSpec } from '../src/runtime.js';
 
 let tmp: string;
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.test', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.test' } }).trim();
@@ -109,8 +109,8 @@ describe('working copies', () => {
     // a team of its own: the helper's team already has a runtime that would take the turns
     const c = { team: new Team({ db: new Db(':memory:'), executors: { fake: new FakeExecutor() } }) };
     ensureBasics(c.team);
-    const seen: { role: string; path?: string; write?: boolean; prompt: string }[] = [];
-    const runtime = new Runtime(c.team, { run: async (spec) => { seen.push({ role: spec.role.name, path: spec.workspace?.path, write: spec.workspace?.write, prompt: spec.systemPrompt }); return { sessionId: 's', costUsd: 0, turns: 1, text: 'ок' }; } }, { workspaces: new Workspaces(path.join(tmp, 'home')), maxRunsPerHour: 1000 });
+    const seen: { role: string; path?: string; write?: boolean; prompt: string; guard?: RunSpec['guard'] }[] = [];
+    const runtime = new Runtime(c.team, { run: async (spec) => { seen.push({ role: spec.role.name, path: spec.workspace?.path, write: spec.workspace?.write, prompt: spec.systemPrompt, guard: spec.guard }); return { sessionId: 's', costUsd: 0, turns: 1, text: 'ок' }; } }, { workspaces: new Workspaces(path.join(tmp, 'home')), maxRunsPerHour: 1000 });
     const project = createProject(c.team, { name: 'Код', goal: 'цель', repoPath: local, executor: 'fake', baseBranch: 'feature/mvp', start: false });
     const dev = c.team.agents(project.id).find((a) => c.team.role(a.roleId).name === 'developer')!; const pm = c.team.pm(project.id)!;
     c.team.wake(dev.id, 'owner_note', { text: 'почини' }); c.team.wake(pm.id, 'owner_note', { text: 'посмотри' });
@@ -120,11 +120,15 @@ describe('working copies', () => {
     expect(d.write).toBe(true); expect(p.write).toBe(false);
     expect(d.prompt).toContain('task_submit'); expect(p.prompt).toContain('ничего не правишь');
     expect(d.prompt).toContain('у тебя своя рабочая копия');
+    // the guard's shadow gets the turn's context: who, where, the protected branches with the project's base branch
+    expect(d.guard).toMatchObject({ agentId: dev.id, role: 'developer', projectId: project.id, taskId: null, cwd: d.path, mode: 'current' });
+    expect(d.guard!.protectedBranches).toEqual(['main', 'master', 'develop', 'feature/mvp']);
 
     const bare = createProject(c.team, { name: 'Без кода', goal: 'цель', executor: 'fake', start: false });
     c.team.wake(c.team.pm(bare.id)!.id, 'owner_note', { text: 'привет' });
     await runtime.settle();
     expect(seen[seen.length - 1]!.path).toBeUndefined();
+    expect(seen[seen.length - 1]!.guard).toBeUndefined();
     expect(seen[seen.length - 1]!.prompt).not.toContain('# Код');
   });
 
