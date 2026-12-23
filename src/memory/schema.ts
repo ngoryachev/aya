@@ -225,6 +225,8 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
     for (let i = 0; i < 5 && hops.has(s); i++) s = hops.get(s)!;
     if (!live.has(s)) continue;
     if (deleted.has(s) || mergedFrom.has(s)) continue;
+    // the owner put a change on that topic back after taking the entry out: his later word keeps the text
+    if (w.at && input.restored_changes.some((r) => r.topic === s && r.restored_at >= w.at!)) continue;
     if (!a.changes.some((c) => c.source_ref === `withdrawn:${w.hash}`)) return fail('withdrawn_ignored', `${s}: не убрано то, что пришло из снятой записи «${w.text.slice(0, 80)}»`);
   }
   // ---- disputes and the owner's answers

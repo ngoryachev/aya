@@ -112,4 +112,101 @@ describe('memory compression: edge cases', () => {
     expect(m.team.memory.tailBlock(m.team.agent(m.dev.id), m.project())).toBe('');
     expect(m.team.memory.sectionSystem('project', m.p.id, m.project().memory)).toBe(`# Память проекта\n\n${m.project().memory}`);
   });
+  it('a rule the owner removed and proposed again is rejected as consumed_target, and the entry stays in the tail', async () => {
+    const m = memTeam();
+    m.note('Владелец: релизы по средам.');
+    await goLive(m, 'project', m.p.id, (input) => ({
+      topics: [{ slug: 'notes', title: 'Заметки', summary: 's', place: 'body', text: '—' }],
+      consumed: [{ hash: input.tail[0]!.hash, to: 'rule' }], ...NONE,
+      rules_new: [{ text: 'Релизы по средам.', source_hash: input.tail[0]!.hash }],
+    }));
+    const rule = m.team.memory.rules('project', m.p.id, ['approved'])[0]!;
+    m.team.memory.removeRule(rule.id);
+    m.model.answers.push((input: PassInput) => ({ output: {
+      topics: [{ slug: 'notes' }], consumed: [{ hash: input.tail[0]!.hash, to: 'rule' }], ...NONE,
+      rules_new: [{ text: '  релизы   по СРЕДАМ. ', source_hash: input.tail[0]!.hash }],
+    } }));
+    const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
+    expect(r.status).toBe('rejected');
+    expect(r.reason ?? '').toMatch(/^consumed_target/);
+    expect(m.team.memory.rules('project', m.p.id, ['approved', 'proposed'])).toHaveLength(0);
+    expect(m.team.memory.tail('project', m.p.id).map((e) => e.hash)).toEqual([rule.sourceHash]);
+    // the same entry put into a topic instead is accepted
+    m.model.answers.push((input: PassInput) => ({ output: {
+      topics: [{ slug: 'notes', text: 'Релизы по средам.' }], consumed: [{ hash: input.tail[0]!.hash, to: 'notes' }], ...NONE,
+    } }));
+    expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
+    expect(m.team.memory.tail('project', m.p.id)).toHaveLength(0);
+  });
+
+  it('a rule removed earlier but re-added by the owner still counts as a rule target', async () => {
+    const m = memTeam();
+    m.note('Владелец: релизы по средам.');
+    await goLive(m, 'project', m.p.id, (input) => ({
+      topics: [{ slug: 'notes', title: 'Заметки', summary: 's', place: 'body', text: '—' }],
+      consumed: [{ hash: input.tail[0]!.hash, to: 'rule' }], ...NONE,
+      rules_new: [{ text: 'Релизы по средам.', source_hash: input.tail[0]!.hash }],
+    }));
+    const rule = m.team.memory.rules('project', m.p.id, ['approved'])[0]!;
+    m.team.memory.removeRule(rule.id);
+    m.team.memory.addRule('project', m.p.id, 'Релизы по средам.');
+    m.model.answers.push((input: PassInput) => ({ output: {
+      topics: [{ slug: 'notes' }], consumed: [{ hash: input.tail[0]!.hash, to: 'rule' }], ...NONE,
+      rules_new: [{ text: 'Релизы по средам.', source_hash: input.tail[0]!.hash }],
+    } }));
+    const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
+    expect(r.status).toBe('live');
+    expect(m.team.memory.rules('project', m.p.id, ['approved']).map((x) => x.text)).toEqual(['Релизы по средам.']);
+  });
+
+  it('a review of an old proposal in mode full calls no model and puts the proposal live as it is', async () => {
+    const m = memTeam();
+    m.note('Первая запись.');
+    m.model.answers.push((input) => ({ output: plainAnswer(input) }));
+    await m.comp.run('project', m.p.id, { trigger: 'now' });
+    const proposed = m.team.memory.proposed('project', m.p.id)!;
+    m.tick(REVIEW_FRESH_MS + 60_000);
+    m.db.setSetting('memory.mode', 'full');
+    m.model.fallback = (input) => ({ output: plainAnswer(input) });
+    const out = await m.team.memory.review('project', m.p.id);
+    expect(m.model.calls).toHaveLength(1);
+    expect(out).toEqual({ versionId: proposed.id, fresh: false });
+    expect(m.team.memory.section('project', m.p.id).liveVersionId).toBe(proposed.id);
+  });
+
+  it('an entry withdrawn before the owner restored the change made from it does not deadlock the next passes', async () => {
+    const m = memTeam();
+    m.note('Выкладка по пятницам.');
+    await goLive(m);
+    m.note('Выкладка по вторникам.');
+    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
+      topics: [{ slug: 'notes', text: 'Выкладка по вторникам.' }],
+      changes: [{ kind: 'removed', topic: 'notes', before: 'Выкладка по пятницам.', after: '', reason: 'сменилось', source_ref: `entry:${input.tail[0]!.hash}` }],
+    }) }));
+    expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
+    // the owner first takes the entry out of the journal ...
+    const before = m.project().memory;
+    const after = before.split('\n').filter((l) => !l.includes('пятницам')).join('\n');
+    m.team.memory.journalEdited('project', m.p.id, before, after);
+    m.db.update('projects', m.p.id, { memory: after });
+    const w = m.team.memory.section('project', m.p.id).withdrawn;
+    expect(w).toHaveLength(1);
+    await new Promise((r) => setTimeout(r, 5));   // the restore comes strictly later than the withdrawal
+    // ... and then restores the change made from it
+    m.team.memory.restoreChange(m.team.memory.changes('project', m.p.id)[0]!.id);
+    // whatever the model does about the withdrawn entry, some reasonable answer must pass
+    const tries: ((input: PassInput) => unknown)[] = [
+      (input) => plainAnswer(input, { topics: [{ slug: 'notes', text: 'Выкладка по вторникам.' }],
+        changes: [{ kind: 'removed', topic: 'notes', before: 'Выкладка по пятницам.', after: '', reason: 'запись снята', source_ref: `withdrawn:${input.withdrawn[0]!.hash}` }] }),
+      (input) => plainAnswer(input),
+    ];
+    const results: string[] = [];
+    for (const t of tries) {
+      m.model.answers.push((input: PassInput) => ({ output: t(input) }));
+      const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
+      results.push(`${r.status}: ${r.reason ?? ''}`);
+      if (r.status === 'live') break;
+    }
+    expect(results.some((x) => x.startsWith('live')), results.join('\n')).toBe(true);
+  });
 });
