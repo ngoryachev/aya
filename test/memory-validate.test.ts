@@ -172,14 +172,17 @@ describe('memory pass answer: checks in code', () => {
     expect(v.ok && v.result.topics.find((t) => t.slug === 'ids')!.disputed).toBeNull();
   });
 
-  it('a change records where the removed text came from: the entries named by the model, or the topic\'s only entry', () => {
+  it('a change on a topic of several entries must say where its text came from; the only entry of a topic needs no word', () => {
     // deploy holds entries H(3) and H(4), ids only H(6); the provenance is the version the pass started from
     const withBase = (c: ValidateCtx) => ({ ...c, consumedBase: { [H(3)]: 'deploy', [H(4)]: 'deploy', [H(6)]: 'old' }, journalHashes: new Set([...c.journalHashes, H(4), H(6)]) });
     const v = validate(mut((a) => { a.changes[0].from = [H(3)]; }), withBase(ctxOf()));
     expect(v.ok && v.result.changes[0]!.from_hashes).toEqual([H(3)]);
-    // without `from`, two entries in the topic: unknown, not guessed
-    const unknown = validate(good(), withBase(ctxOf()));
-    expect(unknown.ok && unknown.result.changes[0]!.from_hashes).toEqual([]);
+    // without `from`, two entries in the topic and no entry holding the text word for word: not accepted
+    expect(code(good(), withBase(ctxOf()))).toBe('change_from');
+    // ... unless an entry holds the removed text word for word: that entry is the source
+    const texts = new Map([[H(3), '- 2026-02-01: Выкладка по пятницам.'], [H(4), '- 2026-02-01: Делает Вера.']]);
+    const verbatim = validate(good(), { ...withBase(ctxOf()), entryTexts: texts });
+    expect(verbatim.ok && verbatim.result.changes[0]!.from_hashes).toEqual([H(3)]);
     // the only entry of a topic (through the redirect old → ids) is taken as the source
     const only = validate(mut((a) => { a.changes = [{ kind: 'removed', topic: 'ids', before: 'UUID v7.', after: 'UUID v4.', reason: 'сменилось', source_ref: `entry:${H(1)}` }]; a.topics[1] = { slug: 'ids', text: 'UUID v4.' }; }), withBase(ctxOf()));
     expect(only.ok && only.result.changes[0]!.from_hashes).toEqual([H(6)]);
@@ -187,11 +190,11 @@ describe('memory pass answer: checks in code', () => {
     expect(code(mut((a) => { a.changes[0].from = [H(6)]; }), withBase(ctxOf()))).toBe('change_from');
   });
 
-  it('restoredFrom: the provenance recorded with the change decides; none recorded is unknown, not guessed', () => {
-    expect(restoredFrom({ from: [H(4)] }, { hash: H(3) })).toBe('no');
-    expect(restoredFrom({ from: [H(3), H(4)] }, { hash: H(3) })).toBe('yes');
-    expect(restoredFrom({ from: [] }, { hash: H(3) })).toBe('unknown');
-    expect(restoredFrom({}, { hash: H(3) })).toBe('unknown');
+  it('restoredFrom: only the provenance recorded with the change ties a restored text to a withdrawn entry', () => {
+    expect(restoredFrom({ from: [H(4)] }, { hash: H(3) })).toBe(false);
+    expect(restoredFrom({ from: [H(3), H(4)] }, { hash: H(3) })).toBe(true);
+    expect(restoredFrom({ from: [] }, { hash: H(3) })).toBe(false);
+    expect(restoredFrom({}, { hash: H(3) })).toBe(false);
   });
 
   it('sourcesOf: without the model\'s word, only an entry that holds the removed text word for word is its source', () => {

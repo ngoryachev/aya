@@ -116,12 +116,12 @@ export function sourcesOf(removed: string, candidates: { hash: string; text: str
   return candidates.filter((c) => norm(entryBody(c.text)).includes(r)).map((c) => c.hash);
 }
 /**
- * Whether a restored text came from a withdrawn entry, by the provenance recorded when the pass removed it: 'yes',
- * 'no', or 'unknown' when nothing was recorded. Unknown is settled by the owner's later action (see validate).
+ * Whether a restored text came from a withdrawn entry, by the provenance recorded when the pass removed it. A change
+ * on a topic of several entries cannot be accepted without it, so nothing recorded means the topic had no entry the
+ * text could have come from.
  */
-export function restoredFrom(r: { from?: string[] }, w: { hash: string }): 'yes' | 'no' | 'unknown' {
-  if (!r.from?.length) return 'unknown';
-  return r.from.includes(w.hash) ? 'yes' : 'no';
+export function restoredFrom(r: { from?: string[] }, w: { hash: string }): boolean {
+  return !!r.from?.includes(w.hash);
 }
 const fail = (code: string, detail: string): Verdict => ({ ok: false, code, detail: detail.slice(0, 500) });
 
@@ -240,8 +240,12 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
   for (const c of a.changes) {
     const own = entriesOf(c.topic);
     if (c.from) for (const h of c.from) if (!own.includes(h)) return fail('change_from', `${c.topic}: запись ${h.slice(0, 12)} не попадала в эту тему`);
-    const guess = () => sourcesOf(c.before, own.filter((h) => ctx.entryTexts?.has(h)).map((h) => ({ hash: h, text: ctx.entryTexts!.get(h)! })));
-    changes.push({ ...c, from_hashes: c.from ? [...new Set(c.from)] : own.length === 1 ? own : guess() });
+    // a topic of several entries: where the removed text came from must be known: named by the model, the withdrawn
+    // entry of this topic the change takes out, or an entry that holds the text word for word
+    const cited = c.source_ref.startsWith('withdrawn:') && own.includes(c.source_ref.slice(10)) ? [c.source_ref.slice(10)] : [];
+    const verbatim = own.length > 1 && !c.from?.length && !cited.length ? sourcesOf(c.before, own.filter((h) => ctx.entryTexts?.has(h)).map((h) => ({ hash: h, text: ctx.entryTexts!.get(h)! }))) : [];
+    if (own.length > 1 && !c.from?.length && !cited.length && !verbatim.length) return fail('change_from', `${c.topic}: укажи from — из каких записей темы взят убранный текст`);
+    changes.push({ ...c, from_hashes: c.from?.length ? [...new Set(c.from)] : cited.length ? cited : own.length === 1 ? own : verbatim });
   }
   // ---- what the owner put back is not taken away again without a newer refutation
   for (const r of input.restored_changes) {
@@ -254,11 +258,10 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
       if (c.topic !== r.topic) continue;
       const x = norm(c.before); const y = norm(r.before);
       if (!x.includes(y) && !y.includes(x)) continue;
-      // the owner taking out, after the restore, the entry the restored text came from is his own newer word against
-      // it. Provenance recorded with the change decides; when none was recorded, the withdrawal being the owner's
-      // later action decides (and the restore being later keeps the text, below): either way some answer passes
+      // the owner taking out, after the restore, the entry the restored text came from (as recorded with the change)
+      // is his own newer word against it; the restore being later keeps the text instead (below)
       const w = c.source_ref.startsWith('withdrawn:') ? withdrawn.get(c.source_ref.slice(10)) : undefined;
-      if (w && w.at && w.at >= r.restored_at && follow(w.to) === r.topic && restoredFrom(r, w) !== 'no') continue;
+      if (w && w.at && w.at >= r.restored_at && restoredFrom(r, w)) continue;
       const h = c.source_ref.startsWith('entry:') ? c.source_ref.slice(6) : null;
       const date = h && tailHashes.has(h) ? tailDate.get(h) : null;
       if (!date || date < r.restored_at.slice(0, 10)) return fail('repeat_restored', `${c.topic}: владелец вернул это ${r.restored_at.slice(0, 10)}, новой записи, которая это опровергает, нет`);
@@ -270,9 +273,9 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
     const s = follow(w.to);
     if (!live.has(s)) continue;
     if (deleted.has(s) || mergedFrom.has(s)) continue;
-    // the owner put back, after taking the entry out, the text that came from that entry: his later word keeps it.
-    // Recorded provenance decides (text from other entries does not count); none recorded: the later restore wins
-    if (w.at && input.restored_changes.some((r) => r.topic === s && r.kind !== 'merged' && r.restored_at >= w.at! && restoredFrom(r, w) !== 'no')) continue;
+    // the owner put back, after taking the entry out, the text that came from that entry (as recorded with the
+    // change): his later word keeps it. Text that came from other entries, or a merge, does not count
+    if (w.at && input.restored_changes.some((r) => r.topic === s && r.kind !== 'merged' && r.restored_at >= w.at! && restoredFrom(r, w))) continue;
     if (!a.changes.some((c) => c.source_ref === `withdrawn:${w.hash}`)) return fail('withdrawn_ignored', `${s}: не убрано то, что пришло из снятой записи «${w.text.slice(0, 80)}»`);
   }
   // ---- disputes and the owner's answers

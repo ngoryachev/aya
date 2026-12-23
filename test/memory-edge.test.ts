@@ -378,6 +378,12 @@ describe('memory compression: edge cases', () => {
   }
 });
 
+/**
+ * The entries of the first topic the pass shows (`entries`) whose text has one of `parts`, or all of them: the `from` a
+ * model names for a removal on a topic of several entries, which the code requires.
+ */
+const fromOf = (input: PassInput, ...parts: string[]) => input.topics[0]!.entries!.filter((e) => !parts.length || parts.some((p) => e.text.includes(p))).map((e) => e.hash);
+
 describe('memory compression: edge cases (retold topics)', () => {
   // The pass prompt asks the model to write a topic as coherent text, not to copy entries, so the topic line is usually a
   // retelling of its entry. With several entries in the topic and no provenance recorded, the restore must still not deadlock.
@@ -392,7 +398,7 @@ describe('memory compression: edge cases (retold topics)', () => {
       m.note('Выкладка по вторникам.');
       m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
         topics: [{ slug: 'notes', text: 'Склад: Тверь.\nВыкладка по вторникам.' }],
-        changes: [{ kind: 'removed', topic: 'notes', before: 'Выкладка по пятницам.', after: 'Выкладка по вторникам.', reason: 'сменилось', source_ref: `entry:${input.tail[0]!.hash}` }],
+        changes: [{ kind: 'removed', topic: 'notes', before: 'Выкладка по пятницам.', after: 'Выкладка по вторникам.', reason: 'сменилось', source_ref: `entry:${input.tail[0]!.hash}`, from: fromOf(input, 'пятницам') }],
       }) }));
       expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
       const withdraw = () => {
@@ -439,7 +445,7 @@ describe('memory compression: edge cases (a line built from two entries)', () =>
       m.note('Релизы теперь по вторникам.');
       m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
         topics: [{ slug: 'notes', text: 'Релизы по вторникам через GitHub Actions.' }],
-        changes: [{ kind: 'removed', topic: 'notes', before: line, after: 'Релизы по вторникам через GitHub Actions.', reason: 'сменился день', source_ref: `entry:${input.tail[0]!.hash}` }],
+        changes: [{ kind: 'removed', topic: 'notes', before: line, after: 'Релизы по вторникам через GitHub Actions.', reason: 'сменился день', source_ref: `entry:${input.tail[0]!.hash}`, from: fromOf(input) }],
       }) }));
       expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
       const withdraw = () => {
@@ -489,7 +495,7 @@ describe('memory compression: edge cases (a retold line built from two entries)'
       const next = 'Релизы по вторникам через GitHub Actions.';
       m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
         topics: [{ slug: 'notes', text: next }],
-        changes: [{ kind: 'removed', topic: 'notes', before: line, after: next, reason: 'сменился день', source_ref: `entry:${input.tail[0]!.hash}` }],
+        changes: [{ kind: 'removed', topic: 'notes', before: line, after: next, reason: 'сменился день', source_ref: `entry:${input.tail[0]!.hash}`, from: fromOf(input) }],
       }) }));
       expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
       const withdraw = () => {
@@ -519,4 +525,59 @@ describe('memory compression: edge cases (a retold line built from two entries)'
       expect(results.some((x) => x.startsWith('live')), results.join('\n')).toBe(true);
     });
   }
+});
+
+describe('memory compression: edge cases (unknown provenance of a retold line)', () => {
+  // The topic retells its entries ("Выкладку делаем по пятницам."), as the model normally writes, and the removal pass
+  // names no `from` (it is optional). The removed line then has no recorded source. A withdrawal of another, unrelated
+  // entry of the same topic must still neither take away the line the owner restored nor be ignored by the next pass.
+  const setup = async () => {
+    const m = memTeam();
+    m.note('Выкладка по пятницам.');
+    m.note('Склад в Твери.');
+    await goLive(m, 'project', m.p.id, (input) => ({ ...plainAnswer(input),
+      topics: [{ slug: 'notes', title: 'Заметки', summary: 'Разное', place: 'body', text: 'Склад в Твери.\nВыкладку делаем по пятницам.' }] }));
+    m.note('Выкладка по вторникам.');
+    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
+      topics: [{ slug: 'notes', text: 'Склад в Твери.\nВыкладку делаем по вторникам.' }],
+      changes: [{ kind: 'removed', topic: 'notes', before: 'Выкладку делаем по пятницам.', after: '', reason: 'сменилось', source_ref: `entry:${input.tail[0]!.hash}`, from: fromOf(input, 'пятницам') }],
+    }) }));
+    expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
+    const withdrawWarehouse = () => {
+      const before = m.project().memory;
+      const after = before.split('\n').filter((l) => !l.includes('Твери')).join('\n');
+      m.team.memory.journalEdited('project', m.p.id, before, after);
+      m.db.update('projects', m.p.id, { memory: after });
+      expect(m.team.memory.section('project', m.p.id).withdrawn).toHaveLength(1);
+    };
+    const restoreFriday = () => m.team.memory.restoreChange(m.team.memory.changes('project', m.p.id)[0]!.id);
+    return { m, withdrawWarehouse, restoreFriday };
+  };
+
+  it('withdrawing the warehouse entry after the restore does not let the pass take away the restored Friday line', async () => {
+    const { m, withdrawWarehouse, restoreFriday } = await setup();
+    restoreFriday();
+    await new Promise((r) => setTimeout(r, 5));
+    withdrawWarehouse();
+    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
+      topics: [{ slug: 'notes', text: 'Выкладку делаем по вторникам.' }],
+      changes: [
+        { kind: 'removed', topic: 'notes', before: 'Склад в Твери.', after: '', reason: 'запись снята', source_ref: `withdrawn:${input.withdrawn[0]!.hash}` },
+        { kind: 'removed', topic: 'notes', before: 'Выкладку делаем по пятницам.', after: '', reason: 'запись снята', source_ref: `withdrawn:${input.withdrawn[0]!.hash}` },
+      ],
+    }) }));
+    const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
+    expect(`${r.status}: ${r.reason ?? ''}`).toMatch(/^rejected: repeat_restored/);
+    expect(m.team.memory.topics('project', m.p.id)[0]!.text).toContain('Выкладку делаем по пятницам.');
+  });
+
+  it('restoring the Friday line after withdrawing the warehouse entry does not let the pass keep the warehouse', async () => {
+    const { m, withdrawWarehouse, restoreFriday } = await setup();
+    withdrawWarehouse();
+    await new Promise((r) => setTimeout(r, 5));
+    restoreFriday();
+    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input) }));
+    const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
+    expect(`${r.status}: ${r.reason ?? ''}`, m.team.memory.topics('project', m.p.id)[0]!.text).toMatch(/^rejected: withdrawn_ignored/);
+  });
 });
