@@ -348,6 +348,7 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
   });
   app.post('/api/knowledge/learn', async (c) => { const r = await team.knowledge.learn(); return c.json({ read: r.read, added: r.added.length }); });
   app.post('/api/knowledge/:id/revert', async (c) => { const b = z.object({ reason: z.string() }).parse(await c.req.json()); return c.json(team.knowledge.revert(c.req.param('id'), b.reason)); });
+  app.patch('/api/knowledge/:id', async (c) => { const b = z.object({ text: z.string() }).parse(await c.req.json()); return c.json(team.knowledge.edit(c.req.param('id'), b.text)); });
   app.post('/api/knowledge/:id/restore', (c) => c.json(team.knowledge.restore(c.req.param('id'))));
   app.get('/api/setup/export', (c) => c.json(team.knowledge.exportSetup()));
   app.post('/api/setup/import', async (c) => c.json(team.knowledge.importSetup(await c.req.json() as Setup)));

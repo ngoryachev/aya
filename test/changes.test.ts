@@ -112,6 +112,7 @@ describe('changed', () => {
       { route: 'DELETE /api/secrets/:name', run: () => call('DELETE', '/secrets/X_KEY'), want: 'none', note: 'keys live in a file, not in the database' },
       { route: 'POST /api/knowledge/learn', run: () => call('POST', '/knowledge/learn', {}), want: [{ kind: 'meta', id: 'learn.last_result' }] },
       { route: 'POST /api/knowledge/:id/revert', run: () => call('POST', `/knowledge/${kn.id}/revert`, { reason: 'misread' }), want: [{ kind: 'meta', id: kn.id }] },
+      { route: 'PATCH /api/knowledge/:id', run: () => call('PATCH', `/knowledge/${kn.id}`, { text: 'Пиши людям коротко и по делу.' }), want: [{ kind: 'meta', id: kn.id }] },
       { route: 'POST /api/knowledge/:id/restore', run: () => call('POST', `/knowledge/${kn.id}/restore`, {}), want: [{ kind: 'meta', id: kn.id }] },
       { route: 'POST /api/setup/import', run: () => call('POST', '/setup/import', { format: 'aya-setup', version: 1, globalMemory: 'из файла' }), want: [{ kind: 'meta', id: 'memory' }] },
       { route: 'POST /api/gaps/:id/close', run: () => call('POST', `/gaps/${gap.id}/close`, { note: 'дали доступ' }), want: [{ kind: 'meta', id: gap.id, projectId: P }, { kind: 'agent', id: dasha.id }] },

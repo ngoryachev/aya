@@ -70,6 +70,20 @@ describe('learning from the owner', () => {
     expect(seen).toHaveLength(1);   // over an hour ago: the pass ran, once
   });
 
+  it('lets the owner rewrite a rule: agents read the new text and the learner sees it as already written', async () => {
+    const { c, pm, seen, answer, prompt } = await taught();
+    answer([{ scope: 'all', text: 'Всегда пиши людям про сборку 26.', basis: [1] }]);
+    const [k] = (await c.team.knowledge.learn()).added;
+    expect(() => c.team.knowledge.edit(k!.id, 'коротко')).toThrow(/от 10 до 500/);
+    c.team.knowledge.edit(k!.id, '  Сообщая людям о сборке, называй её номер.  ');
+    expect(c.team.knowledge.get(k!.id)).toMatchObject({ text: 'Сообщая людям о сборке, называй её номер.', status: 'active', scope: 'all' });
+    expect(prompt(pm)).toContain('называй её номер');
+    expect(prompt(pm)).not.toContain('сборку 26');
+    c.team.db.setSetting('learn.cursor', '0');
+    answer([]); await c.team.knowledge.learn();
+    expect(seen.at(-1)).toContain('называй её номер');
+  });
+
   it('lets the owner take a rule back with a reason, and tells the learner about it', async () => {
     const { c, pm, project, seen, answer, prompt } = await taught();
     answer([{ scope: 'all', text: 'Всегда пиши людям про сборку 26.', basis: [1] }]);
