@@ -104,6 +104,22 @@ describe('masking', () => {
     expect(mask('curl -H "Authorization: a" -H "Proxy-Authorization: b c" https://example.org/a', [])).toBe('curl -H "Authorization: ***" -H "Proxy-Authorization: ***" https://example.org/a');
   });
 
+  it('test phase: an authorization value quoted inside $(…) within double quotes, or behind escaped quotes for eval, is masked whole in the logged row', async () => {
+    for (const cmd of [
+      'curl -H "$(echo "Authorization: ApiKey FAKEcred42 FAKEcred43")" https://example.org/a',
+      'eval curl -H \\"Authorization: ApiKey FAKEcred40 FAKEcred41\\" https://example.org/a',
+    ]) {
+      const row = await checkRow(cmd, ctx([]));
+      expect(row.command, cmd).not.toMatch(/FAKEcred/);
+      expect(JSON.stringify(row.parts), cmd).not.toMatch(/FAKEcred/);
+    }
+  });
+
+  it('a header line in a heredoc is masked to the end of the line', () => {
+    expect(mask('cat <<EOF > /tmp/h\nAuthorization: Custom FAKEcred50 FAKEcred51\nX-Other: 1\nEOF', [])).toBe('cat <<EOF > /tmp/h\nAuthorization: ***\nX-Other: 1\nEOF');
+    expect(mask('cat <<EOF\n  Proxy-Authorization: Custom FAKEcred52 x\nEOF', [])).not.toMatch(/FAKEcred/);
+  });
+
   it('a longer value is masked before a shorter one it contains', () => {
     expect(mask('echo secret-value-long', ['secret', 'secret-value-long'])).toBe('echo ***');
   });
