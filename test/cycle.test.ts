@@ -1780,19 +1780,24 @@ describe('a pull request closed without merging, edge cases', () => {
 });
 
 describe('sessions', () => {
+  const DIGEST = '# Твои последние ходы';
   it('are continued while recent and short, then restarted with a digest of the last turns', async () => {
     defaultScripts(c);
-    const resumes: (string | null)[] = []; const prompts: string[] = [];
+    const resumes: (string | null)[] = []; const systems: string[] = []; const prompts: string[] = [];
     const run = c.runner.run.bind(c.runner);
-    c.runner.run = async (spec) => { if (spec.role.name === 'pm') { resumes.push(spec.resume); prompts.push(spec.systemPrompt); } return run(spec); };
+    c.runner.run = async (spec) => { if (spec.role.name === 'pm') { resumes.push(spec.resume); systems.push(spec.systemPrompt); prompts.push(spec.prompt); } return run(spec); };
     c.runner.scripts = {};
     project = createProject(c.team, { name: 'Демо', goal: 'x', executor: 'fake', start: false });
     const pm = c.team.pm(project.id)!;
     for (let i = 0; i < 8; i++) { c.team.wake(pm.id, 'owner_note', { text: `заметка ${i}` }); await c.runtime.settle(); }
     expect(resumes.slice(0, 7)).toEqual([null, `s-${pm.id}`, `s-${pm.id}`, `s-${pm.id}`, `s-${pm.id}`, `s-${pm.id}`, null]);   // six turns, then a new session
-    expect(prompts[0]).not.toContain('Твои последние ходы');
-    expect(prompts[1]).not.toContain('Твои последние ходы');
-    expect(prompts[6]).toContain('Твои последние ходы');
+    expect(prompts[0]).not.toContain(DIGEST);   // nothing done yet: no digest
+    expect(prompts[1]).not.toContain(DIGEST);   // a continued session knows its turns
+    expect(prompts[6]).toContain(DIGEST);
+    expect(prompts[6]!.indexOf(DIGEST)).toBeLessThan(prompts[6]!.indexOf('заметка 6'));
+    // the digest is never in the system prompt: it stays the same from turn to turn
+    for (const s of systems) expect(s).not.toContain(DIGEST);
+    expect(new Set(systems).size).toBe(1);
     // a pause longer than the cache lives: a new session as well
     c.db.run("UPDATE agent_runs SET ended_at = ? WHERE agent_id = ?", new Date(Date.now() - 10 * 60_000).toISOString(), pm.id);
     c.team.wake(pm.id, 'owner_note', { text: 'после паузы' }); await c.runtime.settle();
@@ -1805,6 +1810,87 @@ describe('sessions', () => {
     c.runtime.bootAt = Date.now() + 1;
     c.team.wake(pm.id, 'owner_note', { text: 'после обновления' }); await c.runtime.settle();
     expect(resumes.at(-1)).toBeNull();
+  });
+
+  it('start fresh with the same system prompt: the digest and the wakeup are in the prompt, nothing is lost', async () => {
+    defaultScripts(c); c.runner.scripts = {};
+    project = createProject(c.team, { name: 'Демо', goal: 'x', executor: 'fake', start: false });
+    const pm = c.team.pm(project.id)!;
+    c.db.update('agents', pm.id, { memory: '- агент помнит синтетический факт' });
+    c.db.update('projects', project.id, { memory: '- проект помнит синтетический факт' });
+    c.db.update('roles', pm.roleId, { memory: '- роль помнит синтетический факт' });
+    const specs: { system: string; prompt: string; resume: string | null }[] = [];
+    const run = c.runner.run.bind(c.runner);
+    c.runner.run = async (spec) => { if (spec.role.name === 'pm') specs.push({ system: spec.systemPrompt, prompt: spec.prompt, resume: spec.resume }); return run(spec); };
+    const turn = async (text: string, idle: boolean) => {
+      // more than the idle time of a session since the last turn: a new session
+      if (idle) c.db.run('UPDATE agent_runs SET ended_at = ? WHERE agent_id = ?', new Date(Date.now() - 10 * 60_000).toISOString(), pm.id);
+      c.team.wake(pm.id, 'owner_note', { text }); await c.runtime.settle();
+    };
+    await turn('первая синтетическая заметка', false);
+    await turn('вторая синтетическая заметка', true);
+    // what the agent saw before the change: the system prompt with the digest at its end, and the wakeup as the prompt
+    const agent = c.team.agent(pm.id); const role = c.team.role(pm.roleId); const p = c.team.project(project.id);
+    const digest = c.runtime.digest(agent);
+    const before = `${c.runtime.systemPrompt(agent, role, p)}\n\n${digest}`;
+    await turn('третья синтетическая заметка', true);
+    await turn('четвёртая синтетическая заметка', false);   // soon after: the session is continued
+    const [first, second, third, resumed] = specs;
+    expect([first!.resume, second!.resume, third!.resume]).toEqual([null, null, null]);
+    expect(resumed!.resume).toBe(`s-${pm.id}`);
+    // byte for byte the same while memory does not change
+    expect(second!.system).toBe(first!.system);
+    expect(third!.system).toBe(first!.system);
+    expect(resumed!.system).toBe(first!.system);
+    for (const s of specs) { expect(s.system).not.toContain(DIGEST); expect(s.system).not.toContain('синтетическая заметка'); }
+    // the fresh turn's prompt: the digest first, then what woke the agent up
+    expect(third!.prompt.startsWith(`${digest}\n\n---\n\n`)).toBe(true);
+    expect(third!.prompt).toContain('третья синтетическая заметка');
+    expect(third!.prompt.indexOf(DIGEST)).toBeLessThan(third!.prompt.indexOf('третья синтетическая заметка'));
+    // a continued session has no digest
+    expect(resumed!.prompt).not.toContain(DIGEST);
+    expect(resumed!.prompt).toContain('четвёртая синтетическая заметка');
+    // nothing is lost: every line of the old system prompt is in the new system prompt or in the prompt
+    const now = `${third!.system}\n\n${third!.prompt}`;
+    for (const line of before.split('\n').filter((l) => l.trim())) expect(now).toContain(line);
+    for (const s of ['# Твоя память', 'агент помнит синтетический факт', '# Память проекта', 'проект помнит синтетический факт', 'роль помнит синтетический факт']) expect(third!.system).toContain(s);
+    expect(digest.split('\n').filter((l) => l.startsWith('- ')).length).toBe(2);
+    expect(c.runtime.systemPrompt(agent, role, p)).toBe(first!.system);
+  });
+
+  it('carry the digest into the fresh session that replaces one that cannot be continued', async () => {
+    defaultScripts(c); c.runner.scripts = {};
+    project = createProject(c.team, { name: 'Демо', goal: 'x', executor: 'fake', start: false });
+    const pm = c.team.pm(project.id)!;
+    const specs: { prompt: string; resume: string | null }[] = [];
+    const run = c.runner.run.bind(c.runner);
+    c.runner.run = async (spec) => {
+      if (spec.role.name !== 'pm') return run(spec);
+      specs.push({ prompt: spec.prompt, resume: spec.resume });
+      if (spec.resume) return { sessionId: null, costUsd: 0, turns: 0, text: '', error: 'no conversation found' };
+      return run(spec);
+    };
+    c.team.wake(pm.id, 'owner_note', { text: 'раз' }); await c.runtime.settle();
+    c.team.wake(pm.id, 'owner_note', { text: 'два' }); await c.runtime.settle();
+    expect(specs.map((s) => s.resume)).toEqual([null, `s-${pm.id}`, null]);
+    expect(specs[1]!.prompt).not.toContain(DIGEST);
+    expect(specs[2]!.prompt).toContain(DIGEST);
+    expect(specs[2]!.prompt).toContain('два');
+    expect(c.team.db.all<{ status: string }>('agent_runs', 'agent_id = ? ORDER BY started_at', pm.id).map((r) => r.status)).toEqual(['done', 'done']);
+  });
+
+  it('keep the tokens a turn reports, and leave them empty when it reports none', async () => {
+    defaultScripts(c); c.runner.scripts = {};
+    project = createProject(c.team, { name: 'Демо', goal: 'x', executor: 'fake', start: false });
+    const pm = c.team.pm(project.id)!;
+    type Row = { input_tokens: number | null; output_tokens: number | null; cache_creation_tokens: number | null; cache_read_tokens: number | null };
+    const last = () => c.db.raw.prepare('SELECT input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens FROM agent_runs WHERE agent_id = ? ORDER BY rowid DESC LIMIT 1').get(pm.id) as Row;
+    c.runner.usage = { input: 12, output: 345, cacheCreation: 6789, cacheRead: 150_000 };
+    c.team.wake(pm.id, 'owner_note', { text: 'раз' }); await c.runtime.settle();
+    expect(last()).toEqual({ input_tokens: 12, output_tokens: 345, cache_creation_tokens: 6789, cache_read_tokens: 150_000 });
+    c.runner.usage = undefined;
+    c.team.wake(pm.id, 'owner_note', { text: 'два' }); await c.runtime.settle();
+    expect(last()).toEqual({ input_tokens: null, output_tokens: null, cache_creation_tokens: null, cache_read_tokens: null });
   });
 });
 

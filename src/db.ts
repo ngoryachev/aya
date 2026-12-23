@@ -267,6 +267,13 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE projects ADD COLUMN shell_keys TEXT;
   `,
+  // the tokens of a turn as the SDK reports them for the main loop: NULL where they were not recorded (older turns, no usage)
+  `
+  ALTER TABLE agent_runs ADD COLUMN input_tokens INTEGER;
+  ALTER TABLE agent_runs ADD COLUMN output_tokens INTEGER;
+  ALTER TABLE agent_runs ADD COLUMN cache_creation_tokens INTEGER;
+  ALTER TABLE agent_runs ADD COLUMN cache_read_tokens INTEGER;
+  `,
 ];
 /** The migration that moved read results out of `messages`: the database is copied aside before it runs. */
 const CONSOLE_MIGRATION = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE read_bodies')) + 1;
