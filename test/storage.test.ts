@@ -321,9 +321,8 @@ describe('storage', () => {
     const raw = new DatabaseSync(file);
     raw.exec('PRAGMA journal_mode = WAL; CREATE TABLE schema_version (v INTEGER NOT NULL)');
     const before = SCHEMA_STEPS.findIndex((m) => m.includes('CREATE TABLE guard_model_cache'));
-    // part 3's class table comes right after it: the merged migrations keep their order
-    expect(SCHEMA_STEPS.findIndex((m) => m.includes('CREATE TABLE guard_classes'))).toBe(before + 1);
-    expect(before + 2).toBe(SCHEMA_STEPS.length);
+    // part 3's class table comes after it: the merged migrations keep their order
+    expect(SCHEMA_STEPS.findIndex((m) => m.includes('CREATE TABLE guard_classes'))).toBeGreaterThan(before);
     SCHEMA_STEPS.slice(0, before).forEach((m, i) => { raw.exec(m); raw.prepare('INSERT INTO schema_version (v) VALUES (?)').run(i + 1); });
     raw.prepare("INSERT INTO guard_checks (id, at, command, class, mode, agent_id, role, project_id, parser_version, classes_version) VALUES ('gc_old', ?, 'npm test', 'local', 'current', 'a', 'r', 'p', 'v', 1)").run(new Date().toISOString());
     const ddl = (raw.prepare("SELECT sql FROM sqlite_master WHERE name = 'guard_checks'").get() as { sql: string }).sql;

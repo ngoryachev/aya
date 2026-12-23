@@ -114,6 +114,23 @@ describe('the check log in the console', () => {
     expect((await post('/guard/listed-hosts', { host: 'STATUS.example.com.' })).status).toBe(409);
   });
 
+  it('a command is for review once, by its final row: the model\'s row when there is one', async () => {
+    const { get, db, p, dasha } = await setup();
+    const base = { toolUseId: null, command: '$DEMO_CMD arg', parts: [], decision: 'shadow', mode: 'current', agentId: dasha.id, role: 'developer', projectId: p.id, taskId: null, why: null, parserVersion: 'v', classesVersion: 1, sample: false };
+    const at = (s: number) => new Date(Date.parse('2026-12-21T10:00:00.000Z') + s * 1000).toISOString();
+    // both level 2: counted and listed once, by the model's row
+    db.insert('guard_checks', { ...base, id: 'gc_p1', at: at(1), class: 'unknown', source: 'parser', checkId: null, level: 2 });
+    db.insert('guard_checks', { ...base, id: 'gc_m1', at: at(2), class: 'unknown', source: 'model', checkId: 'gc_p1', level: 2 });
+    // the model tightened to level 1: nothing for review
+    db.insert('guard_checks', { ...base, id: 'gc_p2', at: at(3), class: 'unknown', source: 'parser', checkId: null, level: 2 });
+    db.insert('guard_checks', { ...base, id: 'gc_m2', at: at(4), class: 'repo.delete', source: 'model', checkId: 'gc_p2', level: 1 });
+    // a parser row with no model row stays for review
+    db.insert('guard_checks', { ...base, id: 'gc_p3', at: at(5), class: 'unknown', source: 'parser', checkId: null, level: 2 });
+    const r = (await get(`/guard?project=${p.id}&review=1&limit=100`)).json;
+    expect(r.items.map((x: any) => x.id).sort()).toEqual(['gc_m1', 'gc_p3']);
+    expect(r.flags.review).toBe(2);
+  });
+
   it('a model row is listed with its source but not counted twice', async () => {
     const { get, p, db } = await setup();
     const parser = db.one<any>('guard_checks', "project_id = ? AND class = 'unknown'", p.id);

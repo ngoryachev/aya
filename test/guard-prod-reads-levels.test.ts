@@ -44,7 +44,7 @@ describe('grep recursion on a prod host', () => {
   });
 });
 
-describe('validHost after the URL fix', () => {
+describe('validHost: a host, not a URL', () => {
   it('keeps hosts with a numeric port and bracketed IPv6 with a port', () => {
     expect(validHost('Status.Example.com:8443')).toBe('status.example.com');
     expect(validHost('[2001:db8::1]:443')).toBe('2001:db8::1');
@@ -67,7 +67,7 @@ describe('validHost after the URL fix', () => {
   });
 });
 
-describe('the merge with part 2: levels on the model row', () => {
+describe('levels on the model row', () => {
   const base = { agentId: 'a1', role: 'developer', projectId: 'p1', taskId: null, protectedBranches: ['main'], cwd: '/opt/demo/wc', secrets: ['s3cr3t'], mode: 'table' as const, hosts: HOSTS, branchOf: async () => 'feat' };
 
   it('modelRow takes the level of its own class, not the parser row\'s, and never copies the parser row\'s sample or review marks', async () => {

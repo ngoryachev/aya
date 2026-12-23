@@ -321,6 +321,7 @@ export function consoleApi(team: Team, runtime: Runtime) {
    * The shadow log of the agents' shell commands, newest first, in pages: filtered by class, agent, rows for review
    * (level 2) and rows in the spot check, with counts by class and of the two flags. Last 30 days (the rest is archived).
    */
+  const FINAL_REVIEW = 'level = 2 AND NOT EXISTS (SELECT 1 FROM guard_checks m WHERE m.check_id = guard_checks.id)';
   function guardChecks(q: string | null | undefined, klass?: string, agentId?: string, c?: string, limit?: string, f: { review?: boolean; sample?: boolean } = {}) {
     const projectId = projectIdOf(q);
     const empty = { projectId, items: [], next: null, classes: CLASSES, strictness: STRICTNESS, counts: {} as Record<string, number>, flags: { review: 0, sample: 0 }, agents: [] as { id: string; alias: string }[] };
@@ -329,10 +330,11 @@ export function consoleApi(team: Team, runtime: Runtime) {
     if (klass && !(CLASSES as readonly string[]).includes(klass)) return { ...empty, agents: projectAgents };
     const where = ['project_id = ?']; const params: SqlValue[] = [projectId];
     if (agentId) { where.push('agent_id = ?'); params.push(agentId); }
-    const flagRow = db.query<{ review: number | null; sample: number | null }>(`SELECT SUM(level = 2) review, SUM(sample) sample FROM guard_checks WHERE ${where.join(' AND ')}`, ...params)[0];
+    const flagRow = db.query<{ review: number | null; sample: number | null }>(`SELECT SUM(${FINAL_REVIEW}) review, SUM(sample) sample FROM guard_checks WHERE ${where.join(' AND ')}`, ...params)[0];
     const flags = { review: flagRow?.review ?? 0, sample: flagRow?.sample ?? 0 };
-    // "for review" is level 2: derived from the level, not stored
-    if (f.review) where.push('level = 2');
+    // "for review" is level 2 of the final row of a command (derived from the level, not stored): a parser row that
+    // the model reviewed counts by the model's row, so a command is listed and counted once
+    if (f.review) where.push(FINAL_REVIEW);
     if (f.sample) where.push('sample = 1');
     // a command counts once in the class counts: the model's second opinion on it is a row of its own
     const counts = Object.fromEntries(db.query<{ k: string; n: number }>(`SELECT class k, COUNT(*) n FROM guard_checks WHERE ${where.join(' AND ')} AND source = 'parser' GROUP BY class`, ...params).map((r) => [r.k, r.n]));

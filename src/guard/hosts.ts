@@ -1,3 +1,4 @@
+import net from 'node:net';
 import path from 'node:path';
 import { newId, now } from '../db.js';
 import { OWNER, TeamError, type Team } from '../team.js';
@@ -13,8 +14,6 @@ export interface ProdHostRow { id: string; projectId: string; host: string; fold
 export interface ListedHostRow { id: string; host: string; projectId: string | null; createdAt: string }
 
 const HOSTNAME = /^(?=.{1,253}$)[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?)*$/;
-const IPV4 = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
-const IPV6 = /^[0-9a-f:.]+$/;
 const SERVICE = /^[A-Za-z0-9_.@-]+$/;
 
 /** A host as given by the owner, in its normal form; 400 when it is not a host name, an IPv4 or an IPv6 address. */
@@ -24,7 +23,7 @@ export function validHost(raw: string): string {
   const port = t.startsWith('[') ? t.slice(t.indexOf(']') + 1) : t.split(':').length === 2 ? t.slice(t.indexOf(':')) : '';
   if (/[/\s@?#]/.test(t) || (port && !/^:\d{1,5}$/.test(port))) throw new TeamError(`нужен хост без схемы, пути и пользователя: ${t || '(пусто)'}`);
   const h = normalizeHost(raw);
-  const ok = h.includes(':') ? IPV6.test(h) && h.split(':').length >= 3 : IPV4.test(h) || (HOSTNAME.test(h) && !/^\d+(\.\d+)*$/.test(h));
+  const ok = h.includes(':') ? net.isIPv6(h) : net.isIPv4(h) || (HOSTNAME.test(h) && !/^\d+(\.\d+)*$/.test(h));
   if (!ok) throw new TeamError(`не похоже на хост: ${raw.trim() || '(пусто)'}`);
   return h;
 }

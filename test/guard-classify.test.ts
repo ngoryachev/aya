@@ -280,6 +280,36 @@ describe('classifier: a prod host of the project, by its folders and services', 
     expect(await cls('ssh status.example.com "uptime"')).toBe('ext.read');
   });
 
+  it('files read through a redirect or a file option must lie in the folders too', async () => {
+    for (const cmd of ['cat < /etc/shadow', 'grep x < /root/.env', 'grep -f /etc/shadow /var/log/syslog', 'grep --file=/etc/shadow /var/log/syslog', 'grep --exclude-from=/etc/shadow x /var/log/syslog',
+      'grep -ef /etc/shadow', 'journalctl --file /etc/shadow', 'journalctl --directory=/root/j', 'tail < x.log'])
+      expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('unknown');
+    for (const cmd of ['cat < /var/log/syslog', 'grep x < /srv/orders/app.log', 'grep -f /srv/orders/patterns /var/log/syslog', 'journalctl -u orders-api -n 50', 'journalctl --file /var/log/journal/x.journal', 'cd /srv/orders && tail < app.log'])
+      expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('prod.read');
+    // a remote home is not this machine's: a relative read after `cd` or `cd ~` is nowhere known
+    expect(await cls('ssh 203.0.113.10 "cd && cat app.log"')).toBe('unknown');
+    expect(await cls('ssh 203.0.113.10 "cd ~/orders && cat app.log"')).toBe('unknown');
+    // a non-prod remote is as before
+    expect(await cls('ssh status.example.com "cat < /etc/hostname"')).toBe('ext.read');
+  });
+
+  it('nginx, docker pull and git reads follow the lists on a prod host', async () => {
+    const nginx = staticHosts({ prod: { '203.0.113.10': { folders: ['/srv/orders'], services: ['nginx'] } } });
+    const noNginx = staticHosts({ prod: { '203.0.113.10': { folders: ['/srv/orders'], services: ['orders-api'] } } });
+    expect(await cls('ssh 203.0.113.10 "nginx -s reload"', { hosts: noNginx })).toBe('unknown');
+    expect(await cls('ssh 203.0.113.10 "nginx -s reload"', { hosts: nginx })).toBe('prod.change');
+    expect(await cls('ssh 203.0.113.10 "docker pull example/orders-api:1.4"')).toBe('prod.change');
+    expect(await cls('ssh 203.0.113.10 "docker pull example/billing:1.4"')).toBe('unknown');
+    expect(await cls('ssh 203.0.113.10 "docker pull"')).toBe('unknown');
+    expect(await cls('ssh 203.0.113.10 "cd /srv/orders && git log -n 5"')).toBe('prod.read');
+    expect(await cls('ssh 203.0.113.10 "git -C /srv/orders status"')).toBe('prod.read');
+    for (const cmd of ['git log', 'cd /root && git log', 'git -C /etc/x log', 'git --git-dir=/etc/x log', 'cd /srv/orders && git -C ~/x diff'])
+      expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('unknown');
+    // elsewhere these stay as before
+    expect(await cls('ssh status.example.com "git log"')).toBe('ext.read');
+    expect(await cls('ssh status.example.com "nginx -s reload"')).toBe('ext.send');
+  });
+
   it('without the provider\'s prod lists a prod host has no folders and no services', async () => {
     const bare: HostProvider = { place: (h) => (h === '203.0.113.10' ? 'prod' : null) };
     expect(await cls('ssh 203.0.113.10 "tail /var/log/syslog"', { hosts: bare })).toBe('prod.read');

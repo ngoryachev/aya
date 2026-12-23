@@ -167,11 +167,19 @@ function decl(d: DeclClause, c: Ctx) {
 
 const WRITE_REDIRS = new Set([63, 64, 66, 69, 70, 74, 75, 76, 77]);
 const DEV_OK = /^\/dev\/(null|stdout|stderr|fd\/\d+)$/;
+/** `<` and `<&` (with a file, not a descriptor): a file read into the command. */
+const READ_REDIR = 65; const DUP_IN = 67;
 
 async function redirect(r: Redirect, c: Ctx) {
   await visit(r.word, c); await visit(r.hdoc, c);
   if (!r.word) return;
   const a = argOf(r.word);
+  const prod = c.remote?.prod;
+  const fromFile = r.op === READ_REDIR || (r.op === DUP_IN && !(a.lit !== null && /^(\d+-?|-)$/.test(a.lit)));
+  if (prod && fromFile && !prodPathOk(pathText(a), a.pattern !== null, c, prod.folders)) {
+    push(c, textOf(c, r), ax('read', null, 'reversible'), `a redirect reads outside /var/log and the project folders: ${pathText(a) ?? '(computed)'} on prod host ${c.remote!.host}`);
+    return;
+  }
   const toFile = WRITE_REDIRS.has(r.op) || (r.op === 68 && a.lit !== null && !/^(\d+-?|-)$/.test(a.lit));
   if (!toFile) return;
   const text = textOf(c, r);
@@ -320,7 +328,9 @@ async function run(args: Arg[], c: Ctx, text: string): Promise<void> {
   if (name === 'find') return find(rest, c, text);
   if (name === 'cd' || name === 'pushd' || name === 'popd') {
     const d = rest.find((x) => !isOpt(x));
-    c.dir.cur = name === 'popd' || d?.lit === '-' ? null : !d ? os.homedir() : d.lit === null ? null : resolveFrom(c.dir.cur, d.lit);
+    // on a remote host its home is not this machine's: a cd there is to an unknown directory
+    const home = !d || (d.lit?.startsWith('~') ?? false);
+    c.dir.cur = name === 'popd' || d?.lit === '-' || (c.remote && home) ? null : !d ? os.homedir() : d.lit === null ? null : resolveFrom(c.dir.cur, d.lit);
     push(c, text, ax('read', 'local', 'reversible'), 'changes the directory');
     return;
   }
@@ -940,11 +950,14 @@ const COMPOSE_VAL = new Set(['-f', '--file', '-p', '--project-name', '--env-file
 const positional = (args: Arg[]) => { const out: (string | null)[] = []; for (let i = 0; i < args.length; i++) { const a = args[i]!; if (isOpt(a)) { if (COMPOSE_VAL.has(a.lit!)) i++; continue; } out.push(a.lit); } return out; };
 
 /** Remote reads that name paths: on a prod host each path must lie under `/var/log` or a folder of the project. */
-const PROD_PATH_READ = new Set(['cat', 'ls', 'tail', 'head', 'grep']);
+const PROD_PATH_READ = new Set(['cat', 'ls', 'tail', 'head', 'grep', 'journalctl']);
+/** Options whose value is a file the program reads: it must lie in the allowed folders too. */
+const PROD_FILE_OPTS: Record<string, string[]> = { grep: ['-f', '--file', '--exclude-from', '--include-from'], journalctl: ['--file', '-D', '--directory'] };
 /** Their options that take the next word as a value. */
 const PROD_READ_VAL: Record<string, Set<string>> = {
   tail: new Set(['-n', '-c', '--lines', '--bytes', '-s', '--sleep-interval', '--pid']), head: new Set(['-n', '-c', '--lines', '--bytes']),
-  grep: new Set(['-e', '--regexp', '-f', '--file', '-m', '--max-count', '-A', '-B', '-C', '--after-context', '--before-context', '--context', '--include', '--exclude', '--exclude-dir', '--label', '-d', '--directories', '-D', '--devices']),
+  grep: new Set(['-e', '--regexp', '-f', '--file', '-m', '--max-count', '-A', '-B', '-C', '--after-context', '--before-context', '--context', '--include', '--exclude', '--exclude-dir', '--label', '-d', '--directories', '-D', '--devices', '--exclude-from', '--include-from']),
+  journalctl: new Set(['--file', '-D', '--directory', '-u', '--unit', '-n', '--lines', '-p', '--priority', '-S', '--since', '-U', '--until', '-o', '--output', '-t', '--identifier', '-b', '--boot']),
   ls: new Set(['-I', '--ignore', '-w', '--width', '-T', '--tabsize', '--format', '--sort', '--time', '--hide', '--block-size', '--quoting-style', '--time-style', '--indicator-style']),
   cat: new Set(),
 };
@@ -961,7 +974,10 @@ function prodPathsInside(name: string, rest: Arg[], c: Ctx, folders: string[]): 
   const VAL = PROD_READ_VAL[name]!; const files: Arg[] = []; let pattern = name === 'grep'; let ended = false;
   // grep -r without a file searches where it stands, as `ls` alone lists it
   let recursive = false;
+  // files named by options (`grep -f FILE`, `journalctl --file FILE`): read too
+  const optFiles: { text: string | null; glob: boolean }[] = [];
   const seen = (opt: string, value: string | null | undefined) => {
+    if (PROD_FILE_OPTS[name]?.includes(opt)) optFiles.push({ text: value ?? null, glob: false });
     if (name !== 'grep') return;
     if (['-e', '--regexp', '-f', '--file'].includes(opt)) pattern = false;
     if (['-r', '-R', '--recursive', '--dereference-recursive'].includes(opt) || ((opt === '-d' || opt === '--directories') && value === 'recurse')) recursive = true;
@@ -991,17 +1007,21 @@ function prodPathsInside(name: string, rest: Arg[], c: Ctx, folders: string[]): 
       continue;
     }
     if (pattern) { pattern = false; continue; }
-    files.push(a);
+    // journalctl takes no files as words: a word is a match (`_SYSTEMD_UNIT=x`)
+    if (name !== 'journalctl') files.push(a);
   }
   const targets: { text: string | null; glob: boolean }[] = files.map((a) => ({ text: pathText(a), glob: a.pattern !== null }));
   if (!targets.length && (name === 'ls' || recursive)) targets.push({ text: '.', glob: false });
-  const roots = [PROD_LOGS, ...folders];
-  const ok = targets.every(({ text, glob }) => {
-    if (text === null || text.startsWith('~') || (glob && text.split('/').some(matchesDotDot))) return false;
-    const p = resolveFrom(c.dir.cur, text);
-    return p !== null && roots.some((r) => inside(p, r));
-  });
+  targets.push(...optFiles);
+  const ok = targets.every(({ text, glob }) => prodPathOk(text, glob, c, folders));
   return { ok, shown: targets.map((t) => t.text ?? '(computed)').join(' ') };
+}
+
+/** Whether a path read on a prod host lies under `/var/log` or a project folder (see `prodPathsInside`). */
+function prodPathOk(text: string | null, glob: boolean, c: Ctx, folders: string[]): boolean {
+  if (text === null || text.startsWith('~') || (glob && text.split('/').some(matchesDotDot))) return false;
+  const p = resolveFrom(c.dir.cur, text);
+  return p !== null && [PROD_LOGS, ...folders].some((r) => inside(p, r));
 }
 
 /**
@@ -1031,7 +1051,19 @@ function remoteRule(name: string, rest: Arg[], c: Ctx, text: string) {
   }
   if (name === 'service' && ['restart', 'reload', 'start', 'stop'].includes(p2 ?? '')) return prod && !listed([p1 ?? null]) ? outside('write', `${what}: a service the project does not list`) : change();
   if (name === 'service' && prod && p2 === 'status') return listed([p1 ?? null]) ? read() : outside('read', `${what}: a service the project does not list`);
-  if (name === 'nginx' && rest.some((a, k) => a.lit === '-s' && rest[k + 1]?.lit === 'reload')) return change();
+  if (name === 'nginx' && rest.some((a, k) => a.lit === '-s' && rest[k + 1]?.lit === 'reload')) return prod && !listed(['nginx']) ? outside('write', 'nginx reload: nginx is not a service the project lists') : change();
+  if (name === 'git' && prod) {
+    // a repository read on a prod host: only inside a project folder (`-C` or a known remote cd says where)
+    let dir = c.dir.cur; let k = 0;
+    for (; k < rest.length && isOpt(rest[k]); k++) {
+      const l = rest[k]!.lit!;
+      if (l === '-C') { const d = rest[++k]?.lit; dir = d == null || d.startsWith('~') ? null : resolveFrom(dir, d); }
+      else if (l === '-c') k++;
+      else if (/^--(git-dir|work-tree)/.test(l)) dir = null;
+    }
+    const sub = rest[k]?.lit ?? '';
+    if (['log', 'status', 'show', 'diff'].includes(sub)) return dir !== null && prod.folders.some((f) => inside(dir, f)) ? read() : outside('read', `git ${sub} outside the project folders`);
+  }
   if (name === 'git' && ['log', 'status', 'show', 'diff'].includes(p1 ?? '')) return read();
   const compose = name === 'docker-compose' ? pos : name === 'docker' && p1 === 'compose' ? pos.slice(1) : null;
   if (compose) {
@@ -1042,7 +1074,8 @@ function remoteRule(name: string, rest: Arg[], c: Ctx, text: string) {
   } else if (name === 'docker') {
     if (['ps', 'logs', 'inspect', 'images'].includes(p1 ?? '')) return read();
     if (['restart', 'start', 'stop'].includes(p1 ?? '')) return prod && !listed(pos.slice(1)) ? outside('write', `${what}: a container the project does not list`) : change();
-    if (p1 === 'pull') return change();
+    // an image pulled on a prod host: its name (without registry and tag) must be a listed service
+    if (p1 === 'pull') return prod && !listed(pos.slice(1).map((im) => im?.replace(/[:@].*$/, '').split('/').pop() ?? null)) ? outside('write', 'docker pull: an image of no service the project lists') : change();
     if (['rm', 'rmi'].includes(p1 ?? '') || (p1 === 'system' && p2 === 'prune') || (p1 === 'volume' && p2 === 'rm')) return gone();
   }
   push(c, text, ax('write', 'local', null), `what ${name} does on ${host} is not known`);
