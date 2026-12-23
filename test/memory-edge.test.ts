@@ -235,4 +235,37 @@ describe('memory compression: edge cases', () => {
     const sys = m.team.memory.sectionSystem('project', m.p.id, m.project().memory);
     expect(`${r.status}: ${r.reason ?? ''}`, sys).toMatch(/^rejected: withdrawn_ignored/);
   });
+  it('an entry withdrawn before the owner restored the change made from it does not deadlock the passes when the topic paraphrases it', async () => {
+    const m = memTeam();
+    m.note('Выкладка по пятницам.');
+    // the model writes topics in its own words, as it normally does
+    await goLive(m, 'project', m.p.id, (input) => ({ ...plainAnswer(input), topics: [{ slug: 'notes', title: 'Заметки', summary: 'Разное', place: 'body', text: 'Выкладку делаем по пятницам.' }] }));
+    m.note('Выкладка по вторникам.');
+    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
+      topics: [{ slug: 'notes', text: 'Выкладку делаем по вторникам.' }],
+      changes: [{ kind: 'removed', topic: 'notes', before: 'Выкладку делаем по пятницам.', after: '', reason: 'сменилось', source_ref: `entry:${input.tail[0]!.hash}` }],
+    }) }));
+    expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
+    const before = m.project().memory;
+    const after = before.split('\n').filter((l) => !l.includes('пятницам')).join('\n');
+    m.team.memory.journalEdited('project', m.p.id, before, after);
+    m.db.update('projects', m.p.id, { memory: after });
+    expect(m.team.memory.section('project', m.p.id).withdrawn).toHaveLength(1);
+    await new Promise((r) => setTimeout(r, 5));
+    m.team.memory.restoreChange(m.team.memory.changes('project', m.p.id)[0]!.id);
+    expect(m.team.memory.topics('project', m.p.id)[0]!.text).toContain('Выкладку делаем по пятницам.');
+    const tries: ((input: PassInput) => unknown)[] = [
+      (input) => plainAnswer(input, { topics: [{ slug: 'notes', text: 'Выкладку делаем по вторникам.' }],
+        changes: [{ kind: 'removed', topic: 'notes', before: 'Выкладку делаем по пятницам.', after: '', reason: 'запись снята', source_ref: `withdrawn:${input.withdrawn[0]!.hash}` }] }),
+      (input) => plainAnswer(input),
+    ];
+    const results: string[] = [];
+    for (const t of tries) {
+      m.model.answers.push((input: PassInput) => ({ output: t(input) }));
+      const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
+      results.push(`${r.status}: ${r.reason ?? ''}`);
+      if (r.status === 'live') break;
+    }
+    expect(results.some((x) => x.startsWith('live')), results.join('\n')).toBe(true);
+  });
 });

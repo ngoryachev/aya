@@ -199,6 +199,9 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
     if (!t) return fail('change_topic', c.topic);
     if (!norm(t.text).includes(norm(c.before))) return fail('change_before', `${c.topic}: «${c.before.slice(0, 80)}» нет в тексте темы`);
   }
+  const hops = new Map(input.redirects.map((r) => [r.from, r.to]));
+  /** A slug as it is now, after the merges that moved it. */
+  const follow = (slug: string) => { let x = slug; for (let i = 0; i < 5 && hops.has(x); i++) x = hops.get(x)!; return x; };
   // ---- what the owner put back is not taken away again without a newer refutation
   for (const r of input.restored_changes) {
     if (r.kind === 'merged') {
@@ -210,9 +213,10 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
       if (c.topic !== r.topic) continue;
       const x = norm(c.before); const y = norm(r.before);
       if (!x.includes(y) && !y.includes(x)) continue;
-      // the owner taking the entry out after the restore is his own newer word
+      // taking out the entry the text came from is the owner's own word against it, whenever he did it: a removal
+      // citing a withdrawn entry of this topic always passes (otherwise withdraw, then restore, deadlocks the passes)
       const w = c.source_ref.startsWith('withdrawn:') ? withdrawn.get(c.source_ref.slice(10)) : undefined;
-      if (w?.at && w.at >= r.restored_at) continue;
+      if (w && follow(w.to) === c.topic) continue;
       const h = c.source_ref.startsWith('entry:') ? c.source_ref.slice(6) : null;
       const date = h && tailHashes.has(h) ? tailDate.get(h) : null;
       if (!date || date < r.restored_at.slice(0, 10)) return fail('repeat_restored', `${c.topic}: владелец вернул это ${r.restored_at.slice(0, 10)}, новой записи, которая это опровергает, нет`);
@@ -221,8 +225,7 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
   // ---- withdrawn entries: what came from them goes
   for (const w of input.withdrawn) {
     if (w.to === 'superseded' || w.to === 'rule') continue;
-    let s = w.to; const hops = new Map(input.redirects.map((r) => [r.from, r.to]));
-    for (let i = 0; i < 5 && hops.has(s); i++) s = hops.get(s)!;
+    const s = follow(w.to);
     if (!live.has(s)) continue;
     if (deleted.has(s) || mergedFrom.has(s)) continue;
     // the owner put back, after taking the entry out, the very text that came from it: his later word keeps it.
