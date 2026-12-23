@@ -20,7 +20,9 @@ export interface RunSpec {
   /** What the agent did in its working copy: a shell command or a file it changed. */
   onAction?: (tool: string, what: string) => void;
 }
-export interface RunResult { sessionId: string | null; costUsd: number; turns: number; text: string; error?: string }
+/** Tokens of a turn's main loop as the SDK reports them; a field it did not send is null. */
+export interface TurnUsage { input: number | null; output: number | null; cacheCreation: number | null; cacheRead: number | null }
+export interface RunResult { sessionId: string | null; costUsd: number; turns: number; text: string; error?: string; usage?: TurnUsage }
 /** Runs one turn of an agent. The real one talks to Claude through the Agent SDK; tests use a scripted one. */
 export interface AgentRunner {
   run(spec: RunSpec): Promise<RunResult>;
@@ -144,8 +146,12 @@ export class Runtime {
     // the agent's own servers come with its role's; one of the same name is the agent's
     const own = agent.mcp ?? [];
     const runRole = own.length ? { ...role, mcp: [...role.mcp.filter((m) => !own.some((o) => o.name === m.name)), ...own] } : role;
+    // the system prompt stays the same from turn to turn, so a new session reads it from the prompt cache; what changes
+    // (the digest of the last turns for a session that starts from scratch) goes at the start of the prompt
+    const wake = wakeups.map((w) => this.wakePrompt(w)).join('\n\n---\n\n');
+    const freshPrompt = [this.digest(agent), wake].filter(Boolean).join('\n\n---\n\n');
     const spec: RunSpec = {
-      agent, role: runRole, project, systemPrompt: this.systemPrompt(agent, role, project, !resume), prompt: wakeups.map((w) => this.wakePrompt(w)).join('\n\n---\n\n'),
+      agent, role: runRole, project, systemPrompt: this.systemPrompt(agent, role, project), prompt: resume ? wake : freshPrompt,
       resume, tools: toolsFor(role.name, role.tools), ctx: { team, agent }, cwd: workspace?.path ?? (project.repoPath && fs.existsSync(project.repoPath) ? project.repoPath : process.cwd()),
       model: agent.model ?? role.model ?? this.opts.defaultModel ?? null, signal: abort.signal, wakeups, workspace,
       onAction: (tool, what) => team.emit({ type: 'agent.action', projectId: project.id, actor: { kind: 'agent', id: agent.id }, summary: `${agent.alias} ${tool === 'Bash' ? '$' : `${tool}:`} ${what.replace(/\s+/g, ' ').slice(0, 300)}`, payload: { runId: run.id, tool, what: what.slice(0, 4000) } }),
@@ -154,14 +160,15 @@ export class Runtime {
     try {
       result = await this.runner.run(spec);
       // a session that can no longer be resumed: start a fresh one once
-      if (result.error && spec.resume && !abort.signal.aborted) result = await this.runner.run({ ...spec, resume: null });
+      if (result.error && spec.resume && !abort.signal.aborted) result = await this.runner.run({ ...spec, resume: null, prompt: freshPrompt });
     } catch (e) { result = { sessionId: null, costUsd: 0, turns: 0, text: '', error: e instanceof Error ? e.message : String(e) }; }
 
     const aborted = abort.signal.aborted;
     this.running.delete(agent.id);
     const fresh = team.db.get<Agent>('agents', agent.id);
     team.db.update('agents', agent.id, { status: fresh?.status === 'paused' ? 'paused' : 'idle', sessionId: result.sessionId ?? agent.sessionId });
-    team.db.update('agent_runs', run.id, { status: aborted ? 'aborted' : result.error ? 'failed' : 'done', sessionId: result.sessionId, costUsd: result.costUsd, turns: result.turns, summary: result.text.slice(0, 30_000), error: result.error ?? null, endedAt: now() });
+    team.db.update('agent_runs', run.id, { status: aborted ? 'aborted' : result.error ? 'failed' : 'done', sessionId: result.sessionId, costUsd: result.costUsd, turns: result.turns, summary: result.text.slice(0, 30_000), error: result.error ?? null, endedAt: now(),
+      inputTokens: result.usage?.input ?? null, outputTokens: result.usage?.output ?? null, cacheCreationTokens: result.usage?.cacheCreation ?? null, cacheReadTokens: result.usage?.cacheRead ?? null });
     // counted by the order of events, not by the clock: two turns may start within one millisecond
     // a scheduled check that did something (told someone, wrote something down, asked, created) found something: its schedule speeds up
     if (!aborted && !result.error) {
@@ -181,7 +188,7 @@ export class Runtime {
   /**
    * A session that keeps growing costs more with every turn, and after a pause its cache is cold anyway. The lasting
    * state lives in the team's tools and in memory, so an agent continues a session only while it is recent and short;
-   * otherwise it starts a new one and gets a digest of its last turns instead.
+   * otherwise it starts a new one and gets a digest of its last turns at the start of its prompt instead.
    */
   /** When this runtime came up; replaced in tests. */
   bootAt = Date.now();
@@ -197,7 +204,13 @@ export class Runtime {
   }
 
   // ------------------------------------------------------------------ prompts
-  systemPrompt(agent: Agent, role: Role, project: Project, withDigest = false): string {
+  /**
+   * What the agent knows of itself, its team and its project. It must stay byte for byte the same from turn to turn
+   * while the stored config and memory do not change: a new session then reads it from the prompt cache instead of
+   * writing it again. Nothing volatile goes here (time, counters, "now", the last turns), and every list in it keeps a
+   * fixed order (stored arrays, ordered queries); what changes per turn goes into the prompt.
+   */
+  systemPrompt(agent: Agent, role: Role, project: Project): string {
     const { team } = this;
     const rolePrompt = rolePromptText(role); const repos = team.repos(project);
     const boss = agent.reportsTo ? team.agent(agent.reportsTo).alias : 'владельцу';
@@ -220,12 +233,11 @@ export class Runtime {
       project.memory ? `# Память проекта\n\n${project.memory}` : '',
       agent.mcp?.length ? `# Твои внешние инструменты\n\nКроме инструментов роли, тебе лично подключены:\n${agent.mcp.map((m) => `- ${m.name}: ${m.tools.join(', ')}`).join('\n')}\nДругим агентам команды они не доступны: что нужно им, передавай сам.` : '',
       agent.memory ? `# Твоя память\n\n${agent.memory}` : '',
-      withDigest ? this.digest(agent) : '',
     ].filter(Boolean).join('\n\n');
   }
 
-  /** What the agent did in its last turns, for a session that starts from scratch. */
-  private digest(agent: Agent): string {
+  /** What the agent did in its last turns, for a session that starts from scratch: the start of its prompt. */
+  digest(agent: Agent): string {
     const runs = this.team.db.all<AgentRun>('agent_runs', "agent_id = ? AND status = 'done' AND summary != '' ORDER BY started_at DESC LIMIT 5", agent.id).reverse();
     if (!runs.length) return '';
     return `# Твои последние ходы\n\nЭто новая сессия: подробностей прошлых ходов у тебя нет, только эти итоги. Актуальное состояние смотри инструментами.\n\n${runs.map((r) => `- ${r.startedAt.slice(11, 16)}: ${r.summary.replace(/\s+/g, ' ').slice(0, 500)}`).join('\n')}`;
