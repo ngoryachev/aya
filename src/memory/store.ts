@@ -242,7 +242,8 @@ export class MemoryStore {
       for (const r of this.rules(scope, id, ['proposed'])) if (!r.replaces) this.db.update('memory_rules', r.id, { status: 'approved', decidedAt: now() });
     });
     this.ownerEvent(scope, id, 'memory.reviewed', `Владелец просмотрел правила памяти: ${this.name(scope, id)}`, { versionId: v.id });
-    if (this.compressor && this.compressor.nowMs() - Date.parse(v.createdAt) >= REVIEW_FRESH_MS) {
+    // no fresh pass during a quota pause or in mode full: the proposal goes live as it is, the entries since are the tail
+    if (this.compressor && !this.compressor.paused() && this.compressor.nowMs() - Date.parse(v.createdAt) >= REVIEW_FRESH_MS) {
       const out = await this.compressor.run(scope, id, { base: v, trigger: 'review' }).catch(() => null);
       if (out?.status === 'live' && out.versionId) return { versionId: out.versionId, fresh: true };
     }

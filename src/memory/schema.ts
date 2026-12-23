@@ -49,7 +49,8 @@ export interface PassInput {
   topics: { slug: string; title: string; summary: string; place: 'body' | 'index'; pin: 'body' | 'index' | null; text: string; disputed: MemoryDispute | null }[];
   redirects: { from: string; to: string }[];
   tail: { hash: string; date: string | null; text: string }[];
-  withdrawn: { hash: string; text: string; to: string }[];
+  /** `at`: when the owner took the entry out. */
+  withdrawn: { hash: string; text: string; to: string; at?: string }[];
   rules_approved: { id: string; text: string }[];
   /** Rules the owner took away: not to be proposed again. */
   rules_removed: string[];
@@ -67,6 +68,8 @@ export interface ValidateCtx {
   journalHashes: Set<string>;
   /** Texts of the section's approved and proposed rules, normalized. */
   ruleTexts: Set<string>;
+  /** Texts of the rules the owner took away, normalized: one proposed again is not a rule. */
+  removedRuleTexts?: Set<string>;
   now: string;
 }
 
@@ -155,24 +158,30 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
     if (out.get(s)!.place !== cur.pin) return fail('pin', `${s} закреплена владельцем: место ${cur.pin}`);
   }
   for (const m of a.merges) if (live.get(m.to)?.pin) return fail('pin', `${m.to} закреплена владельцем: в неё нельзя сливать`);
+  // ---- rules: a text equal to a rule there is is dropped silently; one the owner took away is no rule at all
+  const rulesNew: Accepted['rulesNew'] = []; const seenRules = new Set(ctx.ruleTexts);
+  const removedRules = ctx.removedRuleTexts ?? new Set<string>();
+  /** Entries whose rule exists after the pass: new, or the same as one there is. */
+  const ruleHashes = new Set<string>();
+  for (const r of a.rules_new) {
+    if (!tailHashes.has(r.source_hash)) return fail('rules', `правило не из новых записей: ${r.text.slice(0, 80)}`);
+    if (removedRules.has(norm(r.text)) && !seenRules.has(norm(r.text))) continue;
+    ruleHashes.add(r.source_hash);
+    if (seenRules.has(norm(r.text))) continue;
+    seenRules.add(norm(r.text)); rulesNew.push({ text: r.text, sourceHash: r.source_hash });
+  }
   // ---- consumed: exactly the input tail
   const consumed: Record<string, string> = {};
-  const ruleHashes = new Set(a.rules_new.map((r) => r.source_hash));
   for (const c of a.consumed) {
     if (!tailHashes.has(c.hash)) return fail('unknown_hash', c.hash);
     if (c.hash in consumed) return fail('duplicate_hash', c.hash);
-    if (c.to === 'rule' ? !ruleHashes.has(c.hash) : c.to !== 'superseded' && !out.has(c.to)) return fail('consumed_target', `${c.hash.slice(0, 12)} → ${c.to}`);
+    // an entry whose rule the owner took away would be in no rule, no topic and no tail: it would vanish
+    if (c.to === 'rule' && !ruleHashes.has(c.hash)) return fail('consumed_target', `${c.hash.slice(0, 12)} → rule: ${a.rules_new.some((r) => r.source_hash === c.hash) ? 'такое правило владелец снял, запись должна попасть в тему' : 'правила из этой записи нет'}`);
+    if (c.to !== 'rule' && c.to !== 'superseded' && !out.has(c.to)) return fail('consumed_target', `${c.hash.slice(0, 12)} → ${c.to}`);
     consumed[c.hash] = c.to;
   }
   const missing = input.tail.filter((t) => !(t.hash in consumed));
   if (missing.length) return fail('tail_unaccounted', `${missing.length} записей не учтены, например: ${missing[0]!.text.slice(0, 120)}`);
-  // ---- rules
-  const rulesNew: Accepted['rulesNew'] = []; const seenRules = new Set(ctx.ruleTexts);
-  for (const r of a.rules_new) {
-    if (!tailHashes.has(r.source_hash)) return fail('rules', `правило не из новых записей: ${r.text.slice(0, 80)}`);
-    if (seenRules.has(norm(r.text))) continue;
-    seenRules.add(norm(r.text)); rulesNew.push({ text: r.text, sourceHash: r.source_hash });
-  }
   const approved = new Set(input.rules_approved.map((r) => r.id));
   for (const rc of a.rule_conflicts) if (!approved.has(rc.rule_id)) return fail('rules', `нет такого утверждённого правила: ${rc.rule_id}`);
   // ---- where each change comes from
@@ -201,6 +210,9 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
       if (c.topic !== r.topic) continue;
       const x = norm(c.before); const y = norm(r.before);
       if (!x.includes(y) && !y.includes(x)) continue;
+      // the owner taking the entry out after the restore is his own newer word
+      const w = c.source_ref.startsWith('withdrawn:') ? withdrawn.get(c.source_ref.slice(10)) : undefined;
+      if (w?.at && w.at >= r.restored_at) continue;
       const h = c.source_ref.startsWith('entry:') ? c.source_ref.slice(6) : null;
       const date = h && tailHashes.has(h) ? tailDate.get(h) : null;
       if (!date || date < r.restored_at.slice(0, 10)) return fail('repeat_restored', `${c.topic}: владелец вернул это ${r.restored_at.slice(0, 10)}, новой записи, которая это опровергает, нет`);

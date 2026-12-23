@@ -1,0 +1,115 @@
+import { describe, expect, it } from 'vitest';
+import { REVIEW_FRESH_MS } from '../src/memory/store.js';
+import type { PassInput } from '../src/memory/schema.js';
+import { callTool, toolsFor } from '../src/tools.js';
+import { plainAnswer } from './fakes.js';
+import { goLive, memTeam, NONE } from './memory-fixture.js';
+
+// Edge cases of compressed memory found in the test phase. Every record here is invented.
+
+describe('memory compression: edge cases', () => {
+  it('an entry the owner withdraws after restoring a change made from it can still be taken out by the next pass', async () => {
+    const m = memTeam();
+    m.note('Выкладка по пятницам.');
+    await goLive(m);
+    m.note('Выкладка по вторникам.');
+    // the pass removes the old fact because of the newer entry
+    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
+      topics: [{ slug: 'notes', text: 'Выкладка по вторникам.' }],
+      changes: [{ kind: 'removed', topic: 'notes', before: 'Выкладка по пятницам.', after: '', reason: 'сменилось', source_ref: `entry:${input.tail[0]!.hash}` }],
+    }) }));
+    expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
+    // the owner puts the old fact back ...
+    m.team.memory.restoreChange(m.team.memory.changes('project', m.p.id)[0]!.id);
+    expect(m.team.memory.topics('project', m.p.id)[0]!.text).toContain('Выкладка по пятницам.');
+    // ... and later takes the entry it came from out of the journal
+    const before = m.project().memory;
+    const after = before.split('\n').filter((l) => !l.includes('пятницам')).join('\n');
+    m.team.memory.journalEdited('project', m.p.id, before, after);
+    m.db.update('projects', m.p.id, { memory: after });
+    expect(m.team.memory.section('project', m.p.id).withdrawn).toHaveLength(1);
+
+    // the pass does exactly what withdrawn_ignored asks for: removes the text with source_ref withdrawn:<hash>
+    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
+      topics: [{ slug: 'notes', text: 'Выкладка по вторникам.' }],
+      changes: [{ kind: 'removed', topic: 'notes', before: 'Выкладка по пятницам.', after: '', reason: 'запись снята владельцем', source_ref: `withdrawn:${input.withdrawn[0]!.hash}` }],
+    }) }));
+    const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
+    // a withdrawal by the owner after the restore is the owner's own newer word: it must not be blocked by repeat_restored,
+    // otherwise no answer passes (without the change: withdrawn_ignored; with it: repeat_restored)
+    expect(r.reason ?? '').not.toMatch(/^repeat_restored/);
+    expect(r.status).toBe('live');
+  });
+
+  it('a rule the owner removed and the model proposes again does not make its entry vanish from memory', async () => {
+    const m = memTeam();
+    m.note('Владелец: релизы по средам.');
+    await goLive(m, 'project', m.p.id, (input) => ({
+      topics: [{ slug: 'notes', title: 'Заметки', summary: 's', place: 'body', text: '—' }],
+      consumed: [{ hash: input.tail[0]!.hash, to: 'rule' }], ...NONE,
+      rules_new: [{ text: 'Релизы по средам.', source_hash: input.tail[0]!.hash }],
+    }));
+    const rule = m.team.memory.rules('project', m.p.id, ['approved'])[0]!;
+    m.team.memory.removeRule(rule.id);
+    // the entry is back in the tail: the agents see it in a new session
+    expect(m.team.memory.tail('project', m.p.id).map((e) => e.hash)).toEqual([rule.sourceHash]);
+    // the model turns it into the same rule again
+    m.model.answers.push((input: PassInput) => ({ output: {
+      topics: [{ slug: 'notes' }], consumed: [{ hash: input.tail[0]!.hash, to: 'rule' }], ...NONE,
+      rules_new: [{ text: 'Релизы по средам.', source_hash: input.tail[0]!.hash }],
+    } }));
+    const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
+    const sys = m.team.memory.sectionSystem('project', m.p.id, m.project().memory);
+    const tail = m.team.memory.tail('project', m.p.id).map((e) => e.text).join('\n');
+    // either the pass is rejected, or the fact is still somewhere an agent sees it (rules, topics or the tail)
+    if (r.status === 'live') expect(`${sys}\n${tail}`).toContain('средам');
+    else expect(r.status).toBe('rejected');
+  });
+
+  it('the pass a review starts for an old proposal honours the quota pause', async () => {
+    const m = memTeam();
+    m.note('Первая запись.');
+    m.model.answers.push((input) => ({ output: plainAnswer(input) }));
+    await m.comp.run('project', m.p.id, { trigger: 'now' });
+    m.tick(REVIEW_FRESH_MS + 60_000);
+    m.note('Запись после предложения.');
+    m.db.setSetting('quota.hold', JSON.stringify({ at: new Date().toISOString(), used: 99, window: '5h', resetsAt: null, paused: [] }));
+    m.model.fallback = (input) => ({ output: plainAnswer(input) });
+    await m.team.memory.review('project', m.p.id);
+    expect(m.model.calls).toHaveLength(1);   // no model call during a quota pause
+  });
+
+  it('memory_search does not fail on a query of punctuation only, or with FTS5 operators in it', async () => {
+    const m = memTeam();
+    m.note('Выкладка по пятницам, делает Вера.');
+    await goLive(m);
+    const a = m.team.agent(m.dev.id);
+    const tool = toolsFor(m.team.role(a.roleId).name, []).find((t) => t.name === 'memory_search')!;
+    for (const query of ['?', '—', '"', 'NEAR(Вера', 'Вера* OR', '( ) :', 'выкладка -вера']) {
+      const out = await callTool(tool, { team: m.team, agent: a }, { query });
+      expect(out.text, query).not.toMatch(/error|ошибк/i);
+    }
+    expect((await callTool(tool, { team: m.team, agent: a }, { query: 'Вера' })).text).toContain('Вера');
+  });
+
+  it('the tail of both sections goes into a new session, under one heading, project first', async () => {
+    const m = memTeam();
+    m.note('Запись проекта.');
+    m.note('Запись агента.', null, 'agent');
+    await goLive(m, 'project');
+    await goLive(m, 'agent');
+    m.note('Новая запись проекта.');
+    m.note('Новая запись агента.', null, 'agent');
+    const block = m.team.memory.tailBlock(m.team.agent(m.dev.id), m.project());
+    expect(block.startsWith('# Новые записи памяти с последнего сжатия\n\n## Память проекта\n\n')).toBe(true);
+    expect(block.indexOf('Новая запись проекта.')).toBeLessThan(block.indexOf('## Твоя память'));
+    expect(block).toContain('Новая запись агента.');
+    expect(block).not.toContain('Запись проекта.\n');   // consumed entries are not repeated
+    // the system prompt of a compressed section does not carry the tail
+    expect(m.team.memory.sectionSystem('project', m.p.id, m.project().memory)).not.toContain('Новая запись проекта.');
+    // in mode full there is no tail block and the journal is in the system prompt whole
+    m.db.setSetting('memory.mode', 'full');
+    expect(m.team.memory.tailBlock(m.team.agent(m.dev.id), m.project())).toBe('');
+    expect(m.team.memory.sectionSystem('project', m.p.id, m.project().memory)).toBe(`# Память проекта\n\n${m.project().memory}`);
+  });
+});

@@ -86,11 +86,17 @@ export class MemoryCompressor {
     return null;
   }
 
+  /** No pass at all now: mode full, or the quota pause. */
+  paused(): string | null {
+    if (this.store.settings().mode === 'full') return 'режим full: память показывается целиком, сжатие выключено';
+    if (this.db.setting('quota.hold')) return 'пауза по квоте Claude';
+    return null;
+  }
+
   /** Why a pass cannot run now; null: it can. `now`: the owner's «compress now», which waits for nothing. */
   blocked(scope: MemoryScope, id: string, o: { now?: boolean } = {}): string | null {
-    const s = this.store.settings();
-    if (s.mode === 'full') return 'режим full: память показывается целиком, сжатие выключено';
-    if (this.db.setting('quota.hold')) return 'пауза по квоте Claude';
+    const paused = this.paused();
+    if (paused) return paused;
     if (this.running) return this.running === `${scope}:${id}` ? 'сжатие этого раздела уже идёт' : 'идёт сжатие другого раздела';
     if (this.store.awaitingReview(scope, id)) return 'ждёт просмотра правил владельцем';
     const sec = this.store.section(scope, id);
@@ -181,7 +187,7 @@ export class MemoryCompressor {
       topics: live.map((t) => ({ slug: t.slug, title: t.title, summary: t.summary, place: t.place, pin: t.pin, text: t.text, disputed: t.disputed })),
       redirects: topics.filter((t) => t.redirectTo).map((t) => ({ from: t.slug, to: t.redirectTo! })),
       tail: tail.map((e) => ({ hash: e.hash, date: e.date, text: e.text })),
-      withdrawn: sec.withdrawn.map((w) => ({ hash: w.hash, text: w.text, to: w.to })),
+      withdrawn: sec.withdrawn.map((w) => ({ hash: w.hash, text: w.text, to: w.to, at: w.at })),
       rules_approved: this.store.rules(scope, id, ['approved']).map((r) => ({ id: r.id, text: r.text })),
       rules_removed: this.store.rules(scope, id, ['removed']).slice(-50).map((r) => r.text),
       dispute_answers: live.filter((t) => t.disputed?.answer).map((t) => ({ topic: t.slug, choice: t.disputed!.answer!.choice, note: t.disputed!.answer!.note })),
@@ -218,8 +224,10 @@ export class MemoryCompressor {
     if (room < MIN_PASS_USD) { this.tellBudget(); return { status: 'budget', reason: 'лимит расхода', costUsd: 0 }; }
     store.updateSection(scope, id, { attemptedAt: this.iso() });
     const model = s.compressModel || this.opts.defaultModel || null;
-    const ruleTexts = new Set(store.rules(scope, id, ['proposed', 'approved', 'removed']).map((r) => r.text.replace(/\s+/g, ' ').trim().toLowerCase()));
-    const ctx = () => ({ input, current: base?.snapshot.topics ?? [], journalHashes: new Set(entries(store.journal(scope, id)).map((e) => e.hash)), ruleTexts, now: this.iso() });
+    const norm = (t: string) => t.replace(/\s+/g, ' ').trim().toLowerCase();
+    const ruleTexts = new Set(store.rules(scope, id, ['proposed', 'approved']).map((r) => norm(r.text)));
+    const removedRuleTexts = new Set(store.rules(scope, id, ['removed']).map((r) => norm(r.text)));
+    const ctx = () => ({ input, current: base?.snapshot.topics ?? [], journalHashes: new Set(entries(store.journal(scope, id)).map((e) => e.hash)), ruleTexts, removedRuleTexts, now: this.iso() });
     const system = this.system();
     let cost = 0; const notes: string[] = [];
 
