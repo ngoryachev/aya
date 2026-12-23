@@ -119,6 +119,7 @@ export const DEPS = {
   world: ['messages', 'decisions', 'tracker_issues', 'personas'],
   packages: ['packages', 'tasks'],
   schedules: ['schedules', 'agents', 'watch_state'],
+  guard: ['guard_checks', 'agents', 'roles'],
 } as const satisfies Record<string, readonly string[]>;
 
 /** What was answered to an action, kept so that the same request sent again is answered the same way and not done twice. */

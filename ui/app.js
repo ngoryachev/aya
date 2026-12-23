@@ -125,7 +125,7 @@ function EntityCard({ k, entity, item, gone, drop, cls, render: draw }) {
 }
 
 // ------------------------------------------------------------------ the shell
-const PAGES = [['overview', 'Обзор'], ['inbox', 'Поручения'], ['decisions', 'Решения'], ['messages', 'Сообщения'], ['tasks', 'Задачи'], ['team', 'Команда'], ['style', 'Стиль общения'], ['autonomy', 'Автономия'], ['knowledge', 'Знания'], ['feed', 'Лента'], ['world', 'Внешний мир']];
+const PAGES = [['overview', 'Обзор'], ['inbox', 'Поручения'], ['decisions', 'Решения'], ['messages', 'Сообщения'], ['tasks', 'Задачи'], ['team', 'Команда'], ['style', 'Стиль общения'], ['autonomy', 'Автономия'], ['knowledge', 'Знания'], ['feed', 'Лента'], ['guard', 'Журнал команд'], ['world', 'Внешний мир']];
 // a page may name what it shows: #goal/<id>, #decision/<id>, #task/<id>, #thread/<id>
 const parseRoute = () => { const [page, ...rest] = (location.hash.slice(1) || 'overview').split('/'); return [page || 'overview', rest.join('/') || null]; };
 
@@ -1008,7 +1008,40 @@ function SimReply({ m }) {
     <div class="row" style="margin-top:8px"><${Act} cls="primary" path="/sim/reply" body=${() => ({ messageId: m.id, text: t.value })} ok="Ответ доставлен" then=${() => t.reset('')}>Ответить<//></div>`;
 }
 
-const VIEWS = { overview: Overview, inbox: Inbox, decisions: Decisions, messages: Messages, tasks: Tasks, team: Team, style: Style, autonomy: Autonomy, knowledge: Knowledge, feed: Feed, world: World, goal: GoalPage, decision: DecisionPage, task: TaskPage, thread: ThreadPage };
+// ------------------------------------------------------------------ the guard's check log
+const AXES = [['action', 'Действие'], ['place', 'Место'], ['reversibility', 'Обратимость'], ['scope', 'Охват']];
+function GuardLog() {
+  const [klass, setKlass] = useState(''); const [agentF, setAgentF] = useState('');
+  const url = pq('/guard', [klass && `class=${encodeURIComponent(klass)}`, agentF && `agent=${encodeURIComponent(agentF)}`].filter(Boolean).join('&'));
+  // the log grows with every command of an agent: read again now and then (an unchanged log answers 304)
+  const q = useQuery(url, { kinds: ['project'], match: inProject(P) });
+  const [older, setOlder] = useState({ items: [], next: undefined });
+  // once older pages are open the first page holds still: a refresh would push rows into the gap between them
+  useEffect(() => { if (older.items.length) return undefined; const t = setInterval(() => q.reload(), 10_000); return () => clearInterval(t); }, [url, older.items.length > 0]);
+  useEffect(() => setOlder({ items: [], next: undefined }), [url]);
+  const D = q.data;
+  if (!D) return html`<h1>Журнал команд</h1><${Loading} />`;
+  const order = D.strictness ?? D.classes;
+  const tone = (k) => { const i = order.indexOf(k); return i <= order.indexOf('repo.write') ? 'ok' : i <= order.indexOf('repo.write.bulk') ? 'warn' : 'bad'; };
+  const total = Object.values(D.counts).reduce((a, b) => a + b, 0);
+  const seen = new Set(D.items.map((x) => x.id));
+  const rows = [...D.items, ...older.items.filter((x) => !seen.has(x.id))];
+  const next = older.next === undefined ? D.next : older.next;
+  const more = async () => { const r = await get(`${url}&cursor=${encodeURIComponent(next)}`); setOlder((o) => ({ items: [...o.items, ...r.items], next: r.next })); };
+  return html`<h1>Журнал команд</h1>
+    <p class="muted">Теневой режим: команды агентов в рабочих копиях классифицируются и записываются, ничего не блокируется. Секреты замаскированы до записи. Здесь последние 30 дней.</p>
+    <div class="row">${[['', `Все (${total})`], ...order.filter((k) => D.counts[k]).map((k) => [k, `${k} (${D.counts[k]})`])].map(([k, label]) => html`<button key=${k} class=${k === klass ? 'primary' : ''} onClick=${() => setKlass(k)}>${label}</button>`)}
+      <span class="grow"></span><select value=${agentF} onChange=${(e) => setAgentF(e.currentTarget.value)}><option value="">все агенты</option>${D.agents.map((a) => html`<option key=${a.id} value=${a.id}>${a.alias}</option>`)}</select></div>
+    ${rows.length ? rows.map((r) => html`<details key=${r.id} class="card guard-row"><summary>
+        <div class="row"><span class="muted small">${date(r.at)}</span><b>${r.agent}</b><span class="muted small">${r.role}</span><${Chip} cls=${tone(r.class)}>${r.class}<//></div>
+        <code class="cmd">${r.command}</code>${r.why ? html`<div class="small muted">${r.why}</div>` : null}</summary>
+      <div class="scroll"><table class="small"><tbody><tr><th>Часть</th>${AXES.map(([, t]) => html`<th key=${t}>${t}</th>`)}<th>Класс</th><th>Причина</th></tr>
+        ${r.parts.map((p, i) => html`<tr key=${i}><td><code class="cmd">${p.text}</code></td>${AXES.map(([k]) => html`<td key=${k}>${p.axes[k] ?? '—'}</td>`)}<td><${Chip} cls=${tone(p.class)}>${p.class}<//></td><td>${p.why}</td></tr>`)}</tbody></table></div></details>`)
+      : html`<${Empty}>${klass || agentF ? 'По этому отбору команд нет.' : 'Команд пока не было: журнал пишется, когда агент работает в рабочей копии.'}<//>`}
+    ${next ? html`<button class="more" onClick=${more}>Показать ещё</button>` : null}`;
+}
+
+const VIEWS = { overview: Overview, inbox: Inbox, decisions: Decisions, messages: Messages, tasks: Tasks, team: Team, style: Style, autonomy: Autonomy, knowledge: Knowledge, feed: Feed, guard: GuardLog, world: World, goal: GoalPage, decision: DecisionPage, task: TaskPage, thread: ThreadPage };
 
 connect();
 render(html`<${App} />`, document.getElementById('root'));

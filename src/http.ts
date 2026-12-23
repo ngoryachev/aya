@@ -205,6 +205,7 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
   app.get('/api/knowledge', read(DEPS.knowledge, () => api.knowledge()));
   app.get('/api/world', read(DEPS.world, (c) => api.world(q(c, 'project'))));
   app.get('/api/packages', read(DEPS.packages, (c) => api.packages(q(c, 'project'))));
+  app.get('/api/guard', read(DEPS.guard, (c) => api.guardChecks(q(c, 'project'), q(c, 'class'), q(c, 'agent'), q(c, 'cursor'), q(c, 'limit'))));
 
   // ------------------------------------------------------------------ everything the UI shows, in one read
   const pins = (): string[] => { try { return JSON.parse(db.setting('assignments.pinned') ?? '[]') as string[]; } catch { return []; } };

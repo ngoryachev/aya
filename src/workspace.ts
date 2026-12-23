@@ -37,8 +37,13 @@ export const CREDENTIAL_HELPER = '!f() { test "$1" = get || exit 0; h=; while re
 export const BITBUCKET_KEYS = ['BITBUCKET_EMAIL', 'BITBUCKET_API_TOKEN'] as const;
 export const onBitbucket = (origin: string) => /^(https:\/\/([^@/]+@)?|ssh:\/\/git@|git@)bitbucket\.org[/:]/.test(origin);
 
+/** Branches a push to which is a deploy: the usual main ones and the base branch of every repository of the project. */
+export function protectedBranches(...baseBranches: (string | null | undefined)[]): string[] {
+  return [...new Set(['main', 'master', 'develop', ...baseBranches.filter((b): b is string => !!b)])];
+}
+
 export function denyList(...baseBranches: (string | null)[]): string[] {
-  const guarded = [...new Set(['main', 'master', 'develop', ...baseBranches.filter((b): b is string => !!b)])];
+  const guarded = protectedBranches(...baseBranches);
   return [
     'Bash(sudo *)', 'Bash(git push --force*)', 'Bash(git push -f*)', 'Bash(git push * --force*)', 'Bash(git push * -f*)', 'Bash(git push * --delete*)', 'Bash(git push * :*)',
     'Bash(gh pr merge*)', 'Bash(gh repo delete*)', 'Bash(gh api * -X DELETE*)',

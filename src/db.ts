@@ -283,6 +283,27 @@ const MIGRATIONS: string[] = [
     polls INTEGER NOT NULL DEFAULT 0, quiet INTEGER NOT NULL DEFAULT 0,
     error TEXT, error_since TEXT, errors INTEGER NOT NULL DEFAULT 0);
   `,
+  // every shell command of an agent with a working copy, classified by the guard's shadow; masked before the write.
+  // parts: JSON [{text, axes {action, place, reversibility, scope}, class, why}]; source 'parser' | 'model';
+  // decision 'shadow' for now; mode: the `guard` setting at the time; why: the reason of the class, or the error.
+  // No CHECK constraints: SQLite cannot change them when later decisions and sources come, the code checks the values
+  `
+  CREATE TABLE guard_checks (
+    id TEXT PRIMARY KEY,
+    at TEXT NOT NULL,
+    tool_use_id TEXT,
+    command TEXT NOT NULL,
+    class TEXT NOT NULL,
+    parts TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL DEFAULT 'parser',
+    decision TEXT NOT NULL DEFAULT 'shadow',
+    mode TEXT NOT NULL,
+    agent_id TEXT NOT NULL, role TEXT NOT NULL, project_id TEXT NOT NULL, task_id TEXT,
+    why TEXT,
+    parser_version TEXT NOT NULL, classes_version INTEGER NOT NULL);
+  CREATE INDEX guard_checks_at ON guard_checks(at);
+  CREATE INDEX guard_checks_class ON guard_checks(class, at);
+  `,
 ];
 /** The migration that moved read results out of `messages`: the database is copied aside before it runs. */
 const CONSOLE_MIGRATION = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE read_bodies')) + 1;
@@ -296,6 +317,7 @@ const JSON_COLS: Record<string, string[]> = {
   decisions: ['options', 'proposed_decider', 'decider', 'reinforcement'],
   messages: ['violations', 'action', 'attachment'], checkpoints: ['payload', 'allowed', 'response'],
   packages: ['task_ids'], wakeups: ['payload'], tracker_issues: ['comments'], events: ['payload'], schedules: ['days', 'sources'], goals: ['layout'], watch_state: ['state'],
+  guard_checks: ['parts'],
 };
 const BOOL_COLS: Record<string, string[]> = {
   personas: ['substitute_on', 'is_owner', 'handoff'], projects: ['isolated', 'watch_owner_slack'], tasks: ['taken_over', 'stale_base', 'merged'],
@@ -406,7 +428,7 @@ export class Db {
   }
 
   /** Tables whose old rows are moved to the archive: the same columns, the same keys. */
-  static readonly ARCHIVED = ['events', 'agent_runs', 'wakeups', 'read_bodies'] as const;
+  static readonly ARCHIVED = ['events', 'agent_runs', 'wakeups', 'read_bodies', 'guard_checks'] as const;
   private attachArchive(file: string) {
     if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
     this.raw.prepare("ATTACH DATABASE ? AS archive").run(file);
@@ -420,6 +442,7 @@ export class Db {
     }
     this.raw.exec('CREATE INDEX IF NOT EXISTS archive.idx_events_project ON events(project_id, id)');
     this.raw.exec('CREATE INDEX IF NOT EXISTS archive.idx_runs_agent ON agent_runs(agent_id, started_at)');
+    this.raw.exec('CREATE INDEX IF NOT EXISTS archive.idx_guard_at ON guard_checks(at)');
   }
 
   /** The columns of a table, in order. */

@@ -9,6 +9,8 @@ import { createHttpApp, ensureToken } from '../src/http.js';
 import { createPersona, createProject } from '../src/seed.js';
 import { OWNER } from '../src/team.js';
 import { scheduleArchive } from '../src/archive.js';
+import { checkRow } from '../src/guard/hook.js';
+import { EMPTY_HOSTS } from '../src/guard/classify.js';
 
 const c = makeTeam();
 const port = Number(process.argv[2] ?? 7460);
@@ -123,6 +125,21 @@ async function seedGoal(projectId: string) {
     ],
     assembly: [{ taskId: e2e.id, label: 'Сквозной тест' }],
   }, { kind: 'agent', id: pm.id });
+  await seedGuard(projectId, dasha!.id, dima!.id, acq.id);
+}
+
+/** The guard's shadow log: invented commands through the real classifier, as the agents' working copies would log them. */
+async function seedGuard(projectId: string, dasha: string, dima: string, taskId: string) {
+  const commands: [string, string][] = [
+    [dasha, 'npm test'], [dasha, 'git push origin feat/orders-api'], [dima, 'gh pr view 12'], [dima, 'git push origin main'],
+    [dasha, 'curl -s https://example.org/a.json'], [dima, 'ssh deploy@203.0.113.10 "docker ps"'], [dasha, 'rm -rf /opt/demo/cache'],
+    [dima, 'curl -H "Authorization: Bearer FAKE-demo-token" https://api.github.com/user'], [dasha, 'x=git; $x push'],
+  ];
+  const start = Date.now() - 3_600_000;
+  for (const [k, [agentId, command]] of commands.entries()) {
+    const row = await checkRow(command, { agentId, role: 'developer', projectId, taskId, protectedBranches: ['main', 'master', 'develop'], cwd: '/opt/demo/work', secrets: [], mode: 'current', hosts: EMPTY_HOSTS, record: () => {}, branchOf: async () => 'feat/orders-api' }, `toolu_demo_${k}`);
+    c.db.insert('guard_checks', { ...row, at: new Date(start + k * 400_000).toISOString() });
+  }
 }
 
 serve({ fetch: createHttpApp(c.team, c.runtime).fetch, port, hostname: '127.0.0.1' }, () => console.log(`demo: http://127.0.0.1:${port}/?t=${ensureToken(c.team)}`));

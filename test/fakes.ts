@@ -111,6 +111,8 @@ export class ScriptRunner implements AgentRunner {
 
 export function makeTeam() {
   const db = new Db(':memory:');
+  // the whole suite can run with the other guard mode: AYA_TEST_GUARD=table
+  if (process.env.AYA_TEST_GUARD) db.setSetting('guard', process.env.AYA_TEST_GUARD);
   const executor = new FakeExecutor();
   const team = new Team({ db, executors: { fake: executor }, random: () => 0.99 });
   ensureBasics(team);

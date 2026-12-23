@@ -203,7 +203,19 @@ describe('storage', () => {
     // a second run has nothing more to move
     const again = await runArchive(db, NOW);
     expect([again.events, again.agentRuns, again.wakeups, again.readBodies]).toEqual([0, 0, 0, 0]);
-    expect(ARCHIVE_POLICY).toEqual({ chattyDays: 30, eventDays: 180, runDays: 90, bodyDays: 30 });
+    expect(ARCHIVE_POLICY).toEqual({ chattyDays: 30, eventDays: 180, runDays: 90, bodyDays: 30, guardDays: 30 });
+  });
+
+  it('moves a guard check older than the policy to the archive and keeps a fresh one', async () => {
+    const { db } = makeTeam();
+    const NOW = Date.now(); const days = (n: number) => new Date(NOW - n * 86_400_000).toISOString();
+    const row = (id: string, at: string) => ({ id, at, toolUseId: null, command: 'npm test', class: 'local', parts: [], source: 'parser', decision: 'shadow', mode: 'current', agentId: 'a_demo', role: 'developer', projectId: 'p_demo', taskId: null, why: null, parserVersion: 'v', classesVersion: 1 });
+    db.insert('guard_checks', row('gc_old', days(31)));
+    db.insert('guard_checks', row('gc_new', days(29)));
+    const r = await runArchive(db, NOW);
+    expect(r.guardChecks).toBe(1);
+    expect(db.query('SELECT id FROM main.guard_checks')).toEqual([{ id: 'gc_new' }]);
+    expect(db.query('SELECT id, command FROM archive.guard_checks')).toEqual([{ id: 'gc_old', command: 'npm test' }]);
   });
 
   it('keeps the archive in a file next to the database', () => {
