@@ -314,6 +314,8 @@ export interface Wakeup {
 export interface AgentRun {
   id: string; agentId: string; wakeupId: string; sessionId: string | null; status: 'running' | 'done' | 'failed' | 'aborted';
   costUsd: number; turns: number; summary: string; error: string | null; startedAt: string; endedAt: string | null;
+  /** Tokens of the turn's main loop as the SDK reported them; null where not recorded. */
+  inputTokens?: number | null; outputTokens?: number | null; cacheCreationTokens?: number | null; cacheReadTokens?: number | null;
 }
 
 export interface TrackerIssue {

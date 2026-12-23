@@ -1,6 +1,6 @@
 import { Db } from '../src/db.js';
 import { Team } from '../src/team.js';
-import { Runtime, type AgentRunner, type RunResult, type RunSpec } from '../src/runtime.js';
+import { Runtime, type AgentRunner, type RunResult, type RunSpec, type TurnUsage } from '../src/runtime.js';
 import { callTool } from '../src/tools.js';
 import { ExecutorHttpError, type CheckpointResponse, type Executor, type ExecutorCheckpoint, type ExecutorState, type ReviewStart } from '../src/executor.js';
 import type { ReviewOutcome, Wakeup } from '../src/types.js';
@@ -90,6 +90,8 @@ export class ScriptRunner implements AgentRunner {
   scripts: Record<string, Script> = {};
   log: { alias: string; tool: string; args: unknown; result: any; isError: boolean }[] = [];
   briefReply = 'Вариант A. Так проще.';
+  /** The tokens every turn reports; none by default, as a result without usage. */
+  usage: TurnUsage | undefined;
   async run(spec: RunSpec): Promise<RunResult> {
     const call: Call = async (name, args = {}) => {
       const tool = spec.tools.find((t) => t.name === name);
@@ -101,7 +103,7 @@ export class ScriptRunner implements AgentRunner {
     };
     const script = this.scripts[spec.role.name];
     for (const w of spec.wakeups) if (script) await script(w, call, spec);
-    return { sessionId: `s-${spec.agent.id}`, costUsd: 0.01, turns: 1, text: `ход: ${spec.wakeups.map((w) => w.reason).join(', ')}` };
+    return { sessionId: `s-${spec.agent.id}`, costUsd: 0.01, turns: 1, text: `ход: ${spec.wakeups.map((w) => w.reason).join(', ')}`, ...(this.usage ? { usage: this.usage } : {}) };
   }
   async brief() { return this.briefReply; }
   calls(tool: string) { return this.log.filter((l) => l.tool === tool); }
