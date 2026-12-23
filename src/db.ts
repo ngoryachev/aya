@@ -367,6 +367,17 @@ const MIGRATIONS: string[] = [
     ('lh_seed_3', 'api.bitbucket.org', NULL, '2026-12-23T00:00:00.000Z'), ('lh_seed_4', 'localhost', NULL, '2026-12-23T00:00:00.000Z'),
     ('lh_seed_5', '127.0.0.1', NULL, '2026-12-23T00:00:00.000Z'), ('lh_seed_6', '::1', NULL, '2026-12-23T00:00:00.000Z');
   `,
+  // the connector hand's calls in the same log (source 'hand'): the connector server and tool, what came of the call
+  // ('ok' | 'error' | 'pending' | 'refused' | 'hand_off'), the masked error, and the gateway message of the owner's
+  // approval, on the ask row and on the row of the run after it. Rows are never updated; all columns are nullable
+  `
+  ALTER TABLE guard_checks ADD COLUMN server TEXT;
+  ALTER TABLE guard_checks ADD COLUMN tool TEXT;
+  ALTER TABLE guard_checks ADD COLUMN outcome TEXT;
+  ALTER TABLE guard_checks ADD COLUMN error TEXT;
+  ALTER TABLE guard_checks ADD COLUMN request_id TEXT;
+  CREATE INDEX guard_checks_request ON guard_checks(request_id);
+  `,
 ];
 /** The migration that moved read results out of `messages`: the database is copied aside before it runs. */
 const CONSOLE_MIGRATION = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE read_bodies')) + 1;
