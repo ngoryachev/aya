@@ -737,7 +737,11 @@ async function outsideCall(team: Team, agent: Agent, a: { server: string; tool: 
     const off = hand.offReason();
     if (off) { const reason = `${off}. Сообщи владельцу, если это блокирует задачу`; note(srv.name, tool.name, klass, 'ask_owner', 'hand_off', reason); return { status: 'hand_off', reason }; }
     const rowId = newId('gc');
-    const { requestId } = await team.askOwner(ctx, { why: a.why, guardRowId: rowId });
+    let requestId: string;
+    try { ({ requestId } = await team.askOwner(ctx, { why: a.why, guardRowId: rowId })); } catch (e) {
+      const reason = `вопрос владельцу не задан: ${e instanceof Error ? e.message : String(e)}`;
+      note(srv.name, tool.name, klass, 'ask_owner', 'refused', reason, { id: rowId }); return { status: 'refused', reason };
+    }
     note(srv.name, tool.name, klass, 'ask_owner', 'pending', d.reason, { id: rowId, requestId });
     return { status: 'pending_approval', request_id: requestId, next: 'Владелец одобряет этот вызов. Заверши ход: после одобрения тебя разбудят с результатом.' };
   }

@@ -159,20 +159,28 @@ export class Hand {
     return this.starting;
   }
 
+  /** Bumped by `close()`: a start that was running then is over, and its failure is not the hand's (no report). */
+  private generation = 0;
+
   private async start(): Promise<HandSession> {
     this.state = 'starting';
+    const gen = this.generation;
+    const closed = () => this.generation !== gen;
+    const fail = (kind: 'down' | 'disabled', key: string, why: string) => (closed() ? new HandOff('рука закрыта') : this.fail(kind, key, why));
     let s: HandSession;
-    try { s = await this.deps.session(); } catch (e) { throw this.fail('down', 'start', `служебная сессия не запустилась: ${msg(e)}`); }
+    try { s = await this.deps.session(); } catch (e) { throw fail('down', 'start', `служебная сессия не запустилась: ${msg(e)}`); }
+    if (closed()) { try { s.close(); } catch { /* gone */ } throw new HandOff('рука закрыта'); }
     this.session = s;
     void s.closed?.then(() => { if (this.session === s && this.state === 'ready') this.down('служебная сессия закончилась'); }, () => {});
     try {
       await this.waitReady(s);
-    } catch (e) { throw this.fail('down', 'ready', msg(e)); }
+    } catch (e) { throw fail('down', 'ready', msg(e)); }
     let caps: string[];
-    try { caps = await s.capabilities(); } catch (e) { throw this.fail('down', 'ready', `не прочитаны возможности SDK: ${msg(e)}`); }
-    if (!caps.includes(HAND_CAPABILITY)) throw this.fail('disabled', 'capability', `у SDK нет возможности ${HAND_CAPABILITY}`);
+    try { caps = await s.capabilities(); } catch (e) { throw fail('down', 'ready', `не прочитаны возможности SDK: ${msg(e)}`); }
+    if (!caps.includes(HAND_CAPABILITY)) throw fail('disabled', 'capability', `у SDK нет возможности ${HAND_CAPABILITY}`);
     const probe = await this.probe(s);
-    if (probe) throw this.fail('down', 'probe', `проба чтения не прошла: ${probe}`);
+    if (probe) throw fail('down', 'probe', `проба чтения не прошла: ${probe}`);
+    if (closed()) throw new HandOff('рука закрыта');
     this.state = 'ready'; this.reason = null; this.failures = 0; this.retryAt = 0;
     try { this.deps.ready?.(); } catch { /* the reset of the owner's report must not stop the hand */ }
     return s;
@@ -180,12 +188,12 @@ export class Hand {
 
   /** Until no server is still connecting, at most `readyTimeoutMs`. */
   private async waitReady(s: HandSession) {
-    const deadline = this.now() + (this.deps.readyTimeoutMs ?? 90_000);
+    const timeout = this.deps.readyTimeoutMs ?? 90_000; const deadline = this.now() + timeout;
     const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms).unref?.()));
     for (;;) {
       const list = await s.status();
       if (!list.some((x) => x.status === 'pending')) return;
-      if (this.now() > deadline) throw new Error('коннекторы не подключились за 90 секунд');
+      if (this.now() > deadline) throw new Error(`коннекторы не подключились за ${Math.round(timeout / 1000)} с`);
       await sleep(this.deps.pollMs ?? 1000);
     }
   }
@@ -275,6 +283,7 @@ export class Hand {
 
   /** Ends the session. A later call starts it again. */
   close() {
+    this.generation++;
     this.closeSession();
     if (this.state === 'ready' || this.state === 'starting') this.state = 'idle';
   }

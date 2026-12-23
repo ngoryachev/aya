@@ -8,7 +8,8 @@ import type { Agent, Contact, Decision, Message, MessageKind, Persona, Project, 
 import { OWNER, SYSTEM, TeamError, type Team } from './team.js';
 import { MAX_READ_CHARS, READ, SERVER, SLACK, type Reader, type WatchRead, type WatchReadResult } from './connector.js';
 import { guardMode } from './guard/hook.js';
-import { callHash, decide } from './guard/decide.js';
+import { callHash, decide, noGrants } from './guard/decide.js';
+import { maskValues } from './guard/mask.js';
 import type { ClassId } from './guard/axes.js';
 import { HandOff, wrapExternal } from './hand.js';
 import { HandSlackChannel } from './hand-slack.js';
@@ -590,7 +591,13 @@ export class Gateway {
       if (!tool) throw new TeamError('в режиме table укажи tool и params: один вызов инструмента чтения Slack');
       if (!READ_TOOLS.includes(tool)) throw new TeamError(`${tool} — не инструмент чтения Slack. Можно: ${READ_TOOLS.join(', ')}`);
       const off = hand.offReason(); if (off) throw new TeamError(off);
-      action = { type: 'hand_read', tool, params: input.params ?? {} };
+      // a read through the hand is decided where every hand call is: the table's level of ext.read for this role.
+      // Grants are not spent here: a read the level puts to the owner waits for him
+      const params = input.params ?? {}; const role = team.role(agent.roleId).name;
+      const call = { kind: 'outside_call' as const, server: SERVER, tool, params, readOnly: true };
+      const d = decide({ agentId: agent.id, role, projectId: agent.projectId, taskId: input.taskId ?? null, mode: 'table', klass: 'ext.read', call, hash: callHash(call, maskValues({ team })) }, { table: team.guardTable, grants: noGrants });
+      if (d.action === 'refuse') throw new TeamError(d.reason);
+      action = { type: 'hand_read', tool, params, decision: d.action };
     } else if (!this.reader) throw new TeamError('чтение внешнего мира не подключено');
     const m: Message = {
       id: newId('m'), projectId: agent.projectId, direction: 'out', channel: 'slack', agentId: agent.id, personaId: null, kind: 'read', threadId: null, decisionId: null, taskId: input.taskId ?? null,
@@ -598,7 +605,7 @@ export class Gateway {
     };
     team.db.insert('messages', m);
     team.emit({ type: 'gateway.read_requested', projectId: m.projectId, actor: { kind: 'agent', id: agent.id }, taskId: m.taskId, summary: `${agent.alias} просит прочитать в Slack: ${m.draftText.slice(0, 140)}`, payload: { messageId: m.id, reason: input.reason } });
-    if (this.requiresApproval('read', null)) {
+    if (this.requiresApproval('read', null) || (action?.type === 'hand_read' && action.decision === 'ask_owner')) {
       team.emit({ type: 'gateway.approval_needed', projectId: m.projectId, actor: SYSTEM, taskId: m.taskId, summary: 'Запрос на чтение ждёт одобрения владельца', payload: { messageId: m.id } });
       return { request: m, result: null };
     }
@@ -609,7 +616,7 @@ export class Gateway {
   private async performRead(id: string, request: string, wake: boolean): Promise<Message> {
     const { team } = this; const m = this.message(id); const agent = team.agent(m.agentId!);
     let read;
-    try { read = m.action?.type === 'hand_read' ? await this.handRead(m, m.action.tool, m.action.params) : await this.reader!.read(request); } catch (e) {
+    try { read = m.action?.type === 'hand_read' ? await this.handRead(m, m.action.tool, m.action.params, wake ? null : m.action.decision ?? 'run') : await this.reader!.read(request); } catch (e) {
       const reason = `Прочитать не удалось: ${e instanceof Error ? e.message : String(e)}`;
       team.db.update('messages', m.id, { status: 'rejected', rejectReason: reason });
       team.emit({ type: 'gateway.read_failed', projectId: m.projectId, actor: SYSTEM, taskId: m.taskId, summary: `Чтение для ${agent.alias} не удалось: ${reason.slice(0, 200)}`, payload: { messageId: m.id } });
@@ -627,12 +634,13 @@ export class Gateway {
   private handFor() { return this.team.hand && guardMode(this.team.db) === 'table' ? this.team.hand : null; }
 
   /** A read in `table` mode: one exact call of a Slack read tool through the hand, logged as `ext.read`. */
-  private async handRead(m: Message, tool: string, params: Record<string, unknown>): Promise<{ calls: { tool: string; input: unknown; output: string; isError: boolean }[]; text: string }> {
+  /** `decision`: what the decision point said, for a read made at once; null: the owner approved it just now. */
+  private async handRead(m: Message, tool: string, params: Record<string, unknown>, decision: 'run' | 'run_review' | 'ask_owner' | null): Promise<{ calls: { tool: string; input: unknown; output: string; isError: boolean }[]; text: string }> {
     const hand = this.team.hand;
     if (!hand) throw new Error('рука не подключена');
     const agent = this.team.agent(m.agentId!); const role = this.team.role(agent.roleId).name;
     const level = this.team.guardTable.decide('ext.read', role, m.projectId);
-    const r = await hand.call(SERVER, tool, params, { agentId: agent.id, role, projectId: m.projectId, taskId: m.taskId, klass: 'ext.read', level, decision: 'run', mode: guardMode(this.team.db), why: m.draftText.slice(0, 300), requestId: m.id });
+    const r = await hand.call(SERVER, tool, params, { agentId: agent.id, role, projectId: m.projectId, taskId: m.taskId, klass: 'ext.read', level, decision: decision ?? 'run', mode: guardMode(this.team.db), why: m.draftText.slice(0, 300), requestId: m.id, approved: decision === null });
     if (r.isError) throw new Error(`Slack ответил ошибкой: ${r.output.slice(0, 300)}`);
     let text = `### ${tool} ${JSON.stringify(params)}\n${r.text}`;
     if (text.length > MAX_READ_CHARS) text = `${text.slice(0, MAX_READ_CHARS)}\n\n[обрезано: ответ длиннее ${MAX_READ_CHARS} знаков, уточни параметры]`;

@@ -73,7 +73,7 @@ export function consoleApi(team: Team, runtime: Runtime) {
         proposedPivotal: d.proposedPivotal, proposedDecider: d.proposedDecider, proposedDeciderName: d.proposedDecider.kind === 'self' ? all.find((a) => a.id === d.agentId)?.alias ?? 'агент' : d.proposedDecider.kind === 'agent' ? all.find((a) => a.id === d.proposedDecider.id)?.alias ?? 'агент' : d.proposedDecider.kind === 'persona' && d.proposedDecider.id ? team.persona(d.proposedDecider.id).name : 'владелец',
         executorUrl: t ? team.exec.pageUrl(t) : null, prUrl: t?.prUrl ?? null }; })),
       ...ps.flatMap((p) => team.gateway.messages(p.id, 'pending_approval').map((m) => ({ projectId: p.id, project: p.name, kind: 'message' as const, page: 'messages', id: m.id, at: m.createdAt, title: m.draftText.replace(/\s+/g, ' ').slice(0, 200), draft: m.draftText,
-        by: all.find((a) => a.id === m.agentId)?.alias ?? '', to: m.action?.type === 'tracker_update' ? `трекер ${m.action.key}` : m.action?.type === 'tracker_create' ? `трекер ${m.action.project}, новая задача` : m.action?.type === 'thread_reply' ? `тред в канале ${m.action.conversation}` : m.action?.type === 'reaction' ? `реакция в канале ${m.action.conversation}` : m.kind === 'read' ? 'чтение Slack' : m.action ? 'канал ревью' : m.personaId ? team.persona(m.personaId).name : '' }))),
+        by: all.find((a) => a.id === m.agentId)?.alias ?? '', to: m.action?.type === 'tracker_update' ? `трекер ${m.action.key}` : m.action?.type === 'tracker_create' ? `трекер ${m.action.project}, новая задача` : m.action?.type === 'thread_reply' ? `тред в канале ${m.action.conversation}` : m.action?.type === 'reaction' ? `реакция в канале ${m.action.conversation}` : m.kind === 'read' ? 'чтение Slack' : m.action?.type === 'outside_call' ? `коннектор ${m.action.server} / ${m.action.tool}` : m.action ? 'канал ревью' : m.personaId ? team.persona(m.personaId).name : '' }))),
       // finished work the owner merges himself: it goes nowhere until he does
       ...ps.filter((p) => p.mergeBy === 'owner').flatMap((p) => team.tasks(p.id).filter((t) => (t.executorRef || t.prUrl) && t.executorKind !== 'review' && !t.merged && !team.prClosed(t) && (t.status === 'verify' || t.status === 'done')).map((t) => ({
         projectId: p.id, project: p.name, kind: 'merge' as const, page: 'tasks', id: t.id, title: t.title, at: t.updatedAt, status: t.status, prUrl: t.prUrl, executorUrl: team.exec.pageUrl(t),
@@ -322,7 +322,8 @@ export function consoleApi(team: Team, runtime: Runtime) {
    * (level 2) and rows in the spot check, with counts by class and of the two flags. Last 30 days (the rest is archived).
    */
   // a hand call that did not run (it waits for the owner, was refused, or the hand was off) is nothing to review
-  const FINAL_REVIEW = "level = 2 AND COALESCE(outcome, 'ok') IN ('ok', 'error') AND NOT EXISTS (SELECT 1 FROM guard_checks m WHERE m.check_id = guard_checks.id)";
+  // nor is one the owner approved before it ran (its run row: decision 'run' with the approval's request id)
+  const FINAL_REVIEW = "level = 2 AND COALESCE(outcome, 'ok') IN ('ok', 'error') AND NOT (source = 'hand' AND decision = 'run' AND request_id IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM guard_checks m WHERE m.check_id = guard_checks.id)";
   function guardChecks(q: string | null | undefined, klass?: string, agentId?: string, c?: string, limit?: string, f: { review?: boolean; sample?: boolean } = {}) {
     const projectId = projectIdOf(q);
     const empty = { projectId, items: [], next: null, classes: CLASSES, strictness: STRICTNESS, counts: {} as Record<string, number>, flags: { review: 0, sample: 0 }, agents: [] as { id: string; alias: string }[] };
@@ -338,7 +339,7 @@ export function consoleApi(team: Team, runtime: Runtime) {
     if (f.review) where.push(FINAL_REVIEW);
     if (f.sample) where.push('sample = 1');
     // a command counts once in the class counts: the model's second opinion on it is a row of its own
-    const counts = Object.fromEntries(db.query<{ k: string; n: number }>(`SELECT class k, COUNT(*) n FROM guard_checks WHERE ${where.join(' AND ')} AND source IN ('parser', 'hand') GROUP BY class`, ...params).map((r) => [r.k, r.n]));
+    const counts = Object.fromEntries(db.query<{ k: string; n: number }>(`SELECT class k, COUNT(*) n FROM guard_checks WHERE ${where.join(' AND ')} AND (source = 'parser' OR (source = 'hand' AND outcome IN ('ok', 'error'))) GROUP BY class`, ...params).map((r) => [r.k, r.n]));
     if (klass) { where.push('class = ?'); params.push(klass); }
     const n = limitOf(limit); const k = after(cursor.decode(c), 'at', 'id');
     const rows = db.all<GuardCheckRow>('guard_checks', `${where.join(' AND ')}${k.sql} ORDER BY at DESC, id DESC LIMIT ${n + 1}`, ...params, ...k.params);

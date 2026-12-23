@@ -258,7 +258,7 @@ export interface Message {
     /** a call of a connector tool the guard put to the owner: on approval the hand makes exactly this call */
     | { type: 'outside_call'; server: string; tool: string; params: Record<string, unknown>; klass: string; hash: string; guardRowId: string; why: string }
     /** a read of Slack in `table` mode: one read tool with its parameters, made by the hand, no model */
-    | { type: 'hand_read'; tool: string; params: Record<string, unknown> } | null;
+    | { type: 'hand_read'; tool: string; params: Record<string, unknown>; decision?: 'run' | 'run_review' | 'ask_owner' } | null;
   createdAt: string; sentAt: string | null;
   /** who wrote an incoming message: in a channel's thread anyone may answer, not only a known person */
   author?: string | null;
