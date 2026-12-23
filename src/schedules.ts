@@ -244,7 +244,9 @@ export class Schedules {
     const s = this.team.db.get<Schedule>('schedules', id);
     if (!s?.sources?.length) return;
     const st = this.state(id); const prev = st?.state ?? {};
-    const res = await this.pollAll(s, s.sources, prev, at);
+    // a Slack source the owner has not let it read is never read, whatever switched the watcher on
+    const unlet = new Set(this.needApproval(this.team.project(s.projectId), s.sources, prev).map(sourceKey));
+    const res = await this.pollAll(s, s.sources.filter((x) => !unlet.has(sourceKey(x))), prev, at);
     // the watcher may have been changed or removed while its sources were read
     const cur = this.team.db.get<Schedule>('schedules', id);
     if (!cur?.sources?.length) return;
@@ -317,10 +319,29 @@ export class Schedules {
    * new sources take their start at their first poll, which wakes nobody (`watch` takes it at once instead).
    */
   update(id: string, input: Partial<Pick<Schedule, 'title' | 'text' | 'at' | 'days' | 'everyMinutes' | 'minMinutes' | 'hours' | 'enabled' | 'sources'>>, at = new Date(), actor: Actor = OWNER): Schedule {
-    const { sources, ...rest } = input; let patch = rest;
+    const { sources, ...patch } = input;
     const s = this.get(id);
     if (patch.enabled === true && !s.enabled && this.team.gateway.pendingWatch(id)) throw new TeamError('наблюдение ждёт, пока владелец разрешит читать Slack: оно включится само после одобрения запроса');
-    if (typeof patch.hours === 'string') patch = { ...patch, hours: patch.hours.replace(/\s+/g, '') || null };
+    const next = this.planUpdate(s, patch);
+    // switched on, a watcher with a Slack source nobody let it read yet asks the owner again and waits off
+    const asking = patch.enabled === true && !s.enabled && s.sources?.length ? this.needApproval(this.team.project(s.projectId), s.sources, this.state(id)?.state ?? {}) : [];
+    if (asking.length) next.enabled = false;
+    const retimed = patch.at !== undefined || patch.days !== undefined || patch.everyMinutes !== undefined || patch.minMinutes !== undefined || patch.hours !== undefined || (next.enabled && !s.enabled);
+    this.team.db.update('schedules', id, { title: next.title.trim(), text: next.text.trim(), at: next.at, days: next.days, everyMinutes: next.everyMinutes, hours: next.hours ?? null, minMinutes: next.minMinutes, paceMinutes: next.paceMinutes, enabled: next.enabled, ...(retimed ? { nextRunAt: nextRun(next, at).toISOString() } : {}) });
+    this.team.emit({ type: 'schedule.updated', projectId: s.projectId, actor, summary: `Расписание «${next.title}» ${asking.length ? 'ждёт, пока владелец разрешит читать Slack' : patch.enabled === false ? 'остановлено' : patch.enabled === true && !s.enabled ? 'включено' : 'изменено'}`, payload: { scheduleId: id } });
+    if (asking.length) this.askWatch(this.get(id), asking);
+    // switched off on purpose: a standing read still waiting for the owner would switch it on again when approved;
+    // withdrawn, not refused, so the watcher leaves its author's list
+    const asked = patch.enabled === false ? this.team.gateway.pendingWatch(id) : undefined;
+    if (asked) this.team.db.update('messages', asked.id, { status: 'rejected', rejectReason: 'Наблюдение отключено: читать по расписанию больше не нужно.', settled: 'наблюдение отключено' });
+    return sources !== undefined ? this.setSources(this.get(id), sources, {}, actor, at) : this.get(id);
+  }
+
+  /** Checks a change of a schedule's timing without storing anything: what `update` would write, or the error it would give. */
+  validateUpdate(id: string, patch: Partial<Pick<Schedule, 'title' | 'text' | 'at' | 'days' | 'everyMinutes' | 'minMinutes' | 'hours' | 'enabled'>>): void { this.planUpdate(this.get(id), patch); }
+
+  private planUpdate(s: Schedule, input: Partial<Pick<Schedule, 'title' | 'text' | 'at' | 'days' | 'everyMinutes' | 'minMinutes' | 'hours' | 'enabled'>>): Schedule {
+    const patch = typeof input.hours === 'string' ? { ...input, hours: input.hours.replace(/\s+/g, '') || null } : input;
     const next = { ...s, ...patch, days: patch.days === undefined ? s.days : patch.days?.length ? [...new Set(patch.days)].sort() : null };
     // naming one kind of timing switches the schedule to it
     if (patch.at && patch.everyMinutes === undefined) next.everyMinutes = null;
@@ -330,13 +351,8 @@ export class Schedules {
     if (!next.everyMinutes) next.hours = null;
     // a newly set pace starts at the slow end: it speeds up when a check finds something
     next.paceMinutes = next.minMinutes ? Math.min(Math.max(s.paceMinutes ?? next.everyMinutes!, next.minMinutes), next.everyMinutes!) : null;
-    const retimed = patch.at !== undefined || patch.days !== undefined || patch.everyMinutes !== undefined || patch.minMinutes !== undefined || patch.hours !== undefined || (patch.enabled === true && !s.enabled);
-    this.team.db.update('schedules', id, { title: next.title.trim(), text: next.text.trim(), at: next.at, days: next.days, everyMinutes: next.everyMinutes, hours: next.hours ?? null, minMinutes: next.minMinutes, paceMinutes: next.paceMinutes, enabled: next.enabled, ...(retimed ? { nextRunAt: nextRun(next, at).toISOString() } : {}) });
-    this.team.emit({ type: 'schedule.updated', projectId: s.projectId, actor, summary: `Расписание «${next.title}» ${patch.enabled === false ? 'остановлено' : patch.enabled === true && !s.enabled ? 'включено' : 'изменено'}`, payload: { scheduleId: id } });
-    // switched off on purpose: a standing read still waiting for the owner would switch it on again when approved
-    const asked = patch.enabled === false ? this.team.gateway.pendingWatch(id) : undefined;
-    if (asked) this.team.db.update('messages', asked.id, { status: 'rejected', rejectReason: 'Наблюдение отключено: читать по расписанию больше не нужно.' });
-    return sources !== undefined ? this.setSources(this.get(id), sources, {}, actor, at) : this.get(id);
+    if (!next.title.trim() || !next.text.trim()) throw new TeamError('у расписания должны быть название и поручение');
+    return next;
   }
 
   remove(id: string) {

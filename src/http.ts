@@ -442,12 +442,13 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
   });
   app.patch('/api/schedules/:id', async (c) => {
     const { sources, ...patch } = scheduleBody.omit({ agentId: true }).partial().extend({ enabled: z.boolean().optional() }).parse(await c.req.json());
-    // the timing first, so a wrong one changes nothing; new sources are looked at before they are stored, and their start is taken
+    // all or nothing: the timing and the sources are checked first, new sources are looked at before anything is stored,
+    // and the timing is written last, when nothing can fail any more
     const id = c.req.param('id');
+    if (Object.keys(patch).length) team.schedules.validateUpdate(id, patch);
     if (sources) team.schedules.checkSources(team.project(team.schedules.get(id).projectId), sources);
-    if (Object.keys(patch).length) team.schedules.update(id, patch);
     if (sources !== undefined) await team.schedules.watch(id, (sources as WatchSource[] | null) ?? null);
-    return c.json(team.schedules.get(id));
+    return c.json(Object.keys(patch).length ? team.schedules.update(id, patch) : team.schedules.get(id));
   });
   app.delete('/api/schedules/:id', (c) => { team.schedules.remove(c.req.param('id')); return c.json({ ok: true }); });
 

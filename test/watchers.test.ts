@@ -359,6 +359,20 @@ describe('Slack sources and the owner\'s approval', () => {
     expect(c.team.schedules.get(s.id).enabled).toBe(false);
   });
 
+  it('switched off by the owner while its read waits, it leaves the agent\'s list; switched on again, it asks anew and reads nothing before', async () => {
+    const c = setup();
+    c.team.gateway.setApprovalRule('read', '*', true);
+    const s = await c.team.schedules.createWatcher({ agentId: c.pm.id, title: 'Внешний PM', text: 'Ответь внешнему PM', everyMinutes: 15, sources: [{ kind: 'slack', channel: 'C0EXTERN1' }] }, T0);
+    c.team.schedules.update(s.id, { enabled: false }, min(1));
+    const list = JSON.parse((await callTool(c.tool('pm', 'routine_list'), { team: c.team, agent: c.pm }, {})).text) as { id: string }[];
+    expect(list.map((x) => x.id)).not.toContain(s.id);
+    c.team.schedules.update(s.id, { enabled: true }, min(2));
+    expect(c.team.schedules.get(s.id).enabled).toBe(false);
+    expect(c.team.gateway.pendingWatch(s.id)).toBeDefined();
+    await c.tick(min(60));
+    expect(c.slack.batches).toHaveLength(0);
+  });
+
   it('a channel not opened to the team waits for the owner; the approval takes the start; a changed author asks again', async () => {
     const c = setup();
     c.team.gateway.setApprovalRule('read', '*', true);
