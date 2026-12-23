@@ -1853,7 +1853,7 @@ describe('sessions', () => {
     // nothing is lost: every line of the old system prompt is in the new system prompt or in the prompt
     const now = `${third!.system}\n\n${third!.prompt}`;
     for (const line of before.split('\n').filter((l) => l.trim())) expect(now).toContain(line);
-    for (const s of ['# Твоя память', 'агент помнит синтетический факт', '# Память проекта', 'проект помнит синтетический факт', 'роль помнит синтетический факт']) expect(third!.system).toContain(s);
+    for (const s of ['# Кто ты', '# Проект', `# Память роли «${role.title}»`, '# Твоя память', 'агент помнит синтетический факт', '# Память проекта', 'проект помнит синтетический факт', 'роль помнит синтетический факт']) expect(third!.system).toContain(s);
     expect(digest.split('\n').filter((l) => l.startsWith('- ')).length).toBe(2);
     expect(c.runtime.systemPrompt(agent, role, p)).toBe(first!.system);
   });

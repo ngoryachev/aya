@@ -7,7 +7,7 @@ import { aggregateRunCost, formatRunCost, loadRuns, type RunCostRow } from '../s
 import { usageOf } from '../src/sdk-runner.js';
 
 const row = (o: Partial<RunCostRow>): RunCostRow => ({
-  startedAt: '2026-12-01T10:00:00.000Z', costUsd: 1, turns: 1, agentId: 'a1', alias: 'Альфа', role: 'pm',
+  startedAt: '2026-12-01T10:00:00.000Z', costUsd: 1, turns: 1, agentId: 'a1', alias: 'Альфа', role: 'pm', resumed: false,
   inputTokens: null, outputTokens: null, cacheCreationTokens: null, cacheReadTokens: null, ...o,
 });
 
@@ -41,6 +41,11 @@ describe('aggregateRunCost', () => {
     expect(aggregateRunCost([row({})]).total!.tokens).toEqual({ input: null, output: null, cacheCreation: null, cacheRead: null });
   });
 
+  it('splits fresh and resumed sessions', () => {
+    const r = aggregateRunCost([row({ costUsd: 2 }), row({ costUsd: 0.5, resumed: true }), row({ costUsd: 0.25, resumed: true })]);
+    expect(r.byKind.map((g) => [g.key, g.runs, g.cost.mean])).toEqual([['fresh session', 1, 2], ['resumed session', 2, 0.375]]);
+  });
+
   it('keeps two agents of one alias apart', () => {
     const r = aggregateRunCost([row({ agentId: 'a1' }), row({ agentId: 'a2', role: 'developer' })]);
     expect(r.byAgent).toHaveLength(2);
@@ -49,7 +54,7 @@ describe('aggregateRunCost', () => {
 
   it('is empty for no runs', () => {
     const r = aggregateRunCost([]);
-    expect(r).toEqual({ total: null, byDay: [], byRole: [], byAgent: [] });
+    expect(r).toEqual({ total: null, byKind: [], byDay: [], byRole: [], byAgent: [] });
     expect(formatRunCost(r)).toBe('no finished runs');
   });
 
@@ -100,6 +105,34 @@ describe('loadRuns on a database file', () => {
       expect(() => db.exec("DELETE FROM agent_runs")).toThrow(/readonly/i);
       expect(() => db.exec("DELETE FROM archive.agent_runs")).toThrow(/readonly/i);
     } finally { db.close(); }
+  });
+
+  it('counts the cost of a resumed turn, not the running total of its session', () => {
+    const file = path.join(dir, 'aya.db'); seed(file, false);
+    const db = new Db(file);
+    const run = (schema: string, session: string | null, status: string, startedAt: string, cost: number) => db.raw.prepare(`INSERT INTO ${schema}.agent_runs (id, agent_id, wakeup_id, session_id, status, cost_usd, turns, started_at) VALUES (?, 'ag1', 'w', ?, ?, ?, 1, ?)`).run(newId('r'), session, status, cost, startedAt);
+    // one session: the SDK reports 1.0, then 1.5, a failed turn at 1.7, then 2.5
+    run('main', 's1', 'done', '2026-12-20T10:00:00.000Z', 1);
+    run('main', 's1', 'done', '2026-12-20T10:01:00.000Z', 1.5);
+    run('main', 's1', 'failed', '2026-12-20T10:02:00.000Z', 1.7);
+    run('main', 's1', 'aborted', '2026-12-20T10:02:30.000Z', 0);   // a crash reports nothing: the total so far stays
+    run('main', 's1', 'done', '2026-12-20T10:03:00.000Z', 2.5);
+    // a session that started before the archive cut and went on after it
+    run('archive', 's2', 'done', '2026-12-10T10:00:00.000Z', 2);
+    run('main', 's2', 'done', '2026-12-10T10:01:00.000Z', 2.25);
+    run('main', null, 'done', '2026-12-21T10:00:00.000Z', 3);   // no session recorded: its cost as it is
+    db.raw.close();
+    const { db: ro } = openReadOnly(file);
+    try {
+      const rows = loadRuns(ro);
+      expect(rows.map((r) => [r.startedAt.slice(0, 16), +r.costUsd.toFixed(6), r.resumed])).toEqual([
+        ['2026-12-10T10:00', 2, false], ['2026-12-10T10:01', 0.25, true],
+        ['2026-12-20T10:00', 1, false], ['2026-12-20T10:01', 0.5, true], ['2026-12-20T10:03', 0.8, true],
+        ['2026-12-21T10:00', 3, false],
+      ]);
+      // the days filter cuts after the totals are known: a resumed turn keeps its own cost; whole UTC days
+      expect(loadRuns(ro, { days: 2, now: new Date('2026-12-21T01:00:00.000Z') }).map((r) => +r.costUsd.toFixed(6))).toEqual([1, 0.5, 0.8, 3]);
+    } finally { ro.close(); }
   });
 
   it('gives nothing for a database without runs, and does not create a missing archive', () => {
