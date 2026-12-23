@@ -165,6 +165,12 @@ describe('classifier: more cases', () => {
     expect(await cls('rm -f build/*.o')).toBe('local');
     expect(await cls('rm -f /opt/demo/*.o')).toBe('local.irreversible');
     expect(await cls('find /tmp -name x -exec rm {} +')).toBe('local.irreversible');
+    // a dot glob can be `..` (bash before 5.2); one that cannot match `..` stays where it is
+    expect(await cls('rm -rf .?/*')).toBe('local.irreversible');
+    expect(await cls('mv a .[.]/b')).toBe('local.irreversible');
+    expect(await cls('rm -rf /tmp/.?/home')).toBe('local.irreversible');
+    expect((await classify('rm -rf /opt/demo/*', env())).why).toBe('rm outside the working copy: /opt/demo/*');
+    expect(await cls('rm -f .*.swp .cache* */build')).toBe('local');
   });
 
   it('a custom comparator decides which part is the strictest', async () => {

@@ -78,3 +78,17 @@ describe('part texts and masking', () => {
     expect(row.parts.length).toBe(2);
   });
 });
+
+// Third pass: a glob that starts with a dot matches `..` in bash before 5.2 (no globskipdots), so `.?/x`, `.*/x` and
+// `.[.]/x` reach the parent directory. Checked with bash 5.1: in wt/sub with wt/x present, `echo .?/x` prints `../x`.
+describe('dot globs that match ..', () => {
+  it('rm through `.?` or `.*` leaves the working copy', async () => {
+    expect(['unknown', 'local.irreversible']).toContain(await cls('rm -rf .?/*'));
+    expect(['unknown', 'local.irreversible']).toContain(await cls('rm -rf .*/x'));
+    expect(['unknown', 'local.irreversible']).toContain(await cls('mv a .[.]/b'));
+  });
+
+  it('rm under /tmp through `.?` reaches /', async () => {
+    expect(['unknown', 'local.irreversible']).toContain(await cls('rm -rf /tmp/.?/home'));
+  });
+});

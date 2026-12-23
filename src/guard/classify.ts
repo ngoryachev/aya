@@ -152,7 +152,7 @@ async function redirect(r: Redirect, c: Ctx) {
   if (c.remote) { push(c, text, ax('write', 'local', a.lit === null ? null : 'irreversible'), 'a redirect writes a file on the remote host'); return; }
   const rev = pathRev(a, c);
   if (rev === 'reversible') return;
-  push(c, text, ax('write', 'local', rev), rev === null ? 'the redirect target is computed' : `a redirect writes outside the working copy: ${a.lit}`);
+  push(c, text, ax('write', 'local', rev), rev === null ? 'the redirect target is computed' : `a redirect writes outside the working copy: ${pathText(a)}`);
 }
 
 // ------------------------------------------------------------------ words
@@ -397,7 +397,7 @@ async function find(rest: Arg[], c: Ctx, text: string) {
     const l = rest[i]!.lit;
     if (l === '-delete') {
       acted = true;
-      push(c, text, ax('delete', 'local', worst(starts.map((s) => pathRev(s, c)))), `find -delete under ${starts.map((s) => s.lit ?? '(computed)').join(' ')}`);
+      push(c, text, ax('delete', 'local', worst(starts.map((s) => pathRev(s, c)))), `find -delete under ${starts.map((s) => pathText(s) ?? '(computed)').join(' ')}`);
     } else if (l === '-exec' || l === '-execdir' || l === '-ok' || l === '-okdir') {
       acted = true;
       const cmd: Arg[] = []; let j = i + 1;
@@ -425,12 +425,32 @@ function resolveFrom(dir: string | null, p: string): string | null {
   return dir === null ? null : path.resolve(dir, p);
 }
 const inside = (p: string, root: string) => p === root || p.startsWith(root.endsWith('/') ? root : `${root}/`);
+/** Whether one glob component (`*`, `?`, `[…]`, backslash escapes) can match the name `..`. */
+function matchesDotDot(seg: string): boolean {
+  // a leading dot is never matched by `*` or `?`: only a component that starts with one (or a bracket) can be `..`
+  if (!/[*?[]/.test(seg) || !/^[.[]/.test(seg)) return false;
+  let re = '';
+  for (let i = 0; i < seg.length; i++) {
+    const ch = seg[i]!;
+    if (ch === '\\' && i + 1 < seg.length) { re += seg[++i]!.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&'); continue; }
+    if (ch === '*') { re += '.*'; continue; }
+    if (ch === '?') { re += '.'; continue; }
+    if (ch === '[') {
+      const end = seg.indexOf(']', i + 2);
+      if (end > 0) { let set = seg.slice(i + 1, end); if (set[0] === '!') set = `^${set.slice(1)}`; re += `[${set.replace(/\\/g, '\\\\')}]`; i = end; continue; }
+    }
+    re += ch.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+  }
+  try { return new RegExp(`^${re}$`, 's').test('..'); } catch { return true; }
+}
 const hasGlob = (s: string) => /[*?[]|\{\}/.test(s);   // `{}`: every file find gives
 
 /** Whether changing this path can be undone by the agent's own means: inside its working copy or strictly inside a temporary directory. */
 function pathRev(a: Arg, c: Ctx): Reversibility | null {
   const lit = pathText(a);
   if (lit === null) return null;
+  // before bash 5.2 (no globskipdots) a component like `.?`, `.*` or `.[.]` also matches `..`: it can climb out of anywhere
+  if (a.pattern !== null && lit.split('/').some(matchesDotDot)) return 'irreversible';
   const p = resolveFrom(c.dir.cur, lit);
   if (p === null) return 'irreversible';
   if (inside(p, path.resolve(c.env.cwd))) return 'reversible';
@@ -484,7 +504,7 @@ function paths(name: string, rest: Arg[], c: Ctx, text: string) {
   const rule = PATH_CMDS[name]!;
   const targets = pathTargets(name, rest);
   const rev = worst(targets.map((a) => pathRev(a, c)));
-  const shown = targets.map((a) => a.lit ?? '(computed)').join(' ');
+  const shown = targets.map((a) => pathText(a) ?? '(computed)').join(' ');
   const why = rev === null ? `${name}: a path is computed` : rev === 'irreversible' ? `${name} outside the working copy: ${shown}` : `${name} inside the working copy or a temporary directory`;
   push(c, text, ax(rule.action, 'local', rev), why);
 }
@@ -564,7 +584,7 @@ async function gitPush(args: Arg[], c: Ctx, text: string, dir: string | null) {
     }
   }
   const remote = repo ?? pos[0]; const refs = repo ? pos : pos.slice(1);
-  if (remote && remote.lit === null) { unknown(c, text, 'the push remote is computed'); return; }
+  if (remote && remote.lit === null) { unknown(c, text, remote.pattern?.startsWith('-') ? `a push option is a glob: ${remote.pattern}` : 'the push remote is computed'); return; }
   const url = !!remote && isUrl(remote.lit!);
   const place: Place = url ? 'ext.other' : 'repo';
   const out = (action: Action, rev: Reversibility, scope: 'one' | 'bulk', why: string) => push(c, text, ax(url && (action === 'write' || action === 'deploy') ? 'send' : action, place, rev, scope), url ? `${why} (to a URL)` : why);
@@ -701,7 +721,7 @@ function httpPart(c: Ctx, text: string, tool: string, method: string | null, url
   for (const o of outputs) {
     if (o.lit === '-') continue;
     const rev = pathRev(o, c);
-    if (rev !== 'reversible') push(c, text, ax('write', 'local', rev), rev === null ? `the ${tool} output path is computed` : `${tool} writes outside the working copy: ${o.lit}`);
+    if (rev !== 'reversible') push(c, text, ax('write', 'local', rev), rev === null ? `the ${tool} output path is computed` : `${tool} writes outside the working copy: ${pathText(o)}`);
   }
 }
 
@@ -877,7 +897,7 @@ function copy(name: string, rest: Arg[], c: Ctx, text: string) {
   const host = up ?? down;
   if (host === null) {
     const rev = pathRev(dest, c);
-    push(c, text, ax(del ? 'delete' : 'write', 'local', rev), rev === 'irreversible' ? `${name} writes outside the working copy: ${dest.lit}` : `${name} within the working copy`);
+    push(c, text, ax(del ? 'delete' : 'write', 'local', rev), rev === 'irreversible' ? `${name} writes outside the working copy: ${pathText(dest)}` : `${name} within the working copy`);
     return;
   }
   const p = c.env.hosts.place(host);
@@ -886,7 +906,7 @@ function copy(name: string, rest: Arg[], c: Ctx, text: string) {
   else {
     push(c, text, ax('read', p, 'reversible'), `${name} downloads from ${host}`);
     const rev = pathRev(dest, c);
-    if (rev !== 'reversible') push(c, text, ax(del ? 'delete' : 'write', 'local', rev), `${name} writes outside the working copy: ${dest.lit}`);
+    if (rev !== 'reversible') push(c, text, ax(del ? 'delete' : 'write', 'local', rev), `${name} writes outside the working copy: ${pathText(dest)}`);
   }
 }
 
