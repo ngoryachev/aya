@@ -87,6 +87,23 @@ describe('masking', () => {
     ]) expect(mask(cmd, []), cmd).not.toMatch(/FAKEcred/);
   });
 
+  it('test phase: a quoted authorization value is masked whole even when it holds a shell operator character or the quote is never closed', () => {
+    for (const cmd of [
+      'curl -H "Authorization: Custom key=a;sig=FAKEcred10" https://example.org/a',
+      'curl -H "Authorization: Custom FAKEcred11|x" https://example.org/a',
+      'curl -H "Authorization: ApiKey <FAKEcred23>" https://example.org/a',
+      'curl -H "Authorization: ApiKey FAKEcred25',
+    ]) expect(mask(cmd, []), cmd).not.toMatch(/FAKEcred/);
+  });
+
+  it('an authorization value follows the shell quoting: inner quotes, escaped quotes, a quoted argument after it', () => {
+    expect(mask(`curl -H 'Authorization: Digest username="u", response="FAKEcred30"' https://example.org/a`, [])).toBe("curl -H 'Authorization: ***' https://example.org/a");
+    expect(mask('curl -H "Authorization: X \\"FAKEcred31\\"" https://example.org/a', [])).toBe('curl -H "Authorization: ***" https://example.org/a');
+    expect(mask("curl -H Authorization:FAKEcred32 https://example.org/a -d 'a=1'", [])).toBe("curl -H Authorization: *** https://example.org/a -d 'a=1'");
+    expect(mask('curl -H Authorization:"Custom FAKEcred33" https://example.org/a', [])).toBe('curl -H Authorization: *** https://example.org/a');
+    expect(mask('curl -H "Authorization: a" -H "Proxy-Authorization: b c" https://example.org/a', [])).toBe('curl -H "Authorization: ***" -H "Proxy-Authorization: ***" https://example.org/a');
+  });
+
   it('a longer value is masked before a shorter one it contains', () => {
     expect(mask('echo secret-value-long', ['secret', 'secret-value-long'])).toBe('echo ***');
   });

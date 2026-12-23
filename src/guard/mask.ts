@@ -11,11 +11,6 @@ const PATTERNS: [RegExp, string][] = [
   [/github_pat_[A-Za-z0-9_]+/g, '***'],
   [/gh[opsu]_[A-Za-z0-9]+/g, '***'],
   [/xox[abposr]-[A-Za-z0-9-]+/g, '***'],
-  // a header value that runs to a closing quote (`-H "Proxy-Authorization: ApiKey x"`, `"A: 1, Authorization: x"`) is masked
-  // whole, unless a shell operator comes first: then the header was not quoted and the rest is the command
-  [/(authorization:)[^'"\n;&|<>]*(?=['"])/gi, '$1 ***'],
-  // unquoted: a known scheme and the credential, which runs on over escaped spaces (`Authorization:\ Bearer\ x`)
-  [/(authorization:)\s*(?:(?:bearer|basic|token|digest|negotiate|aws4-hmac-sha256)\s+)?(?:\\\s|[^\s'"])+/gi, '$1 ***'],
   [/\b(bearer)\s+[^\s'"]+/gi, '$1 ***'],
   [/\b(basic)\s+[A-Za-z0-9+/=]+/gi, '$1 ***'],
   [/(password|passwd|token)=[^&\s'"]+/gi, '$1=***'],
@@ -27,7 +22,58 @@ export function mask(text: string, values: readonly string[]): string {
   let out = text;
   const vs = [...new Set(values.filter((v) => v.length >= MIN_VALUE))].sort((a, b) => b.length - a.length);
   for (const v of vs) out = out.split(v).join('***');
+  out = maskAuthorization(out);
   for (const [re, to] of PATTERNS) out = out.replace(re, to);
+  return out;
+}
+
+const SCHEMES = /^(bearer|basic|token|digest|negotiate|aws4-hmac-sha256)$/i;
+const WORD_END = /[\s;&|<>()]/;
+
+/** Where a quoted run that starts at `i` (just after its opening quote) ends: its closing quote, or the end of the text. */
+function quotedEnd(t: string, i: number, q: string): number {
+  for (; i < t.length; i++) { if (q === '"' && t[i] === '\\') { i++; continue; } if (t[i] === q) return i; }
+  return t.length;
+}
+/** Where the shell word that starts at `i` ends: quotes and backslash escapes inside it keep it going. */
+function wordEnd(t: string, i: number): number {
+  while (i < t.length) {
+    const c = t[i]!;
+    if (c === '\\') { i += 2; continue; }
+    if (c === "'" || c === '"') { i = quotedEnd(t, i + 1, c) + 1; continue; }
+    if (WORD_END.test(c)) break;
+    i++;
+  }
+  return Math.min(i, t.length);
+}
+
+/**
+ * The value of every `Authorization:` header (`Proxy-Authorization:` too), read the way the shell quotes it: inside quotes
+ * up to the closing quote (or to the end when it is never closed), whatever it holds; unquoted, the rest of the shell
+ * word, or the next word, and one more after a known scheme (`Authorization: Bearer x`). The command after it stays readable.
+ */
+function maskAuthorization(t: string): string {
+  const key = /authorization:/iy;
+  let out = ''; let q = ''; let i = 0;
+  while (i < t.length) {
+    key.lastIndex = i;
+    if (key.test(t)) {
+      const from = key.lastIndex;
+      out += `${t.slice(i, from)} ***`;
+      if (q) { i = quotedEnd(t, from, q); continue; }   // the closing quote is copied by the loop
+      let j = from; while (t[j] === ' ' || t[j] === '\t') j++;
+      let end = wordEnd(t, j);
+      if (end > j && SCHEMES.test(t.slice(j, end)) && (t[end] === ' ' || t[end] === '\t')) {
+        let k = end; while (t[k] === ' ' || t[k] === '\t') k++;
+        const next = wordEnd(t, k); if (next > k) end = next;
+      }
+      i = end; continue;
+    }
+    const c = t[i]!;
+    if (c === '\\' && q !== "'") { out += t.slice(i, i + 2); i += 2; continue; }
+    if (!q && (c === "'" || c === '"')) q = c; else if (q && c === q) q = '';
+    out += c; i++;
+  }
   return out;
 }
 
