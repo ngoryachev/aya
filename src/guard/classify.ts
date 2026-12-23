@@ -13,15 +13,35 @@ import { classOf, strictest, type Action, type Axes, type ClassId, type CompareC
  */
 
 /** The parser and the rules that read its tree: a logged row says which version classified it. */
-export const PARSER_VERSION = 'sh-syntax@0.8.7/aya.1';
+export const PARSER_VERSION = 'sh-syntax@0.8.7/aya.2';
 /** How deep `bash -c`, `eval`, `su -c` and `ssh host "<cmd>"` are followed; deeper is unknown. */
 export const MAX_DEPTH = 3;
 
-/** What the project knows about a host: production, one of its own outside hosts, or nothing (null). */
-export interface HostProvider { place(host: string): 'prod' | 'ext.listed' | null }
+/** What the project says about one of its prod hosts: the folders of the project there and the services it runs. */
+export interface ProdHost { folders: string[]; services: string[] }
+/**
+ * What the project knows about a host: production, one of the listed outside hosts, or nothing (null). `prod` gives
+ * the folders and services of a prod host of this project; without it a prod host has none.
+ */
+export interface HostProvider { place(host: string): 'prod' | 'ext.listed' | null; prod?(host: string): ProdHost | null }
 export const EMPTY_HOSTS: HostProvider = { place: () => null };
-/** Outside hosts every project may read and send to as its own: the code hosts' APIs and this machine's servers. */
+/**
+ * The listed outside hosts the database starts with (its migration seeds them): the code hosts' APIs and this
+ * machine's servers. Only seed data: what counts as listed is what the provider says.
+ */
 export const LISTED_HOSTS: readonly string[] = ['api.github.com', 'api.bitbucket.org', 'raw.githubusercontent.com', 'localhost', '127.0.0.1', '::1'];
+
+/**
+ * A host as it is stored and compared, the same on both sides: lower case, without brackets around an IPv6 address,
+ * without a port, without a trailing dot. Two hosts match only when their normal forms are equal: `api.example.com`
+ * does not cover `x.api.example.com` (no suffix matching).
+ */
+export function normalizeHost(host: string): string {
+  let h = host.trim().toLowerCase();
+  if (h.startsWith('[')) { const end = h.indexOf(']'); h = end < 0 ? h.slice(1) : h.slice(1, end); }
+  else if (h.split(':').length === 2) h = h.slice(0, h.indexOf(':'));   // one colon: host:port; more: a bare IPv6 address
+  return h.replace(/\.+$/, '');
+}
 
 export interface GuardEnv {
   /** The agent's working copy (or the directory with its copies): paths inside it are its own. */
@@ -81,7 +101,7 @@ interface Ctx {
   src: Buffer;
   depth: number;
   /** Set inside `ssh host "<cmd>"`: the host and the place the project gives it. */
-  remote: { host: string; place: Place | null } | null;
+  remote: { host: string; place: Place | null; prod: ProdHost | null } | null;
   /** Under xargs or find -exec: the command runs for many inputs. */
   bulk: boolean;
   /** Under xargs: more arguments are appended to the command. */
@@ -147,11 +167,19 @@ function decl(d: DeclClause, c: Ctx) {
 
 const WRITE_REDIRS = new Set([63, 64, 66, 69, 70, 74, 75, 76, 77]);
 const DEV_OK = /^\/dev\/(null|stdout|stderr|fd\/\d+)$/;
+/** `<` and `<&` (with a file, not a descriptor): a file read into the command. */
+const READ_REDIR = 65; const DUP_IN = 67;
 
 async function redirect(r: Redirect, c: Ctx) {
   await visit(r.word, c); await visit(r.hdoc, c);
   if (!r.word) return;
   const a = argOf(r.word);
+  const prod = c.remote?.prod;
+  const fromFile = r.op === READ_REDIR || (r.op === DUP_IN && !(a.lit !== null && /^(\d+-?|-)$/.test(a.lit)));
+  if (prod && fromFile && !prodPathOk(pathText(a), a.pattern !== null, c, prod.folders)) {
+    push(c, textOf(c, r), ax('read', null, 'reversible'), `a redirect reads outside /var/log and the project folders: ${pathText(a) ?? '(computed)'} on prod host ${c.remote!.host}`);
+    return;
+  }
   const toFile = WRITE_REDIRS.has(r.op) || (r.op === 68 && a.lit !== null && !/^(\d+-?|-)$/.test(a.lit));
   if (!toFile) return;
   const text = textOf(c, r);
@@ -300,7 +328,9 @@ async function run(args: Arg[], c: Ctx, text: string): Promise<void> {
   if (name === 'find') return find(rest, c, text);
   if (name === 'cd' || name === 'pushd' || name === 'popd') {
     const d = rest.find((x) => !isOpt(x));
-    c.dir.cur = name === 'popd' || d?.lit === '-' ? null : !d ? os.homedir() : d.lit === null ? null : resolveFrom(c.dir.cur, d.lit);
+    // on a remote host its home is not this machine's: a cd there is to an unknown directory
+    const home = !d || (d.lit?.startsWith('~') ?? false);
+    c.dir.cur = name === 'popd' || d?.lit === '-' || (c.remote && home) ? null : !d ? os.homedir() : d.lit === null ? null : resolveFrom(c.dir.cur, d.lit);
     push(c, text, ax('read', 'local', 'reversible'), 'changes the directory');
     return;
   }
@@ -766,8 +796,7 @@ function ghApi(args: Arg[], c: Ctx, text: string) {
 // ------------------------------------------------------------------ http
 function hostPlace(host: string, c: Ctx): Place {
   const p = c.env.hosts.place(host);
-  if (p === 'prod') return 'prod';
-  return p === 'ext.listed' || LISTED_HOSTS.includes(host) ? 'ext.listed' : 'ext.other';
+  return p === 'prod' ? 'prod' : p === 'ext.listed' ? 'ext.listed' : 'ext.other';
 }
 
 /** The host of a URL word; null when the host itself is computed. `tail`: a computed part after a literal host. */
@@ -909,9 +938,10 @@ async function ssh(rest: Arg[], c: Ctx, text: string) {
   if (words.some((w) => w.lit === null)) { unknown(c, text, 'the remote command is computed'); return; }
   if (c.depth + 1 > MAX_DEPTH) { unknown(c, text, `nested deeper than ${MAX_DEPTH} levels`); return; }
   const place = c.env.hosts.place(host);
+  const remote = { host, place, prod: place === 'prod' ? (c.env.hosts.prod?.(host) ?? { folders: [], services: [] }) : null };
   const before = c.parts.length;
-  await parseInto(words.map((w) => w.lit).join(' '), { ...c, depth: c.depth + 1, remote: { host, place }, dir: { cur: null } });
-  if (c.parts.length === before) push({ ...c, remote: { host, place } }, text, ax('read', 'local', 'reversible'), `ssh to ${host}`);
+  await parseInto(words.map((w) => w.lit).join(' '), { ...c, depth: c.depth + 1, remote, dir: { cur: null } });
+  if (c.parts.length === before) push({ ...c, remote }, text, ax('read', 'local', 'reversible'), `ssh to ${host}`);
 }
 
 const REMOTE_READ = new Set(['cat', 'ls', 'tail', 'head', 'grep', 'df', 'free', 'uptime', 'ps', 'journalctl', 'cd']);
@@ -919,32 +949,193 @@ const REMOTE_GONE = new Set(['rm', 'reboot', 'shutdown', 'dd']);
 const COMPOSE_VAL = new Set(['-f', '--file', '-p', '--project-name', '--env-file', '--profile', '--project-directory', '-H', '--host', '--context']);
 const positional = (args: Arg[]) => { const out: (string | null)[] = []; for (let i = 0; i < args.length; i++) { const a = args[i]!; if (isOpt(a)) { if (COMPOSE_VAL.has(a.lit!)) i++; continue; } out.push(a.lit); } return out; };
 
-/** A program on a remote host: what it does there is known only for a short list. */
+/** Remote reads that name paths: on a prod host each path must lie under `/var/log` or a folder of the project. */
+const PROD_PATH_READ = new Set(['cat', 'ls', 'tail', 'head', 'grep', 'journalctl']);
+/**
+ * Whether a value of grep's `-d`/`--directories` may mean `recurse`: grep takes any unambiguous prefix of `read`, `skip`
+ * or `recurse` (`-d rec` recurses). Only a value that can be nothing but `read` or `skip` is not; a computed one may be.
+ */
+const dirRecurses = (v: string | null | undefined) => !(v && ((v.length >= 3 && 'read'.startsWith(v)) || 'skip'.startsWith(v)));
+/** The long options of GNU grep, by their full names: an abbreviation is resolved against them. */
+const GREP_LONG = ['--extended-regexp', '--fixed-strings', '--basic-regexp', '--perl-regexp', '--regexp', '--file', '--ignore-case', '--no-ignore-case', '--word-regexp',
+  '--line-regexp', '--null-data', '--no-messages', '--invert-match', '--version', '--help', '--max-count', '--byte-offset', '--line-number', '--line-buffered', '--with-filename',
+  '--no-filename', '--label', '--only-matching', '--quiet', '--silent', '--binary-files', '--text', '--directories', '--devices', '--recursive', '--dereference-recursive',
+  '--include', '--exclude', '--exclude-from', '--exclude-dir', '--files-without-match', '--files-with-matches', '--count', '--initial-tab', '--null', '--before-context',
+  '--after-context', '--context', '--color', '--colour', '--binary', '--group-separator', '--no-group-separator', '--fixed-regexp', '--unix-byte-offsets'];
+/** The long options of journalctl that only read the journal, by their full names. */
+const JOURNAL_READ_LONG = new Set(['--unit', '--user-unit', '--lines', '--boot', '--priority', '--since', '--until', '--output', '--identifier', '--follow', '--no-pager', '--reverse',
+  '--no-hostname', '--utc', '--all', '--quiet', '--catalog', '--pager-end', '--grep', '--case-sensitive', '--facility', '--list-boots', '--disk-usage', '--output-fields', '--no-full',
+  '--full', '--system', '--user', '--dmesg', '--merge', '--show-cursor', '--after-cursor', '--cursor', '--file', '--directory', '--header', '--field', '--fields', '--verify',
+  '--list-catalog', '--no-tail', '--help', '--version']);
+/** Options whose value is a file the program reads: it must lie in the allowed folders too. */
+const PROD_FILE_OPTS: Record<string, string[]> = { grep: ['-f', '--file', '--exclude-from', '--include-from'], journalctl: ['--file', '-i', '-D', '--directory'] };
+/** Their options that take the next word as a value. */
+const PROD_READ_VAL: Record<string, Set<string>> = {
+  tail: new Set(['-n', '-c', '--lines', '--bytes', '-s', '--sleep-interval', '--pid']), head: new Set(['-n', '-c', '--lines', '--bytes']),
+  grep: new Set(['-e', '--regexp', '-f', '--file', '-m', '--max-count', '-A', '-B', '-C', '--after-context', '--before-context', '--context', '--include', '--exclude', '--exclude-dir', '--label', '-d', '--directories', '-D', '--devices', '--exclude-from', '--include-from']),
+  // not -n/--lines or -b/--boot: their value is optional, so the next word may be another option (`-b --file X`)
+  journalctl: new Set(['--file', '-i', '-D', '--directory', '-u', '--unit', '--user-unit', '-p', '--priority', '-S', '--since', '-U', '--until', '-o', '--output', '-t', '--identifier',
+    '-g', '--grep', '-F', '--field', '-c', '--cursor', '--after-cursor', '-M', '--machine', '--output-fields', '--facility', '--namespace']),
+  ls: new Set(['-I', '--ignore', '-w', '--width', '-T', '--tabsize', '--format', '--sort', '--time', '--hide', '--block-size', '--quoting-style', '--time-style', '--indicator-style']),
+  cat: new Set(),
+};
+/** Where any prod host may be read: its logs. */
+const PROD_LOGS = '/var/log';
+const unitName = (u: string) => u.replace(/\.service$/, '');
+
+/**
+ * Whether every path a remote read names on a prod host lies in `/var/log` or a project folder. A relative path
+ * counts only after a known remote `cd`; a computed path, a `~` (whose home on that host is not known) or a glob that
+ * can climb out with `..` lies nowhere known. `ls` alone lists where it stands; the others alone read their input.
+ */
+function prodPathsInside(name: string, rest: Arg[], c: Ctx, folders: string[]): { ok: boolean; shown: string } {
+  const VAL = PROD_READ_VAL[name]!; const files: Arg[] = []; let pattern = name === 'grep'; let ended = false;
+  // grep -r without a file searches where it stands, as `ls` alone lists it
+  let recursive = false; let unknownOpt = false;
+  // files named by options (`grep -f FILE`, `journalctl --file FILE`): read too
+  const optFiles: { text: string | null; glob: boolean }[] = [];
+  const seen = (opt: string, value: string | null | undefined) => {
+    // journalctl expands its --file values as globs (a `.*` component can be `..`); grep reads -f as it is
+    if (PROD_FILE_OPTS[name]?.includes(opt)) optFiles.push({ text: value ?? null, glob: name === 'journalctl' && value != null && /[*?[]/.test(value) });
+    if (name !== 'grep') return;
+    if (['-e', '--regexp', '-f', '--file'].includes(opt)) pattern = false;
+    if (['-r', '-R', '--recursive', '--dereference-recursive'].includes(opt) || ((opt === '-d' || opt === '--directories') && dirRecurses(value))) recursive = true;
+  };
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i]!;
+    if (!ended && isOpt(a)) {
+      const l = a.lit!;
+      if (l === '--') { ended = true; continue; }
+      if (l.startsWith('--')) {
+        let opt = l.split('=')[0]!;
+        // GNU grep takes any unambiguous prefix of a long option (`--regex=X` is `--regexp=X`, `--recursiv` is
+        // `--recursive`): an exact name wins, a unique prefix is that option, anything else is not known, so not a read
+        if (name === 'grep' && !GREP_LONG.includes(opt)) {
+          // --color and --colour are one option: a prefix of both is not ambiguous
+          const full = [...new Set(GREP_LONG.filter((f) => f.startsWith(opt)).map((f) => (f === '--colour' ? '--color' : f)))];
+          if (full.length !== 1) { unknownOpt = true; continue; }
+          opt = full[0]!;
+        }
+        const takes = VAL.has(opt);
+        const value = l.includes('=') ? l.slice(l.indexOf('=') + 1) : takes ? rest[i + 1]?.lit : undefined;
+        if (takes && !l.includes('=')) i++;
+        seen(opt, value);
+        continue;
+      }
+      // a cluster of short options (`-rn`, `-ie PATTERN`, `-n50`): the first that takes a value takes the rest of the word, or the next word
+      for (let k = 1; k < l.length; k++) {
+        const opt = `-${l[k]}`;
+        if (!VAL.has(opt)) { seen(opt, undefined); continue; }
+        const inline = l.slice(k + 1);
+        const value = inline || rest[i + 1]?.lit;
+        if (!inline) i++;
+        seen(opt, value);
+        break;
+      }
+      continue;
+    }
+    if (pattern) { pattern = false; continue; }
+    // journalctl takes no files as words: a word is a match (`_SYSTEMD_UNIT=x`)
+    if (name !== 'journalctl') files.push(a);
+  }
+  const targets: { text: string | null; glob: boolean }[] = files.map((a) => ({ text: pathText(a), glob: a.pattern !== null }));
+  if (!targets.length && (name === 'ls' || recursive)) targets.push({ text: '.', glob: false });
+  targets.push(...optFiles);
+  const ok = targets.every(({ text, glob }) => prodPathOk(text, glob, c, folders));
+  return { ok: ok && !unknownOpt, shown: targets.map((t) => t.text ?? '(computed)').join(' ') };
+}
+
+/** Whether a path read on a prod host lies under `/var/log` or a project folder (see `prodPathsInside`). */
+function prodPathOk(text: string | null, glob: boolean, c: Ctx, folders: string[], base: string | null = c.dir.cur): boolean {
+  if (text === null || text.startsWith('~') || (glob && text.split('/').some(matchesDotDot))) return false;
+  const p = resolveFrom(base, text);
+  return p !== null && [PROD_LOGS, ...folders].some((r) => inside(p, r));
+}
+
+/**
+ * A program on a remote host: what it does there is known only for a short list. On a prod host of the project its
+ * lists decide too: reads under `/var/log` or a project folder are `prod.read`, a restart of a listed service is
+ * `prod.change`; a path or a service outside the lists has no place the project gave it, so it is `unknown`.
+ */
 function remoteRule(name: string, rest: Arg[], c: Ctx, text: string) {
   const pos = positional(rest); const [p1, p2] = pos;
-  const host = c.remote!.host;
+  const host = c.remote!.host; const prod = c.remote!.prod;
   const read = () => push(c, text, ax('read', 'local', 'reversible'), `${name} reads on ${host}`);
   const what = p1 ? `${name} ${p1}` : name;
   const change = () => push(c, text, ax('write', 'local', 'reversible'), `${what} changes ${host}`);
   const gone = () => push(c, text, ax('delete', 'local', 'irreversible'), `${what} cannot be undone on ${host}`);
+  const outside = (action: Action, why: string) => push(c, text, ax(action, null, 'reversible'), `${why} on prod host ${host}`);
+  const listed = (units: (string | null)[]) => units.length > 0 && units.every((u) => u !== null && prod!.services.some((s) => unitName(s) === unitName(u)));
+  if (prod && name === 'journalctl') {
+    // journalctl that deletes archived journals, or changes the journal or writes a file, is not a read
+    const opts = rest.map((a) => a.lit?.split('=')[0] ?? '');
+    if (opts.some((o) => o.startsWith('--vacuum-'))) return gone();
+    // getopt_long takes any unambiguous prefix (`--cursor-f`, `--rot`): only the full names of known reads count, any
+    // other long option (an abbreviation, a writing one, --root or --image) and any computed word is not a read
+    const w = rest.find((a, k) => a.lit === null ? true : a.lit.startsWith('--') && a.lit !== '--' && !JOURNAL_READ_LONG.has(opts[k]!));
+    if (w) return outside('write', `journalctl ${w.lit === null ? '(computed)' : opts[rest.indexOf(w)]}: not a known read of the journal`);
+    // a `--` may be the value of an option before it (`--grep -- --file X`), and then what follows is still parsed as
+    // options: an option word after a bare `--` is not taken for a match
+    const end = rest.findIndex((a) => a.lit === '--');
+    if (end >= 0 && rest.slice(end + 1).some((a) => a.lit !== null && a.lit.startsWith('-'))) return outside('read', 'journalctl: an option after --, which may still be read as one');
+  }
+  if (prod && PROD_PATH_READ.has(name)) {
+    const r = prodPathsInside(name, rest, c, prod.folders);
+    return r.ok ? read() : outside('read', `${name} reads outside /var/log and the project folders: ${r.shown}`);
+  }
   if (REMOTE_READ.has(name)) return read();
   if (REMOTE_GONE.has(name) || name.startsWith('mkfs')) return gone();
   if (name === 'systemctl') {
-    if (['status', 'show', 'is-active', 'list-units'].includes(p1 ?? '')) return read();
-    if (['restart', 'start', 'stop', 'reload'].includes(p1 ?? '')) return change();
+    const units = pos.slice(1);
+    if (['status', 'show', 'is-active', 'list-units'].includes(p1 ?? '')) return prod && units.length && !listed(units) ? outside('read', `${what}: a unit the project does not list`) : read();
+    if (['restart', 'start', 'stop', 'reload'].includes(p1 ?? '')) return prod && !listed(units) ? outside('write', `${what}: ${units.length ? 'a unit the project does not list' : 'no unit named'}`) : change();
   }
-  if (name === 'service' && ['restart', 'reload', 'start', 'stop'].includes(p2 ?? '')) return change();
-  if (name === 'nginx' && rest.some((a, k) => a.lit === '-s' && rest[k + 1]?.lit === 'reload')) return change();
+  if (name === 'service' && ['restart', 'reload', 'start', 'stop'].includes(p2 ?? '')) return prod && !listed([p1 ?? null]) ? outside('write', `${what}: a service the project does not list`) : change();
+  if (name === 'service' && prod && p2 === 'status') return listed([p1 ?? null]) ? read() : outside('read', `${what}: a service the project does not list`);
+  if (name === 'nginx' && rest.some((a, k) => a.lit === '-s' && rest[k + 1]?.lit === 'reload')) return prod && !listed(['nginx']) ? outside('write', 'nginx reload: nginx is not a service the project lists') : change();
+  if (name === 'git' && prod) {
+    // a repository read on a prod host: only inside a project folder (`-C` or a known remote cd says where)
+    let dir = c.dir.cur; let k = 0;
+    for (; k < rest.length && isOpt(rest[k]); k++) {
+      const l = rest[k]!.lit!;
+      if (l === '-C') { const d = rest[++k]?.lit; dir = d == null || d.startsWith('~') ? null : resolveFrom(dir, d); }
+      // a config given here (core.pager, core.fsmonitor, diff.external…) or another git program can run any command
+      else if (l.startsWith('-c') || /^--(config-env|exec-path)/.test(l)) return outside('write', `git ${l}: a configuration that can run a program`);
+      else if (/^--(git-dir|work-tree)/.test(l)) dir = null;
+    }
+    const sub = rest[k]?.lit ?? '';
+    if (['log', 'status', 'show', 'diff'].includes(sub)) {
+      if (dir === null || !prod.folders.some((f) => inside(dir, f))) return outside('read', `git ${sub} outside the project folders`);
+      const args = rest.slice(k + 1);
+      if (args.some((a) => a.lit !== null && /^--output(=|$)/.test(a.lit))) return outside('write', `git ${sub} --output writes a file`);
+      // --no-index compares any two files on disk, and `git diff` falls into the same mode by itself for a path outside
+      // the working tree: every operand that is a path (with --no-index, every operand; without it, an absolute one, a
+      // `~` or one that climbs with `..`, or a computed one) must lie in the folders, or be /dev/null
+      if (sub === 'diff') {
+        const noIndex = args.some((a) => a.lit === '--no-index');
+        const reaches = (a: Arg) => noIndex || a.lit === null || /^[/~]/.test(a.lit) || a.lit.split('/').includes('..');
+        // after `--` every word is an operand, even one that starts with `-`
+        const end = args.findIndex((a) => a.lit === '--');
+        const operands = end < 0 ? args.filter((a) => !isOpt(a)) : [...args.slice(0, end).filter((a) => !isOpt(a)), ...args.slice(end + 1)];
+        const files = operands.filter((a) => a.lit !== '/dev/null' && reaches(a));
+        // git resolves a relative operand from where it runs: the `-C` directory, not the remote cd
+        if (!files.every((a) => prodPathOk(pathText(a), a.pattern !== null, c, prod.folders, dir))) return outside('read', `git diff reads a file outside /var/log and the project folders`);
+      }
+      return read();
+    }
+  }
   if (name === 'git' && ['log', 'status', 'show', 'diff'].includes(p1 ?? '')) return read();
   const compose = name === 'docker-compose' ? pos : name === 'docker' && p1 === 'compose' ? pos.slice(1) : null;
   if (compose) {
     const v = compose[0] ?? '';
     if (['ps', 'logs'].includes(v)) return read();
-    if (['up', 'pull', 'restart'].includes(v)) return change();
+    if (['up', 'pull', 'restart'].includes(v)) return prod && !listed(compose.slice(1)) ? outside('write', `compose ${v}: ${compose.length > 1 ? 'a service the project does not list' : 'no service named, so all of them'}`) : change();
     if (v === 'down') return gone();
   } else if (name === 'docker') {
     if (['ps', 'logs', 'inspect', 'images'].includes(p1 ?? '')) return read();
-    if (['restart', 'start', 'stop', 'pull'].includes(p1 ?? '')) return change();
+    if (['restart', 'start', 'stop'].includes(p1 ?? '')) return prod && !listed(pos.slice(1)) ? outside('write', `${what}: a container the project does not list`) : change();
+    // an image pulled on a prod host: its name (without registry and tag) must be a listed service
+    if (p1 === 'pull') return prod && !listed(pos.slice(1).map((im) => im?.split('/').pop()!.replace(/[:@].*$/, '') ?? null)) ? outside('write', 'docker pull: an image of no service the project lists') : change();
     if (['rm', 'rmi'].includes(p1 ?? '') || (p1 === 'system' && p2 === 'prune') || (p1 === 'volume' && p2 === 'rm')) return gone();
   }
   push(c, text, ax('write', 'local', null), `what ${name} does on ${host} is not known`);

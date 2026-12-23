@@ -87,6 +87,10 @@ describe('changed', () => {
     db.update('tasks', landing.id, { intake: { ready: true, gaps: [] } });
     await team.exec.start(landing.id, dasha.id, 'сделай'); await team.exec.sync(); team.setTaskStatus(landing.id, 'done', OWNER);
     const role = db.one<{ id: string }>('roles', "name = 'pm'")!;
+    // the guard's table: a host of each list to remove, and a log row to mark
+    const prodHost = team.guardHosts.setProdHost({ projectId: P, host: '198.51.100.7', folders: ['/srv/demo'], services: ['demo-api'] });
+    const listedHost = team.guardHosts.addListed({ host: 'status.example.com', projectId: P });
+    db.insert('guard_checks', { id: 'gc_mark', at: now(), toolUseId: null, command: 'git push origin feat', class: 'repo.write', parts: [], source: 'parser', decision: 'shadow', mode: 'current', agentId: dasha.id, role: 'developer', projectId: P, taskId: null, why: null, parserVersion: 'x', classesVersion: 1, level: 2, sample: false });
 
     const cases: { route: string; run: () => Promise<{ status: number }>; want: Want[] | 'none'; note?: string }[] = [
       { route: 'POST /api/assignments/:id/pin', run: () => call('POST', `/assignments/${assignment.id}/pin`, { pinned: true }), want: [{ kind: 'assignment', id: null }] },
@@ -123,6 +127,13 @@ describe('changed', () => {
       { route: 'POST /api/decisions/:id/resume', run: () => call('POST', `/decisions/${dLater.id}/resume`), want: [{ kind: 'decision', id: dLater.id, projectId: P }] },
       { route: 'POST /api/decisions/:id/cancel', run: () => call('POST', `/decisions/${dCancel.id}/cancel`, {}), want: [{ kind: 'decision', id: dCancel.id, projectId: P }] },
       { route: 'POST /api/autonomy', run: () => call('POST', '/autonomy', { roleId: role.id, klass: 'process', level: 2, projectId: P }), want: [{ kind: 'meta', id: 'autonomy', projectId: P }] },
+      { route: 'POST /api/guard/levels', run: () => call('POST', '/guard/levels', { klass: 'repo.write', role: 'developer', level: 3, projectId: P }), want: [{ kind: 'meta', id: 'guard-table', projectId: P }] },
+      { route: 'POST /api/guard/allow-always', run: () => call('POST', '/guard/allow-always', { klass: 'repo.read', on: true }), want: [{ kind: 'meta', id: 'guard-table' }] },
+      { route: 'POST /api/guard/prod-hosts', run: () => call('POST', '/guard/prod-hosts', { projectId: P, host: '203.0.113.10', folders: ['/srv/orders'], services: ['orders-api'] }), want: [{ kind: 'meta', id: 'guard-table', projectId: P }] },
+      { route: 'DELETE /api/guard/prod-hosts/:id', run: () => call('DELETE', `/guard/prod-hosts/${prodHost.id}`), want: [{ kind: 'meta', id: 'guard-table' }] },
+      { route: 'POST /api/guard/listed-hosts', run: () => call('POST', '/guard/listed-hosts', { host: 'docs.example.org', projectId: null }), want: [{ kind: 'meta', id: 'guard-table' }] },
+      { route: 'DELETE /api/guard/listed-hosts/:id', run: () => call('DELETE', `/guard/listed-hosts/${listedHost.id}`), want: [{ kind: 'meta', id: 'guard-table' }] },
+      { route: 'POST /api/guard/checks/:id/reviewed', run: () => call('POST', '/guard/checks/gc_mark/reviewed', { reviewed: true }), want: [{ kind: 'meta', id: 'guard', projectId: P }] },
       { route: 'POST /api/messages/:id/approve', run: () => call('POST', `/messages/${mApprove.id}/approve`, {}), want: [{ kind: 'message', id: mApprove.id, projectId: P }] },
       { route: 'POST /api/messages/:id/reject', run: () => call('POST', `/messages/${mReject.id}/reject`, { reason: 'нет' }), want: [{ kind: 'message', id: mReject.id, projectId: P }] },
       { route: 'POST /api/reports/:id/settle', run: () => call('POST', `/reports/${report.id}/settle`, {}), want: [{ kind: 'meta', projectId: P }] },

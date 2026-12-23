@@ -6,8 +6,8 @@
 export type Action = 'read' | 'write' | 'delete' | 'send' | 'deploy';
 /**
  * Where the part acts. `local`: the working copy and this machine; `repo`: a git remote by name, and `gh`; `prod`: a
- * host the project marks as production; `ext.listed`: a listed outside host (`LISTED_HOSTS`) or one the project marks
- * as its own; `ext.other`: any other outside host.
+ * host the project marks as production; `ext.listed`: an outside host on the listed-hosts table (global or the
+ * project's own); `ext.other`: any other outside host.
  */
 export type Place = 'local' | 'repo' | 'prod' | 'ext.listed' | 'ext.other';
 export type Reversibility = 'reversible' | 'irreversible';

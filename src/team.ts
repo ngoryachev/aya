@@ -11,6 +11,8 @@ import { Schedules } from './schedules.js';
 import { Alarms } from './alarms.js';
 import { KnowledgeBase } from './knowledge.js';
 import { Goals } from './goals.js';
+import { GuardTable } from './guard/table.js';
+import { GuardHosts } from './guard/hosts.js';
 
 export class TeamError extends Error { constructor(message: string, public status = 400) { super(message); } }
 
@@ -50,6 +52,9 @@ export class Team {
   readonly alarms: Alarms;
   readonly knowledge: KnowledgeBase;
   readonly goals: Goals;
+  /** The guard's class table and the hosts it knows. */
+  readonly guardTable: GuardTable;
+  readonly guardHosts: GuardHosts;
   readonly auditRate: number;
   readonly random: () => number;
   private listeners = new Set<(e: TeamEvent) => void>();
@@ -66,6 +71,8 @@ export class Team {
     this.alarms = new Alarms(this);
     this.knowledge = new KnowledgeBase(this);
     this.goals = new Goals(this);
+    this.guardTable = new GuardTable(this);
+    this.guardHosts = new GuardHosts(this);
   }
 
   // ------------------------------------------------------------------ events
