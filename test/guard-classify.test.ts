@@ -303,7 +303,10 @@ describe('classifier: a prod host of the project, by its folders and services', 
     expect(await cls('ssh 203.0.113.10 "docker pull"')).toBe('unknown');
     expect(await cls('ssh 203.0.113.10 "cd /srv/orders && git log -n 5"')).toBe('prod.read');
     expect(await cls('ssh 203.0.113.10 "git -C /srv/orders status"')).toBe('prod.read');
-    for (const cmd of ['git log', 'cd /root && git log', 'git -C /etc/x log', 'git --git-dir=/etc/x log', 'cd /srv/orders && git -C ~/x diff'])
+    expect(await cls('ssh 203.0.113.10 "cd /srv/orders && git diff --no-index a.yml /dev/null"')).toBe('prod.read');
+    for (const cmd of ['git log', 'cd /root && git log', 'git -C /etc/x log', 'git --git-dir=/etc/x log', 'cd /srv/orders && git -C ~/x diff',
+      'cd /srv/orders && git -c core.pager=x log', 'git -C /srv/orders -ccore.fsmonitor=x status', 'cd /srv/orders && git --config-env=core.pager=X log',
+      'cd /srv/orders && git diff --no-index /etc/shadow /dev/null', 'cd /srv/orders && git log --output=/etc/x'])
       expect(await cls(`ssh 203.0.113.10 "${cmd}"`), cmd).toBe('unknown');
     // elsewhere these stay as before
     expect(await cls('ssh status.example.com "git log"')).toBe('ext.read');

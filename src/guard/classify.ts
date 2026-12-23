@@ -1058,11 +1058,22 @@ function remoteRule(name: string, rest: Arg[], c: Ctx, text: string) {
     for (; k < rest.length && isOpt(rest[k]); k++) {
       const l = rest[k]!.lit!;
       if (l === '-C') { const d = rest[++k]?.lit; dir = d == null || d.startsWith('~') ? null : resolveFrom(dir, d); }
-      else if (l === '-c') k++;
+      // a config given here (core.pager, core.fsmonitor, diff.external…) or another git program can run any command
+      else if (l.startsWith('-c') || /^--(config-env|exec-path)/.test(l)) return outside('write', `git ${l}: a configuration that can run a program`);
       else if (/^--(git-dir|work-tree)/.test(l)) dir = null;
     }
     const sub = rest[k]?.lit ?? '';
-    if (['log', 'status', 'show', 'diff'].includes(sub)) return dir !== null && prod.folders.some((f) => inside(dir, f)) ? read() : outside('read', `git ${sub} outside the project folders`);
+    if (['log', 'status', 'show', 'diff'].includes(sub)) {
+      if (dir === null || !prod.folders.some((f) => inside(dir, f))) return outside('read', `git ${sub} outside the project folders`);
+      const args = rest.slice(k + 1);
+      if (args.some((a) => a.lit !== null && /^--output(=|$)/.test(a.lit))) return outside('write', `git ${sub} --output writes a file`);
+      // --no-index compares any two files on disk: they must lie in the folders (or be /dev/null)
+      if (args.some((a) => a.lit === '--no-index')) {
+        const files = args.filter((a) => !isOpt(a) && a.lit !== '--');
+        if (!files.every((a) => a.lit === '/dev/null' || prodPathOk(pathText(a), a.pattern !== null, c, prod.folders))) return outside('read', `git ${sub} --no-index reads outside /var/log and the project folders`);
+      }
+      return read();
+    }
   }
   if (name === 'git' && ['log', 'status', 'show', 'diff'].includes(p1 ?? '')) return read();
   const compose = name === 'docker-compose' ? pos : name === 'docker' && p1 === 'compose' ? pos.slice(1) : null;
