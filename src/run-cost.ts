@@ -1,6 +1,4 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { SqlValue } from './db.js';
 
 /**
  * What agent turns cost: count, mean and median of the cost, the number of model turns and the tokens of finished
@@ -21,21 +19,13 @@ export interface RunCostGroup {
 }
 export interface RunCostReport { total: RunCostGroup | null; byDay: RunCostGroup[]; byRole: RunCostGroup[]; byAgent: RunCostGroup[] }
 
+/** What the report reads through: a connection opened read-only (`openReadOnly` in db.ts). */
+export interface SqlReader { prepare(sql: string): { all(...params: SqlValue[]): unknown[] } }
+
 const TOKEN_COLS = ['input_tokens', 'output_tokens', 'cache_creation_tokens', 'cache_read_tokens'] as const;
 
-/** Opens a database file read-only, with `archive.db` next to it attached when it exists (a missing one is not created). */
-export function openReadOnly(file: string): { db: DatabaseSync; archive: boolean } {
-  if (!fs.existsSync(file)) throw new Error(`no database at ${file}`);
-  const db = new DatabaseSync(file, { readOnly: true });
-  const archiveFile = path.join(path.dirname(file), 'archive.db');
-  let archive = false;
-  // an attached database is opened with the flags of the main connection: read-only as well
-  if (fs.existsSync(archiveFile)) { db.prepare('ATTACH DATABASE ? AS archive').run(archiveFile); archive = true; }
-  return { db, archive };
-}
-
 /** The finished runs of the working table and, when attached, of the archive; since `days` before `now` when given. */
-export function loadRuns(db: DatabaseSync, opts: { days?: number; now?: Date; archive?: boolean } = {}): RunCostRow[] {
+export function loadRuns(db: SqlReader, opts: { days?: number; now?: Date; archive?: boolean } = {}): RunCostRow[] {
   const attached = (db.prepare('PRAGMA database_list').all() as { name: string }[]).some((d) => d.name === 'archive');
   // the archive is read when it is attached, unless asked not to
   const schemas = ['main', ...(attached && opts.archive !== false ? ['archive'] : [])];

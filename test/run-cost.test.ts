@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { Db, newId } from '../src/db.js';
-import { aggregateRunCost, formatRunCost, loadRuns, openReadOnly, type RunCostRow } from '../src/run-cost.js';
+import { Db, newId, openReadOnly } from '../src/db.js';
+import { aggregateRunCost, formatRunCost, loadRuns, type RunCostRow } from '../src/run-cost.js';
 import { usageOf } from '../src/sdk-runner.js';
 
 const row = (o: Partial<RunCostRow>): RunCostRow => ({

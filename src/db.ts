@@ -329,6 +329,19 @@ export function parseWrite(sql: string, params: SqlValue[]): WriteInfo | null {
   return { table: (m[1] ?? m[2] ?? m[3])!, id: cols.id != null ? String(cols.id) : null, cols };
 }
 
+/**
+ * Opens a database file read-only, for reports that must not change it: no migration, no archive created. `archive.db`
+ * next to it is attached when it exists; an attached database is opened with the flags of the main connection, read-only too.
+ */
+export function openReadOnly(file: string): { db: DatabaseSync; archive: boolean } {
+  if (!fs.existsSync(file)) throw new Error(`no database at ${file}`);
+  const db = new DatabaseSync(file, { readOnly: true });
+  const archiveFile = path.join(path.dirname(file), 'archive.db');
+  const archive = fs.existsSync(archiveFile);
+  if (archive) db.prepare('ATTACH DATABASE ? AS archive').run(archiveFile);
+  return { db, archive };
+}
+
 export interface DbOptions {
   /**
    * Where the attached archive lives: next to the database by default, in memory for an in-memory database.
