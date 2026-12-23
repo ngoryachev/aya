@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { compressAnswer, validate, type PassInput, type ValidateCtx } from '../src/memory/schema.js';
+import { compressAnswer, restoredFrom, validate, type PassInput, type ValidateCtx } from '../src/memory/schema.js';
 import type { MemoryTopic } from '../src/types.js';
 import { plainAnswer } from './fakes.js';
 import { memTeam, goLive } from './memory-fixture.js';
@@ -185,6 +185,15 @@ describe('memory pass answer: checks in code', () => {
     expect(only.ok && only.result.changes[0]!.from_hashes).toEqual([H(6)]);
     // an entry that never went into that topic cannot be named
     expect(code(mut((a) => { a.changes[0].from = [H(6)]; }), withBase(ctxOf()))).toBe('change_from');
+  });
+
+  it('restoredFrom: recorded provenance decides; without it only a word-for-word match ties a restored text to an entry', () => {
+    const fri = { hash: H(3), text: '- 2026-03-02 [выкладка]: Выкладка по пятницам.' };
+    expect(restoredFrom({ before: 'Выкладка по пятницам.', from: [H(4)] }, fri)).toBe(false);   // recorded: another entry
+    expect(restoredFrom({ before: 'Что угодно.', from: [H(3)] }, fri)).toBe(true);
+    expect(restoredFrom({ before: 'Выкладка  по пятницам.' }, fri)).toBe(true);
+    expect(restoredFrom({ before: 'Склад в Твери закрыт по понедельникам.' }, { hash: H(5), text: '- 2026-03-02: Склад в Твери закрыт по субботам.' })).toBe(false);
+    expect(restoredFrom({ before: 'Выкладку делаем по пятницам.' }, fri)).toBe(false);   // a retelling needs recorded provenance
   });
 
   it('the JSON schema the model is held to is the zod schema', () => {
