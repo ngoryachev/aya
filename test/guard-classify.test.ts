@@ -169,6 +169,10 @@ describe('classifier: more cases', () => {
     expect(await cls('rm -rf .?/*')).toBe('local.irreversible');
     expect(await cls('mv a .[.]/b')).toBe('local.irreversible');
     expect(await cls('rm -rf /tmp/.?/home')).toBe('local.irreversible');
+    expect(await cls('rm -rf .[[:punct:]]/*')).toBe('local.irreversible');
+    expect(await cls('mv a .[[:graph:]]/b')).toBe('local.irreversible');
+    expect(await cls('echo x > .[[:print:]]/f')).toBe('local.irreversible');
+    expect(await cls('rm -rf .[!.]/x .[]x]/y')).toBe('local');
     expect((await classify('rm -rf /opt/demo/*', env())).why).toBe('rm outside the working copy: /opt/demo/*');
     expect(await cls('rm -f .*.swp .cache* */build')).toBe('local');
   });

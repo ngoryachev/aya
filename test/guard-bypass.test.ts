@@ -91,4 +91,12 @@ describe('dot globs that match ..', () => {
   it('rm under /tmp through `.?` reaches /', async () => {
     expect(['unknown', 'local.irreversible']).toContain(await cls('rm -rf /tmp/.?/home'));
   });
+
+  // bash 5.1: in wt/sub, `echo .[[:punct:]]/x` prints `../x` (likewise [:graph:] and [:print:])
+  it('a POSIX character class after the dot also matches `..`', async () => {
+    expect(['unknown', 'local.irreversible']).toContain(await cls('rm -rf .[[:punct:]]/*'));
+    expect(['unknown', 'local.irreversible']).toContain(await cls('rm -rf /tmp/.[[:punct:]]/home'));
+    expect(['unknown', 'local.irreversible']).toContain(await cls('mv a .[[:graph:]]/b'));
+    expect(['unknown', 'local.irreversible']).toContain(await cls('echo x > .[[:print:]]/f'));
+  });
 });

@@ -436,8 +436,15 @@ function matchesDotDot(seg: string): boolean {
     if (ch === '*') { re += '.*'; continue; }
     if (ch === '?') { re += '.'; continue; }
     if (ch === '[') {
-      const end = seg.indexOf(']', i + 2);
-      if (end > 0) { let set = seg.slice(i + 1, end); if (set[0] === '!') set = `^${set.slice(1)}`; re += `[${set.replace(/\\/g, '\\\\')}]`; i = end; continue; }
+      // a `]` right after `[`, `[!` or `[^` is a member, not the end
+      let from = i + 1; if (seg[from] === '!' || seg[from] === '^') from++; if (seg[from] === ']') from++;
+      const end = seg.indexOf(']', from);
+      if (end > 0) {
+        // a class like [:punct:], [=.=] or [.x.] inside: not translated, taken as able to match a dot
+        if (/\[[:=.]/.test(seg.slice(i + 1, end + 1))) return true;
+        let set = seg.slice(i + 1, end); if (set[0] === '!') set = `^${set.slice(1)}`;
+        re += `[${set.replace(/\\/g, '\\\\').replace(/\]/g, '\\]')}]`; i = end; continue;
+      }
     }
     re += ch.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
   }
