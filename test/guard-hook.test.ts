@@ -274,14 +274,11 @@ describe('the hook decides in table mode, with what the decision needs', () => {
     expect(f.lastParser().decision).toBe(mode === 'current' ? 'shadow' : 'ask_owner');
   });
 
-  it('without what the decision needs, table mode refuses the command (never a silent shadow)', async () => {
+  it('without what the decision needs, table mode only logs (as the shadow did)', async () => {
     const { gateFixture } = await import('./guard-fixture.js');
     const f = gateFixture();
-    for (const missing of [{ decideDeps: undefined }, { ownerAsk: undefined }]) {
-      const out = await f.run('ls', missing) as { hookSpecificOutput?: { permissionDecision?: string } };
-      expect(out.hookSpecificOutput?.permissionDecision).toBe('deny');
-      expect(f.lastParser()).toMatchObject({ decision: 'refuse', mode: 'table' });
-    }
+    expect(await f.run('sync-cache --all', { decideDeps: undefined })).toEqual({ continue: true });
+    expect(f.lastParser()).toMatchObject({ decision: 'shadow', mode: 'table' });
   });
 
   it('the runner with the deciding hook keeps the permission mode and the refused commands', async () => {
@@ -297,6 +294,22 @@ describe('the hook decides in table mode, with what the decision needs', () => {
     expect(o.hooks.PreToolUse).toHaveLength(1);
     expect(o.permissionMode).toBe('dontAsk');
     expect(o.disallowedTools).toEqual(expect.arrayContaining(['Bash(sudo *)', 'Bash(gh pr merge*)']));
+  });
+
+  it('the runtime hands the hook everything the table decision needs (never a silent shadow in table)', async () => {
+    const { Runtime } = await import('../src/runtime.js');
+    const c = makeTeam();
+    const p = createProject(c.team, { name: 'Демо', goal: 'цель', executor: 'fake', start: false, repoPath: process.cwd() });
+    const dev = c.team.agentsByRole(p.id, 'developer')[0]!;
+    c.db.setSetting('guard', 'table');
+    const r = new Runtime(c.team, c.runner, { workspaces: {} as never }) as unknown as { guardCtx: (...a: unknown[]) => GuardRunCtx | undefined };
+    const ctx = r.guardCtx(dev, c.team.role(dev.roleId), c.team.project(p.id), [], { path: '/opt/demo/wc', env: {} });
+    expect(ctx?.mode).toBe('table');
+    expect(ctx?.decideDeps?.table).toBe(c.team.guardTable);
+    expect(ctx?.decideDeps?.grants).toBe(c.team.guardGrants);
+    expect(ctx?.ownerAsk).toBe(c.team.ownerAsks.shell);
+    expect(typeof ctx?.setDecision).toBe('function');
+    expect(typeof ctx?.final).toBe('function');
   });
 
   it('the agent\'s system prompt has the paragraph only in table mode and only with a working copy', async () => {

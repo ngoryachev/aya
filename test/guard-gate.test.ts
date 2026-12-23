@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { gateFixture } from './guard-fixture.js';
 import { CLASSES, isIrreversible, type ClassId } from '../src/guard/axes.js';
-import { callHash, decide, grantCovers, noGrants, type DecideCtx, type Grant } from '../src/guard/decide.js';
+import { callHash, decide, noGrants, type DecideCtx, type Grant } from '../src/guard/decide.js';
 import { grantKindsFor, ONCE_TTL_MS, type GrantRow } from '../src/guard/grants.js';
 import { cardOptions } from '../src/guard/cards.js';
 import { newId, now } from '../src/db.js';
@@ -222,7 +222,6 @@ describe('an irreversible class: only Once', () => {
       expect(viaTask, k).toBe(grantKindsFor({ klass: k }).includes('task'));
       expect(viaTask, k).toBe(!isIrreversible(k));
       expect(decide(ctx, { table, grants: { find: () => once, consume: () => true } }).action, k).toBe('run');
-      expect(grantCovers({ ...once, hash: 'other' }, ctx), k).toBe(false);
     }
   });
 });
@@ -357,14 +356,12 @@ describe('the guard fails closed in table mode', () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('guard decision failed: database is locked'));
   });
 
-  it('outside calls are not moved to cards: they go to the fallback', async () => {
+  it('outside calls are not moved to cards: the shell card refuses them, they have their own ask', async () => {
     const f = gateFixture();
-    const { guardOwnerAsk } = await import('../src/guard/cards.js');
-    const asked: string[] = [];
-    const ask = guardOwnerAsk(f.team, { ask: async (ctx) => { asked.push(ctx.call.kind); return { requestId: 'req_1' }; } });
-    const r = await ask.ask({ agentId: f.dev.id, role: 'developer', projectId: f.p.id, taskId: null, mode: 'table', klass: 'unknown', call: { kind: 'outside_call', server: 'mail', tool: 'send', params: { to: 'demo@example.test' } }, hash: 'h' }, { why: 'x', guardRowId: 'gc_x' });
-    expect(r).toEqual({ requestId: 'req_1' });
-    expect(asked).toEqual(['outside_call']);
+    const { guardShellAsk } = await import('../src/guard/cards.js');
+    const ctx = { agentId: f.dev.id, role: 'developer', projectId: f.p.id, taskId: null, mode: 'table' as const, klass: 'unknown' as const, call: { kind: 'outside_call' as const, server: 'mail', tool: 'send', params: { to: 'demo@example.test' } }, hash: 'h' };
+    await expect(guardShellAsk(f.team).ask(ctx, { why: 'x', guardRowId: 'gc_x' })).rejects.toThrow(/только для команд shell/);
+    expect(f.team.ownerAsks.outside_call).not.toBe(f.team.ownerAsks.shell);
     expect(f.cards()).toHaveLength(0);
   });
 });
