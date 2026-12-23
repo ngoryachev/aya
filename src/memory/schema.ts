@@ -240,13 +240,16 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
   for (const c of a.changes) {
     const own = entriesOf(c.topic);
     if (c.from) for (const h of c.from) if (!own.includes(h)) return fail('change_from', `${c.topic}: запись ${h.slice(0, 12)} не попадала в эту тему`);
-    // a topic of several entries: where the removed text came from must be said: named by the model, or an entry that
-    // holds the text word for word. A change citing a withdrawn entry of the topic passes without it, but the citation
-    // says what refutes the text, not where it came from: its provenance stays unknown (nothing recorded)
-    const cited = c.source_ref.startsWith('withdrawn:') && own.includes(c.source_ref.slice(10)) ? [c.source_ref.slice(10)] : [];
-    const verbatim = own.length > 1 && !c.from?.length ? sourcesOf(c.before, own.filter((h) => ctx.entryTexts?.has(h)).map((h) => ({ hash: h, text: ctx.entryTexts!.get(h)! }))) : [];
-    if (own.length > 1 && !c.from?.length && !cited.length && !verbatim.length) return fail('change_from', `${c.topic}: укажи from — из каких записей темы взят убранный текст`);
-    changes.push({ ...c, from_hashes: c.from?.length ? [...new Set(c.from)] : own.length === 1 ? own : verbatim });
+    // a topic of several entries: where the removed text came from must be known: named by the model (`from`), an
+    // entry that holds the text word for word, or, for a restored text taken out because of a withdrawn entry, the
+    // provenance recorded with that restored change when it names the cited entry. A bare citation is not provenance
+    const cited = c.source_ref.startsWith('withdrawn:') ? c.source_ref.slice(10) : null;
+    const many = own.length > 1 && !c.from?.length;
+    const verbatim = many ? sourcesOf(c.before, own.filter((h) => ctx.entryTexts?.has(h)).map((h) => ({ hash: h, text: ctx.entryTexts!.get(h)! }))) : [];
+    const derived = many && !verbatim.length && cited ? input.restored_changes.find((r) => r.topic === c.topic && r.kind !== 'merged' && (r.from ?? []).includes(cited)
+      && (norm(c.before).includes(norm(r.before)) || norm(r.before).includes(norm(c.before))))?.from ?? [] : [];
+    if (many && !verbatim.length && !derived.length) return fail('change_from', `${c.topic}: укажи from — из каких записей темы взят убранный текст`);
+    changes.push({ ...c, from_hashes: c.from?.length ? [...new Set(c.from)] : own.length === 1 ? own : verbatim.length ? verbatim : derived });
   }
   // ---- what the owner put back is not taken away again without a newer refutation
   for (const r of input.restored_changes) {
@@ -263,9 +266,6 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
       // is his own newer word against it; the restore being later keeps the text instead (below)
       const w = c.source_ref.startsWith('withdrawn:') ? withdrawn.get(c.source_ref.slice(10)) : undefined;
       if (w && w.at && w.at >= r.restored_at && restoredFrom(r, w)) continue;
-      // nothing was recorded about where the restored text came from: the model's explicit `from` naming the withdrawn
-      // entry of this topic says it now (a bare citation does not), so withdrawing the real source never deadlocks
-      if (w && !r.from?.length && c.from?.includes(w.hash) && follow(w.to) === r.topic) continue;
       const h = c.source_ref.startsWith('entry:') ? c.source_ref.slice(6) : null;
       const date = h && tailHashes.has(h) ? tailDate.get(h) : null;
       if (!date || date < r.restored_at.slice(0, 10)) return fail('repeat_restored', `${c.topic}: владелец вернул это ${r.restored_at.slice(0, 10)}, новой записи, которая это опровергает, нет`);

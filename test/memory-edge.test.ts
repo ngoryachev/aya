@@ -563,7 +563,8 @@ describe('memory compression: edge cases (unknown provenance of a retold line)',
       topics: [{ slug: 'notes', text: 'Выкладку делаем по вторникам.' }],
       changes: [
         { kind: 'removed', topic: 'notes', before: 'Склад в Твери.', after: '', reason: 'запись снята', source_ref: `withdrawn:${input.withdrawn[0]!.hash}` },
-        { kind: 'removed', topic: 'notes', before: 'Выкладку делаем по пятницам.', after: '', reason: 'запись снята', source_ref: `withdrawn:${input.withdrawn[0]!.hash}` },
+        // the model names the withdrawn warehouse entry as the Friday line's source (a bare citation is not accepted)
+        { kind: 'removed', topic: 'notes', before: 'Выкладку делаем по пятницам.', after: '', reason: 'запись снята', source_ref: `withdrawn:${input.withdrawn[0]!.hash}`, from: [input.withdrawn[0]!.hash] },
       ],
     }) }));
     const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
@@ -601,13 +602,18 @@ describe('memory compression: edge cases (provenance taken from a withdrawn cita
     // the owner withdraws the warehouse entry; the pass takes out the warehouse AND (wrongly) the Friday line, both
     // citing the withdrawn warehouse entry, without `from`
     withdraw('Твери');
-    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
+    // a bare citation is not provenance: the Friday line (a retelling, in a topic of two entries) needs `from`
+    const both = (from?: (input: PassInput) => string[]) => (input: PassInput) => ({ output: plainAnswer(input, {
       topics: [{ slug: 'notes', text: '—' }],
       changes: [
         { kind: 'removed', topic: 'notes', before: 'Склад в Твери.', after: '', reason: 'запись снята', source_ref: `withdrawn:${input.withdrawn[0]!.hash}` },
-        { kind: 'removed', topic: 'notes', before: 'Выкладку делаем по пятницам.', after: '', reason: 'запись снята', source_ref: `withdrawn:${input.withdrawn[0]!.hash}` },
+        { kind: 'removed', topic: 'notes', before: 'Выкладку делаем по пятницам.', after: '', reason: 'запись снята', source_ref: `withdrawn:${input.withdrawn[0]!.hash}`, ...(from ? { from: from(input) } : {}) },
       ],
-    }) }));
+    }) });
+    m.model.answers.push(both());
+    expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).reason).toMatch(/^change_from/);
+    // the model names where the line came from (the Friday entry), so its provenance is recorded
+    m.model.answers.push(both((input) => input.topics[0]!.entries!.filter((e) => e.text.includes('пятницам')).map((e) => e.hash)));
     expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
     // the owner puts the Friday line back ...
     const friday = m.team.memory.changes('project', m.p.id).find((c) => c.before.includes('пятницам'))!;
@@ -617,13 +623,6 @@ describe('memory compression: edge cases (provenance taken from a withdrawn cita
     // ... and later withdraws the Friday entry itself
     withdraw('пятницам');
     expect(m.team.memory.section('project', m.p.id).withdrawn).toHaveLength(1);
-    // a bare citation of the withdrawn entry does not say where the restored line came from: not enough to take it away
-    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
-      topics: [{ slug: 'notes', text: '—' }],
-      changes: [{ kind: 'removed', topic: 'notes', before: 'Выкладку делаем по пятницам.', after: '', reason: 'запись снята владельцем', source_ref: `withdrawn:${input.withdrawn[0]!.hash}` }],
-    }) }));
-    const bare = await m.comp.run('project', m.p.id, { trigger: 'now' });
-    expect(`${bare.status}: ${bare.reason ?? ''}`).toMatch(/^rejected: repeat_restored/);
     // leaving the Friday line in place is rejected as withdrawn_ignored (the withdrawal is the owner's later word) ...
     m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input) }));
     const keep = await m.comp.run('project', m.p.id, { trigger: 'now' });
@@ -637,5 +636,57 @@ describe('memory compression: edge cases (provenance taken from a withdrawn cita
     }) }));
     const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
     expect(`${r.status}: ${r.reason ?? ''}`).toBe('live: ');
+  });
+});
+
+describe('memory compression: edge cases (restore after the withdrawal, provenance unknown)', () => {
+  // The owner withdraws the entry first and restores the line AFTER that: his later word keeps the text. A change whose
+  // provenance was never recorded (a bare withdrawn citation) must not let the next pass take the line away again just
+  // because the model now names the withdrawn entry in `from`: the withdrawal is older than the restore.
+  it('a line restored after its entry was withdrawn is not removed again by a pass naming that entry in from', async () => {
+    const m = memTeam();
+    m.note('Выкладка по пятницам.');
+    m.note('Склад в Твери.');
+    await goLive(m, 'project', m.p.id, (input) => ({ ...plainAnswer(input),
+      topics: [{ slug: 'notes', title: 'Заметки', summary: 'Разное', place: 'body', text: 'Склад в Твери.\nВыкладку делаем по пятницам.' }] }));
+    const withdraw = (part: string) => {
+      const before = m.project().memory;
+      const after = before.split('\n').filter((l) => !l.includes(part)).join('\n');
+      m.team.memory.journalEdited('project', m.p.id, before, after);
+      m.db.update('projects', m.p.id, { memory: after });
+    };
+    withdraw('Твери');
+    // a bare citation is not provenance: the Friday line (a retelling, in a topic of two entries) needs `from`
+    const both = (from?: (input: PassInput) => string[]) => (input: PassInput) => ({ output: plainAnswer(input, {
+      topics: [{ slug: 'notes', text: '—' }],
+      changes: [
+        { kind: 'removed', topic: 'notes', before: 'Склад в Твери.', after: '', reason: 'запись снята', source_ref: `withdrawn:${input.withdrawn[0]!.hash}` },
+        { kind: 'removed', topic: 'notes', before: 'Выкладку делаем по пятницам.', after: '', reason: 'запись снята', source_ref: `withdrawn:${input.withdrawn[0]!.hash}`, ...(from ? { from: from(input) } : {}) },
+      ],
+    }) });
+    m.model.answers.push(both());
+    expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).reason).toMatch(/^change_from/);
+    // the model names where the line came from (the Friday entry), so its provenance is recorded
+    m.model.answers.push(both((input) => input.topics[0]!.entries!.filter((e) => e.text.includes('пятницам')).map((e) => e.hash)));
+    expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
+    const friday = m.team.memory.changes('project', m.p.id).find((c) => c.before.includes('пятницам'))!;
+    expect(friday.fromHashes).toHaveLength(1);   // recorded: the Friday entry
+    // the owner first withdraws the Friday entry ...
+    withdraw('пятницам');
+    expect(m.team.memory.section('project', m.p.id).withdrawn).toHaveLength(1);
+    await new Promise((r) => setTimeout(r, 5));
+    // ... and AFTER that puts the Friday line back: he wants the line kept although the entry is gone
+    m.team.memory.restoreChange(friday.id);
+    expect(m.team.memory.topics('project', m.p.id)[0]!.text).toContain('Выкладку делаем по пятницам.');
+    // the pass takes the restored line away again, naming the withdrawn entry (older than the restore) in from
+    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
+      topics: [{ slug: 'notes', text: '—' }],
+      changes: [{ kind: 'removed', topic: 'notes', before: 'Выкладку делаем по пятницам.', after: '', reason: 'запись снята владельцем',
+        source_ref: `withdrawn:${input.withdrawn[0]!.hash}`, from: [input.withdrawn[0]!.hash] }],
+    }) }));
+    const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
+    // the restore is the owner's later word: undoing it without a newer refutation must be rejected
+    expect(`${r.status}: ${r.reason ?? ''}`, m.team.memory.topics('project', m.p.id)[0]!.text).toMatch(/^rejected: repeat_restored/);
+    expect(m.team.memory.topics('project', m.p.id)[0]!.text).toContain('Выкладку делаем по пятницам.');
   });
 });
