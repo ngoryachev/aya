@@ -958,12 +958,14 @@ function ImportButton({ body }) {
 }
 function KnowledgeCard({ k, reasons }) {
   const r = k.roleId ? role(k.roleId) : null; const p = k.projectId ? M.projects.find((x) => x.id === k.projectId) : null;
-  const [reason, setReason] = useState('');
+  const [reason, setReason] = useState(''); const [editing, setEditing] = useState(false); const [draft, setDraft] = useState(k.text);
+  if (editing) return html`<textarea rows="3" value=${draft} onInput=${(e) => setDraft(e.currentTarget.value)} data-dirty=${draft !== k.text ? '1' : null}></textarea>
+    <div class="row" style="margin-top:8px"><${Act} method="PATCH" path=${`/knowledge/${k.id}`} body=${() => ({ text: draft })} ok="Правило изменено" then=${() => setEditing(false)}>Сохранить<//><button onClick=${() => { setDraft(k.text); setEditing(false); }}>Отмена</button></div>`;
   return html`<div class="row top"><div class="grow">${k.text}</div><${Chip} cls=${k.scope === 'all' ? 'acc' : ''}>${k.scope === 'all' ? 'для всех' : k.scope === 'project' ? `только проект «${p ? p.name : '—'}»` : `роль: ${r ? r.title : '—'}`}<//></div>
     <div class="small muted" style="margin-top:4px">${new Date(k.createdAt).toLocaleString('ru')}${p ? ` · из проекта «${p.name}»` : ''}${k.source === 'import' ? ' · перенесено из файла' : ''}${k.status === 'reverted' ? ` · отменено: ${reasons[k.revertReason] || k.revertReason || ''}` : ''}</div>
     ${k.basis ? html`<details><summary>На чём основано</summary><div class="pre small">${k.basis}</div></details>` : null}
     <div class="row" style="margin-top:8px">${k.status === 'active' ? html`<select value=${reason} onChange=${(e) => setReason(e.currentTarget.value)} data-dirty=${reason ? '1' : null}><option value="">Причина отмены…</option>${Object.entries(reasons).map(([v, t]) => html`<option key=${v} value=${v}>${t}</option>`)}</select>
-      <${Act} path=${`/knowledge/${k.id}/revert`} body=${() => (reason ? { reason } : (toast('Выбери причину'), false))} ok="Отменено">Отменить<//>` : html`<${Act} path=${`/knowledge/${k.id}/restore`} body=${{}} ok="Возвращено">Вернуть<//>`}</div>`;
+      <${Act} path=${`/knowledge/${k.id}/revert`} body=${() => (reason ? { reason } : (toast('Выбери причину'), false))} ok="Отменено">Отменить<//><span class="grow"></span><button onClick=${() => { setDraft(k.text); setEditing(true); }}>Изменить текст</button>` : html`<${Act} path=${`/knowledge/${k.id}/restore`} body=${{}} ok="Возвращено">Вернуть<//>`}</div>`;
 }
 
 // ------------------------------------------------------------------ the log

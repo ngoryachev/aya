@@ -169,6 +169,15 @@ export class KnowledgeBase {
     this.team.emit({ type: 'knowledge.reverted', projectId: k.projectId, actor: OWNER, summary: `Владелец отменил выученное: ${k.text.slice(0, 120)} (${REVERT_REASONS[reason]})`, payload: { knowledgeId: k.id, reason } });
     return this.get(id);
   }
+  /** The owner rewrites a rule in his own words. It keeps its place and scope; agents read the new text from their next turn, and the learner sees it among what is already written. */
+  edit(id: string, text: string): Knowledge {
+    const k = this.get(id); const t = text.trim();
+    if (t.length < 10 || t.length > 500) throw new TeamError('текст правила должен быть от 10 до 500 знаков');
+    if (t === k.text) return k;
+    this.team.db.update('knowledge', k.id, { text: t });
+    this.team.emit({ type: 'knowledge.edited', projectId: k.projectId, actor: OWNER, summary: `Владелец поправил выученное: ${t.slice(0, 120)}`, payload: { knowledgeId: k.id, from: k.text, to: t } });
+    return this.get(id);
+  }
   restore(id: string): Knowledge {
     const k = this.get(id);
     this.team.db.update('knowledge', k.id, { status: 'active', revertReason: null, revertedAt: null });
