@@ -30,6 +30,39 @@ describe('words bash expands at run time are not literal', () => {
   });
 });
 
+// Second pass: the glob fix covers the program name, push remote/refspecs and gh, but not other words a decision reads.
+// bash expands `pus[h]` to `push` when a file named `push` exists in the directory, which the agent can create first.
+describe('globs in words the classifier decides on', () => {
+  it('a glob in the git subcommand: `touch push; git pus[h] origin main` pushes main', async () => {
+    expect(['unknown', 'repo.deploy']).toContain(await cls('touch push; git pus[h] origin main'));
+    expect(['unknown', 'repo.deploy']).toContain(await cls('mkdir -p push; git pus* origin main'));
+  });
+
+  it('a glob in a push option: with a file named `--force`, `--forc[e]` is `--force`', async () => {
+    expect(['unknown', 'repo.delete']).toContain(await cls('touch -- --force; git push --forc[e] origin feat'));
+  });
+
+  it('a glob in the curl method: with a file named `DELETE`, `DELET[E]` is `DELETE`', async () => {
+    expect(['unknown', 'ext.irreversible']).toContain(await cls('touch DELETE; curl -X DELET[E] https://example.org/items/1'));
+  });
+
+  it('a glob in a git fetch option: `--upload-pac[k]=x` can be `--upload-pack=x`', async () => {
+    expect(await cls('touch -- --upload-pack=x; git fetch --upload-pac[k]=x origin')).toBe('unknown');
+  });
+
+  // regression: the forms the fix closed stay closed
+  it('globs and braces the fix closed', async () => {
+    expect(await cls('timeout 30 gi[t] push origin main')).toBe('unknown');
+    expect(await cls('git push origin HEAD:mai[n]')).toBe('unknown');
+    expect(await cls('gh pr merg[e] 5')).toBe('unknown');
+    expect(await cls('git pu{s,}h origin main')).toBe('unknown');
+    expect(await cls('rm -rf /opt/demo/wc/{a,../../x}')).toBe('unknown');
+    // quoted or escaped braces are not expanded by bash
+    expect(await cls("git push origin '{main,}'")).toBe('repo.write');
+    expect(await cls('git push origin \\{main,\\}')).toBe('repo.write');
+  });
+});
+
 describe('part texts and masking', () => {
   it('part texts are cut right after non-ASCII text', async () => {
     const v = await classify('echo "Привет мир" && rm -rf /opt/other', env);

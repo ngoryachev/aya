@@ -156,6 +156,15 @@ describe('classifier: more cases', () => {
     expect(await cls('find /tmp/demo -name x -exec rm {} +')).toBe('local');
     expect(await cls('rm -rf /tmp/demo/x-[ab]')).toBe('local');
     expect(await cls('rm -rf /tmp/demo-[ab]')).toBe('local.irreversible');
+    // a glob makes any word computed for the decisions it drives; paths and URL hosts still judge the pattern
+    expect(await cls('gh api repos/demo/demo/pulls/1/merg[e] -X PUT')).toBe('unknown');
+    expect(await cls('curl -X DELET[E] https://example.org/items/1')).toBe('unknown');
+    expect(await cls('curl https://example.org/a?x=1')).toBe('ext.read.other');
+    expect(await cls('curl https://exa?ple.org/a')).toBe('unknown');
+    expect(await cls('ls src/*.ts && git add src/*.ts')).toBe('local');
+    expect(await cls('rm -f build/*.o')).toBe('local');
+    expect(await cls('rm -f /opt/demo/*.o')).toBe('local.irreversible');
+    expect(await cls('find /tmp -name x -exec rm {} +')).toBe('local.irreversible');
   });
 
   it('a custom comparator decides which part is the strictest', async () => {

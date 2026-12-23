@@ -161,8 +161,12 @@ interface Arg {
   lit: string | null;
   /** The literal beginning of the word, up to its first expansion. */
   prefix: string;
-  /** An unquoted glob character in the word. */
-  glob: boolean;
+  /**
+   * A word that is literal but for an unquoted glob: its text. bash expands it against the files there (`pus[h]` is
+   * `push` once a file `push` exists), so the word is computed (`lit` is null) for every decision but the path rules,
+   * which judge where the pattern can reach.
+   */
+  pattern: string | null;
   word: Word;
 }
 
@@ -187,10 +191,13 @@ function argOf(w: Word): Arg {
   const glob = w.parts.some((p) => p.type === 'Lit' && /(^|[^\\])([*?]|\[[^\]]*\])/.test(p.value)) || w.parts.some((p) => p.type === 'ExtGlob');
   // the word as the shell sees it before quotes are removed: unquoted text as written, anything else a placeholder
   const raw = w.parts.map((p) => (p.type === 'Lit' ? p.value : 'Q')).join('');
-  if (BRACES.test(raw)) { const at = l.text.indexOf('{'); return { lit: null, prefix: at < 0 ? l.text : l.text.slice(0, at), glob, word: w }; }
-  return { lit: l.computed ? null : l.text, prefix: l.text, glob, word: w };
+  if (BRACES.test(raw)) { const at = l.text.indexOf('{'); return { lit: null, prefix: at < 0 ? l.text : l.text.slice(0, at), pattern: null, word: w }; }
+  if (l.computed) return { lit: null, prefix: l.text, pattern: null, word: w };
+  return glob ? { lit: null, prefix: l.text, pattern: l.text, word: w } : { lit: l.text, prefix: l.text, pattern: null, word: w };
 }
-const synthetic = (a: Arg, lit: string): Arg => ({ ...a, lit, prefix: lit });
+const synthetic = (a: Arg, lit: string): Arg => ({ ...a, lit, prefix: lit, pattern: null });
+/** What a path rule reads of a word: its value, or the glob pattern it expands from. */
+const pathText = (a: Arg) => a.lit ?? a.pattern;
 const spanOf = (c: Ctx, args: Arg[]) => (args.length ? c.src.subarray(args[0]!.word.start, args[args.length - 1]!.word.end).toString('utf8') : '');
 
 function ax(action: Action | null, place: Place | null, reversibility: Reversibility | null, scope: 'one' | 'bulk' = 'one'): Axes {
@@ -260,7 +267,6 @@ async function run(args: Arg[], c: Ctx, text: string): Promise<void> {
     const a = args[i];
     if (!a) { push(c, text, ax('read', 'local', 'reversible'), 'nothing to run'); return; }
     if (a.lit === null) { unknown(c, text, 'the program name is computed at run time'); return; }
-    if (a.glob) { unknown(c, text, 'the program name is a glob, expanded at run time'); return; }
     const name = progName(a.lit);
     if (name === 'command' && (args[i + 1]?.lit === '-v' || args[i + 1]?.lit === '-V')) { push(c, text, ax('read', 'local', 'reversible'), 'command -v looks a program up'); return; }
     const strip = Object.hasOwn(WRAPPERS, name) ? WRAPPERS[name] : undefined;
@@ -400,7 +406,8 @@ async function find(rest: Arg[], c: Ctx, text: string) {
       const sub = { ...c, bulk: true };
       // `{}` is a file found under a start path: path rules see it there
       for (const s of starts) {
-        const args = cmd.map((x) => (x.lit?.includes('{}') ? (s.lit === null ? { ...x, lit: null } : synthetic(x, x.lit.replace(/\{\}/g, `${s.lit.replace(/\/+$/, '')}/{}`))) : x));
+        const start = pathText(s);
+        const args = cmd.map((x) => (x.lit?.includes('{}') ? (start === null ? { ...x, lit: null } : { ...synthetic(x, x.lit), lit: null, pattern: x.lit.replace(/\{\}/g, `${start.replace(/\/+$/, '')}/{}`) }) : x));
         if (args.length) await run(args, sub, spanOf(c, cmd));
       }
     }
@@ -418,17 +425,18 @@ function resolveFrom(dir: string | null, p: string): string | null {
   return dir === null ? null : path.resolve(dir, p);
 }
 const inside = (p: string, root: string) => p === root || p.startsWith(root.endsWith('/') ? root : `${root}/`);
-const hasGlob = (s: string) => /[*?[]/.test(s);
+const hasGlob = (s: string) => /[*?[]|\{\}/.test(s);   // `{}`: every file find gives
 
 /** Whether changing this path can be undone by the agent's own means: inside its working copy or strictly inside a temporary directory. */
 function pathRev(a: Arg, c: Ctx): Reversibility | null {
-  if (a.lit === null) return null;
-  const p = resolveFrom(c.dir.cur, a.lit);
+  const lit = pathText(a);
+  if (lit === null) return null;
+  const p = resolveFrom(c.dir.cur, lit);
   if (p === null) return 'irreversible';
   if (inside(p, path.resolve(c.env.cwd))) return 'reversible';
   for (const t of c.env.tmpDirs) {
     if (p === t) return 'irreversible';
-    if (inside(p, t)) return a.glob && path.dirname(p) === t && hasGlob(path.basename(p)) ? 'irreversible' : 'reversible';
+    if (inside(p, t)) return a.pattern !== null && path.dirname(p) === t && hasGlob(path.basename(p)) ? 'irreversible' : 'reversible';
   }
   return 'irreversible';
 }
@@ -451,7 +459,7 @@ const PATH_CMDS: Record<string, PathRule> = {
 
 function pathTargets(name: string, rest: Arg[]): Arg[] {
   const rule = PATH_CMDS[name]!;
-  if (rule.target === 'of') return rest.filter((a) => a.prefix.startsWith('of=')).map((a) => (a.lit === null ? { ...a, prefix: a.prefix.slice(3) } : synthetic(a, a.lit.slice(3))));
+  if (rule.target === 'of') return rest.filter((a) => a.prefix.startsWith('of=')).map((a) => (a.lit !== null ? synthetic(a, a.lit.slice(3)) : { ...a, prefix: a.prefix.slice(3), pattern: a.pattern?.slice(3) ?? null }));
   const pos: Arg[] = []; const dirs: Arg[] = []; let ended = false; let allDirs = false;
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i]!;
@@ -556,7 +564,7 @@ async function gitPush(args: Arg[], c: Ctx, text: string, dir: string | null) {
     }
   }
   const remote = repo ?? pos[0]; const refs = repo ? pos : pos.slice(1);
-  if (remote && (remote.lit === null || remote.glob)) { unknown(c, text, 'the push remote is computed'); return; }
+  if (remote && remote.lit === null) { unknown(c, text, 'the push remote is computed'); return; }
   const url = !!remote && isUrl(remote.lit!);
   const place: Place = url ? 'ext.other' : 'repo';
   const out = (action: Action, rev: Reversibility, scope: 'one' | 'bulk', why: string) => push(c, text, ax(url && (action === 'write' || action === 'deploy') ? 'send' : action, place, rev, scope), url ? `${why} (to a URL)` : why);
@@ -566,7 +574,7 @@ async function gitPush(args: Arg[], c: Ctx, text: string, dir: string | null) {
   if (o.mirror || o.prune) { out('delete', 'irreversible', 'bulk', `git push --${o.mirror ? 'mirror' : 'prune'} deletes remote branches that are not here`); return; }
   if (o.all) { out('deploy', 'reversible', 'bulk', 'git push --all pushes every branch, protected ones included'); return; }
   if (o.tags) { out('write', 'reversible', 'bulk', 'git push --tags pushes every tag'); return; }
-  if (refs.some((r) => r.lit === null || r.glob)) { unknown(c, text, 'a refspec of the push is computed'); return; }
+  if (refs.some((r) => r.lit === null)) { unknown(c, text, 'a refspec of the push is computed'); return; }
   if (c.appended) { unknown(c, text, 'xargs appends the push destination'); return; }
   const prot = c.env.protectedBranches;
   const dests = refs.map((r) => destOf(r.lit!));
@@ -607,7 +615,7 @@ function gh(rest: Arg[], c: Ctx, text: string) {
   }
   const [g, v] = pos;
   if (!g) { push(c, text, ax('read', 'local', 'reversible'), 'gh without a command'); return; }
-  if (g.lit === null || g.glob || (v && (v.lit === null || v.glob) && g.lit !== 'api')) { unknown(c, text, 'the gh command is computed'); return; }
+  if (g.lit === null || (v && v.lit === null && g.lit !== 'api')) { unknown(c, text, 'the gh command is computed'); return; }
   if (g.lit === 'api') return ghApi(rest.slice(rest.indexOf(g) + 1), c, text);
   if (g.lit === 'search') { push(c, text, ax('read', 'repo', 'reversible'), 'gh search reads'); return; }
   const key = `${g.lit} ${v?.lit ?? ''}`;
@@ -658,9 +666,11 @@ function hostPlace(host: string, c: Ctx): Place {
 
 /** The host of a URL word; null when the host itself is computed. `tail`: a computed part after a literal host. */
 function urlHost(a: Arg): { host: string | null; tail: boolean } {
-  const computed = a.lit === null;
-  let s = a.lit ?? a.prefix;
+  const computed = a.lit === null && a.pattern === null;
+  let s = a.lit ?? a.pattern ?? a.prefix;
   if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = `http://${s}`;
+  // a glob matches within one path component: one in the authority can make any host, one after it changes only the path
+  if (a.pattern !== null && /[*?[]/.test(/^[a-z][a-z0-9+.-]*:\/\/([^/]*)/i.exec(s)?.[1] ?? '')) return { host: null, tail: false };
   const m = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)([/?#])?/i.exec(s);
   if (!m || (computed && !m[2])) return { host: null, tail: computed };
   let auth = m[1]!; auth = auth.slice(auth.lastIndexOf('@') + 1);
