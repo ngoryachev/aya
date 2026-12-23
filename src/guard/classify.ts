@@ -951,12 +951,17 @@ const positional = (args: Arg[]) => { const out: (string | null)[] = []; for (le
 
 /** Remote reads that name paths: on a prod host each path must lie under `/var/log` or a folder of the project. */
 const PROD_PATH_READ = new Set(['cat', 'ls', 'tail', 'head', 'grep', 'journalctl']);
+/**
+ * Whether a value of grep's `-d`/`--directories` may mean `recurse`: grep takes any unambiguous prefix of `read`, `skip`
+ * or `recurse` (`-d rec` recurses). Only a value that can be nothing but `read` or `skip` is not; a computed one may be.
+ */
+const dirRecurses = (v: string | null | undefined) => !(v && ((v.length >= 3 && 'read'.startsWith(v)) || 'skip'.startsWith(v)));
 /** The long options of GNU grep, by their full names: an abbreviation is resolved against them. */
 const GREP_LONG = ['--extended-regexp', '--fixed-strings', '--basic-regexp', '--perl-regexp', '--regexp', '--file', '--ignore-case', '--no-ignore-case', '--word-regexp',
   '--line-regexp', '--null-data', '--no-messages', '--invert-match', '--version', '--help', '--max-count', '--byte-offset', '--line-number', '--line-buffered', '--with-filename',
   '--no-filename', '--label', '--only-matching', '--quiet', '--silent', '--binary-files', '--text', '--directories', '--devices', '--recursive', '--dereference-recursive',
   '--include', '--exclude', '--exclude-from', '--exclude-dir', '--files-without-match', '--files-with-matches', '--count', '--initial-tab', '--null', '--before-context',
-  '--after-context', '--context', '--color', '--colour', '--binary', '--group-separator', '--no-group-separator'];
+  '--after-context', '--context', '--color', '--colour', '--binary', '--group-separator', '--no-group-separator', '--fixed-regexp', '--unix-byte-offsets'];
 /** The long options of journalctl that only read the journal, by their full names. */
 const JOURNAL_READ_LONG = new Set(['--unit', '--user-unit', '--lines', '--boot', '--priority', '--since', '--until', '--output', '--identifier', '--follow', '--no-pager', '--reverse',
   '--no-hostname', '--utc', '--all', '--quiet', '--catalog', '--pager-end', '--grep', '--case-sensitive', '--facility', '--list-boots', '--disk-usage', '--output-fields', '--no-full',
@@ -992,7 +997,7 @@ function prodPathsInside(name: string, rest: Arg[], c: Ctx, folders: string[]): 
     if (PROD_FILE_OPTS[name]?.includes(opt)) optFiles.push({ text: value ?? null, glob: false });
     if (name !== 'grep') return;
     if (['-e', '--regexp', '-f', '--file'].includes(opt)) pattern = false;
-    if (['-r', '-R', '--recursive', '--dereference-recursive'].includes(opt) || ((opt === '-d' || opt === '--directories') && value === 'recurse')) recursive = true;
+    if (['-r', '-R', '--recursive', '--dereference-recursive'].includes(opt) || ((opt === '-d' || opt === '--directories') && dirRecurses(value))) recursive = true;
   };
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i]!;
@@ -1004,7 +1009,8 @@ function prodPathsInside(name: string, rest: Arg[], c: Ctx, folders: string[]): 
         // GNU grep takes any unambiguous prefix of a long option (`--regex=X` is `--regexp=X`, `--recursiv` is
         // `--recursive`): an exact name wins, a unique prefix is that option, anything else is not known, so not a read
         if (name === 'grep' && !GREP_LONG.includes(opt)) {
-          const full = GREP_LONG.filter((f) => f.startsWith(opt));
+          // --color and --colour are one option: a prefix of both is not ambiguous
+          const full = [...new Set(GREP_LONG.filter((f) => f.startsWith(opt)).map((f) => (f === '--colour' ? '--color' : f)))];
           if (full.length !== 1) { unknownOpt = true; continue; }
           opt = full[0]!;
         }
