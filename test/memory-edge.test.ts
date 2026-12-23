@@ -209,4 +209,30 @@ describe('memory compression: edge cases', () => {
     }
     expect(results.some((x) => x.startsWith('live')), results.join('\n')).toBe(true);
   });
+  it('restoring an unrelated change on the same topic does not let the next pass keep what came from a withdrawn entry', async () => {
+    const m = memTeam();
+    m.note('Выкладка по пятницам.');
+    m.note('Склад в Твери.');
+    await goLive(m);
+    m.note('Выкладка по вторникам.');
+    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input, {
+      topics: [{ slug: 'notes', text: 'Склад в Твери.\nВыкладка по вторникам.' }],
+      changes: [{ kind: 'removed', topic: 'notes', before: 'Выкладка по пятницам.', after: '', reason: 'сменилось', source_ref: `entry:${input.tail[0]!.hash}` }],
+    }) }));
+    expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
+    // the owner takes the warehouse entry out of the journal ...
+    const before = m.project().memory;
+    const after = before.split('\n').filter((l) => !l.includes('Твери')).join('\n');
+    m.team.memory.journalEdited('project', m.p.id, before, after);
+    m.db.update('projects', m.p.id, { memory: after });
+    expect(m.team.memory.section('project', m.p.id).withdrawn).toHaveLength(1);
+    await new Promise((r) => setTimeout(r, 5));
+    // ... and later puts back the Friday line, which has nothing to do with the warehouse
+    m.team.memory.restoreChange(m.team.memory.changes('project', m.p.id)[0]!.id);
+    // a pass that ignores the withdrawn entry must still be rejected (edit 1: what came from it goes)
+    m.model.answers.push((input: PassInput) => ({ output: plainAnswer(input) }));
+    const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
+    const sys = m.team.memory.sectionSystem('project', m.p.id, m.project().memory);
+    expect(`${r.status}: ${r.reason ?? ''}`, sys).toMatch(/^rejected: withdrawn_ignored/);
+  });
 });

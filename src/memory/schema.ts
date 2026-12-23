@@ -225,8 +225,10 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
     for (let i = 0; i < 5 && hops.has(s); i++) s = hops.get(s)!;
     if (!live.has(s)) continue;
     if (deleted.has(s) || mergedFrom.has(s)) continue;
-    // the owner put a change on that topic back after taking the entry out: his later word keeps the text
-    if (w.at && input.restored_changes.some((r) => r.topic === s && r.restored_at >= w.at!)) continue;
+    // the owner put back, after taking the entry out, the very text that came from it: his later word keeps it.
+    // Only a removal or resolution whose text overlaps the entry's counts; a merge or another fact of the topic does not
+    const body = norm(w.text.replace(/^- \d{4}-\d{2}-\d{2}(?: \[[^\]\n]*\])?: /, ''));
+    if (w.at && body && input.restored_changes.some((r) => r.topic === s && r.kind !== 'merged' && r.restored_at >= w.at! && !!norm(r.before) && (body.includes(norm(r.before)) || norm(r.before).includes(body)))) continue;
     if (!a.changes.some((c) => c.source_ref === `withdrawn:${w.hash}`)) return fail('withdrawn_ignored', `${s}: не убрано то, что пришло из снятой записи «${w.text.slice(0, 80)}»`);
   }
   // ---- disputes and the owner's answers
