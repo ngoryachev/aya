@@ -68,3 +68,33 @@ describe('PATCH /api/schedules/:id: enabled and a new Slack source together', ()
     }
   });
 });
+
+describe('a poll that meets a Slack source never let, next to another source', () => {
+  it('switches the watcher off without a wake; the approval takes the start of both, and only a later change wakes', async () => {
+    const c = setup();
+    const wakes = () => c.team.db.query<{ n: number }>("SELECT count(*) n FROM wakeups WHERE reason = 'watch'")[0].n;
+    c.gh.prs = [{ number: 7, title: 'Экран входа' }];
+    const s = c.team.schedules.create({ agentId: c.pm.id, title: 'Канал ревью', text: 'Посмотри канал и PR', everyMinutes: 15, sources: [{ kind: 'github', repo: 'acme/app' }, { kind: 'slack', channel: 'C0EXTERN1' }] }, T0);
+    c.team.gateway.setApprovalRule('read', '*', true);
+    await c.tick(new Date(T0.getTime() + 15 * 60_000));
+    expect(c.team.schedules.get(s.id).enabled).toBe(false);
+    expect(c.slack.batches).toHaveLength(0);
+    expect(wakes()).toBe(0);
+    const ask = c.team.gateway.pendingWatch(s.id)!;
+    expect(ask).toBeDefined();
+    // another tick while it waits: nothing is read, no second request
+    await c.tick(new Date(T0.getTime() + 30 * 60_000));
+    expect(c.slack.batches).toHaveLength(0);
+    expect(c.team.db.all('messages', "kind = 'read' AND status = 'pending_approval'")).toHaveLength(1);
+    await c.team.gateway.approve(ask.id);
+    expect(c.team.schedules.get(s.id).enabled).toBe(true);
+    expect(Object.keys(c.team.schedules.state(s.id)!.state).sort()).toEqual(['github:acme/app', 'slack:C0EXTERN1']);
+    expect(wakes()).toBe(0);
+    const next = new Date(c.team.schedules.get(s.id).nextRunAt!);
+    await c.tick(next);
+    expect(wakes()).toBe(0);   // quiet after the start
+    c.gh.prs = [{ number: 7, title: 'Экран входа' }, { number: 8, title: 'Профиль' }];
+    await c.tick(new Date(c.team.schedules.get(s.id).nextRunAt!));
+    expect(wakes()).toBe(1);
+  });
+});
