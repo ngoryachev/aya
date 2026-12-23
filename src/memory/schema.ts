@@ -38,8 +38,15 @@ export const compressAnswer = z.object({
 }).strict();
 export type CompressAnswer = z.infer<typeof compressAnswer>;
 
-/** The JSON schema the model's structured output is held to. */
-export const COMPRESS_JSON_SCHEMA = z.toJSONSchema(compressAnswer, { io: 'input' }) as Record<string, unknown>;
+/**
+ * The JSON schema the model's structured output is held to. Claude Code checks it with a validator that does not know
+ * draft 2020-12 and refuses the whole call over its `$schema` line, so it is made as draft 7 and goes without that line,
+ * like the guard's schema.
+ */
+export const COMPRESS_JSON_SCHEMA = (() => {
+  const { $schema: _drop, ...rest } = z.toJSONSchema(compressAnswer, { io: 'input', target: 'draft-7' }) as Record<string, unknown>;
+  return rest;
+})();
 
 // ------------------------------------------------------------------ what a pass is given
 export interface PassInput {

@@ -270,3 +270,12 @@ describe('memory pass: size limits', () => {
     expect(m.team.memory.version(r.versionId)!.notes).toEqual(['тем в индексе больше лимита: 6 из 5']);
   });
 });
+
+describe('the JSON schema handed to Claude Code', () => {
+  it('has no draft 2020-12 $schema line, which the CLI refuses (the first live pass failed on it)', async () => {
+    const { COMPRESS_JSON_SCHEMA } = await import('../src/memory/schema.js');
+    expect(COMPRESS_JSON_SCHEMA).not.toHaveProperty('$schema');
+    expect(JSON.stringify(COMPRESS_JSON_SCHEMA)).not.toContain('2020-12');
+    expect(COMPRESS_JSON_SCHEMA).toMatchObject({ type: 'object', required: expect.arrayContaining(['topics']) });
+  });
+});
