@@ -974,7 +974,8 @@ const PROD_READ_VAL: Record<string, Set<string>> = {
   tail: new Set(['-n', '-c', '--lines', '--bytes', '-s', '--sleep-interval', '--pid']), head: new Set(['-n', '-c', '--lines', '--bytes']),
   grep: new Set(['-e', '--regexp', '-f', '--file', '-m', '--max-count', '-A', '-B', '-C', '--after-context', '--before-context', '--context', '--include', '--exclude', '--exclude-dir', '--label', '-d', '--directories', '-D', '--devices', '--exclude-from', '--include-from']),
   // not -n/--lines or -b/--boot: their value is optional, so the next word may be another option (`-b --file X`)
-  journalctl: new Set(['--file', '-i', '-D', '--directory', '-u', '--unit', '-p', '--priority', '-S', '--since', '-U', '--until', '-o', '--output', '-t', '--identifier']),
+  journalctl: new Set(['--file', '-i', '-D', '--directory', '-u', '--unit', '--user-unit', '-p', '--priority', '-S', '--since', '-U', '--until', '-o', '--output', '-t', '--identifier',
+    '-g', '--grep', '-F', '--field', '-c', '--cursor', '--after-cursor', '-M', '--machine', '--output-fields', '--facility', '--namespace']),
   ls: new Set(['-I', '--ignore', '-w', '--width', '-T', '--tabsize', '--format', '--sort', '--time', '--hide', '--block-size', '--quoting-style', '--time-style', '--indicator-style']),
   cat: new Set(),
 };
@@ -994,7 +995,8 @@ function prodPathsInside(name: string, rest: Arg[], c: Ctx, folders: string[]): 
   // files named by options (`grep -f FILE`, `journalctl --file FILE`): read too
   const optFiles: { text: string | null; glob: boolean }[] = [];
   const seen = (opt: string, value: string | null | undefined) => {
-    if (PROD_FILE_OPTS[name]?.includes(opt)) optFiles.push({ text: value ?? null, glob: false });
+    // journalctl expands its --file values as globs (a `.*` component can be `..`); grep reads -f as it is
+    if (PROD_FILE_OPTS[name]?.includes(opt)) optFiles.push({ text: value ?? null, glob: name === 'journalctl' && value != null && /[*?[]/.test(value) });
     if (name !== 'grep') return;
     if (['-e', '--regexp', '-f', '--file'].includes(opt)) pattern = false;
     if (['-r', '-R', '--recursive', '--dereference-recursive'].includes(opt) || ((opt === '-d' || opt === '--directories') && dirRecurses(value))) recursive = true;
@@ -1072,6 +1074,10 @@ function remoteRule(name: string, rest: Arg[], c: Ctx, text: string) {
     // other long option (an abbreviation, a writing one, --root or --image) and any computed word is not a read
     const w = rest.find((a, k) => a.lit === null ? true : a.lit.startsWith('--') && a.lit !== '--' && !JOURNAL_READ_LONG.has(opts[k]!));
     if (w) return outside('write', `journalctl ${w.lit === null ? '(computed)' : opts[rest.indexOf(w)]}: not a known read of the journal`);
+    // a `--` may be the value of an option before it (`--grep -- --file X`), and then what follows is still parsed as
+    // options: an option word after a bare `--` is not taken for a match
+    const end = rest.findIndex((a) => a.lit === '--');
+    if (end >= 0 && rest.slice(end + 1).some((a) => a.lit !== null && a.lit.startsWith('-'))) return outside('read', 'journalctl: an option after --, which may still be read as one');
   }
   if (prod && PROD_PATH_READ.has(name)) {
     const r = prodPathsInside(name, rest, c, prod.folders);
