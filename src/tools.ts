@@ -615,7 +615,8 @@ function refused(team: Team, scheduleId: string): boolean {
 }
 function lastWatchRead(team: Team, scheduleId: string): Message | undefined {
   const projectId = team.schedules.get(scheduleId).projectId;
-  return team.db.all<Message>('messages', "project_id = ? AND kind = 'read' AND direction = 'out' AND status != 'sent' ORDER BY created_at DESC", projectId).find((m) => m.action?.type === 'watch' && m.action.scheduleId === scheduleId);
+  // the standing requests themselves, whatever came of them; a find of the watcher is a request with its result in its thread
+  return team.db.all<Message>('messages', "project_id = ? AND kind = 'read' AND direction = 'out' AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.thread_id = messages.id AND r.direction = 'in') ORDER BY created_at DESC", projectId).find((m) => m.action?.type === 'watch' && m.action.scheduleId === scheduleId);
 }
 
 /** What a watcher tool answers: its timing and what its first look found, or that it waits for the owner. */
