@@ -8,6 +8,7 @@ import type { Agent, Contact, Decision, Message, MessageKind, Persona, Project, 
 import { OWNER, SYSTEM, TeamError, type Team } from './team.js';
 import { MAX_READ_CHARS, READ, SERVER, SLACK, type Reader, type WatchRead, type WatchReadResult } from './connector.js';
 import { guardMode } from './guard/hook.js';
+import { callHash, decide } from './guard/decide.js';
 import type { ClassId } from './guard/axes.js';
 import { HandOff, wrapExternal } from './hand.js';
 import { HandSlackChannel } from './hand-slack.js';
@@ -679,11 +680,11 @@ export class Gateway {
    * Where an approved Slack text goes out: through the hand in `table` (exact calls, no model, a log row each), the
    * connector session in `current`. The watchers' reads stay on the connector either way.
    */
-  private slackOut(m: Message): Channel | undefined {
+  private slackOut(m: Message, approved: boolean): Channel | undefined {
     const hand = this.handFor();
     if (!hand || !m.agentId) return this.channels.get('slack');
     const agent = this.team.agent(m.agentId); const role = this.team.role(agent.roleId).name;
-    return new HandSlackChannel(hand, { agentId: agent.id, role, projectId: m.projectId, taskId: m.taskId, mode: 'table', requestId: m.id, readLevel: this.team.guardTable.decide('ext.read', role, m.projectId) }, { upload: this.upload ?? undefined });
+    return new HandSlackChannel(hand, { agentId: agent.id, role, projectId: m.projectId, taskId: m.taskId, mode: 'table', requestId: m.id, approved, readLevel: this.team.guardTable.decide('ext.read', role, m.projectId) }, { upload: this.upload ?? undefined });
   }
   /** Posts a file's bytes to Slack's upload address in `table` mode; replaced in tests. */
   upload: ((url: string, bytes: Buffer, type: string) => Promise<void>) | null = null;
@@ -802,13 +803,23 @@ export class Gateway {
   /** Past the contact check: either wait for the owner or go out. */
   private async advance(id: string) {
     const m = this.message(id);
-    // a file leaves only with the owner's look at it, whatever the rules for tracker writes say; so does a message from his own account
-    if (this.requiresApproval(m.kind, m.personaId) || (m.action?.type === 'tracker_update' && m.action.attachment) || m.attachment || this.channels.get(m.channel)?.asOwner) {
+    // a file leaves only with the owner's look at it, whatever the rules for tracker writes say; so does a message from his own account.
+    // Through the hand (`table`) a text to people always passes the owner: the guard's decision point says so, lifted rules aside
+    if (this.peopleAskOwner(m) || this.requiresApproval(m.kind, m.personaId) || (m.action?.type === 'tracker_update' && m.action.attachment) || m.attachment || this.channels.get(m.channel)?.asOwner) {
       if (m.status !== 'pending_approval') this.team.db.update('messages', m.id, { status: 'pending_approval' });
       this.team.emit({ type: 'gateway.approval_needed', projectId: m.projectId, actor: SYSTEM, decisionId: m.decisionId, taskId: m.taskId, summary: 'Сообщение ждёт одобрения владельца', payload: { messageId: m.id } });
       return;
     }
-    await this.deliver(m.id, m.draftText);
+    await this.deliver(m.id, m.draftText, false);
+  }
+
+  /** Whether the guard's decision point sends this text to people to the owner: in `table` with the hand, always. */
+  private peopleAskOwner(m: Message): boolean {
+    if (!this.handFor()) return false;
+    const agent = m.agentId ? this.team.db.get<Agent>('agents', m.agentId) : undefined;
+    const role = agent ? this.team.db.get<{ name: string }>('roles', agent.roleId)?.name ?? '' : '';
+    const call = { kind: 'people' as const, messageId: m.id };
+    return decide({ agentId: m.agentId ?? '', role, projectId: m.projectId, taskId: m.taskId, mode: 'table', klass: 'ext.send', call, hash: callHash(call, []) }, { table: this.team.guardTable, grants: this.team.guardGrants }).action === 'ask_owner';
   }
 
   /** The owner lets a message out, possibly edited. The edit can be kept as a style lesson of the chosen scope. */
@@ -826,7 +837,7 @@ export class Gateway {
     this.team.db.update('messages', m.id, { edited });
     this.team.emit({ type: 'gateway.approved', projectId: m.projectId, actor: OWNER, decisionId: m.decisionId, taskId: m.taskId, summary: edited ? 'Владелец поправил и одобрил сообщение' : 'Владелец одобрил сообщение без правок', payload: { messageId: m.id, edited } });
     let sent: Message;
-    try { sent = await this.deliver(m.id, text); } catch (e) {
+    try { sent = await this.deliver(m.id, text, true); } catch (e) {
       // the owner's yes stands, the message stays waiting: the failure is told where everyone looks, not only to whoever pressed
       if (!(e instanceof TeamError && e.status === 409)) this.team.emit({ type: 'gateway.error', projectId: m.projectId, actor: SYSTEM, decisionId: m.decisionId, taskId: m.taskId, summary: `Одобренное сообщение не ушло: ${e instanceof Error ? e.message : String(e)}`, payload: { messageId: m.id } });
       throw e;
@@ -876,12 +887,13 @@ export class Gateway {
 
   /** Messages on their way out: a delivery takes seconds, and a second approval in that time must not send the text again. */
   private sending = new Set<string>();
-  private async deliver(id: string, text: string): Promise<Message> {
+  /** `approved`: the owner let this message out now (not a rule that lifted his look). */
+  private async deliver(id: string, text: string, approved: boolean): Promise<Message> {
     if (this.sending.has(id)) throw new TeamError('сообщение уже отправляется: дождись результата', 409);
     this.sending.add(id);
-    try { return await this.deliverOnce(id, text); } finally { this.sending.delete(id); }
+    try { return await this.deliverOnce(id, text, approved); } finally { this.sending.delete(id); }
   }
-  private async deliverOnce(id: string, text: string): Promise<Message> {
+  private async deliverOnce(id: string, text: string, approved: boolean): Promise<Message> {
     const { team } = this; const m = this.message(id);
     // a standing read: the watcher takes what is there now as its start and comes on; nothing is read for the agent now
     if (m.kind === 'read' && m.action?.type === 'watch') {
@@ -904,7 +916,7 @@ export class Gateway {
       const made = await this.tracker.open({ project: a.project, type: a.issueType, title, description: sign(description), labels: a.labels, components: a.components });
       externalId = made.key; threadId = made.key;
     } else if (m.action?.type === 'thread_reply') {
-      const channel = this.slackOut(m);
+      const channel = this.slackOut(m, approved);
       if (!channel) throw new TeamError('канал Slack не подключён');
       const r = m.attachment ? await this.sendFile(m, channel, signed) : await channel.send({ to: m.action.conversation, text: signed, threadId: m.threadId });
       team.db.update('messages', m.id, { status: 'sent', finalText: signed, externalId: r.externalId, sentAt: now() });
@@ -912,14 +924,14 @@ export class Gateway {
       if (m.attachment && !r.externalId) this.unheard(m);
       return this.message(m.id);
     } else if (m.action?.type === 'reaction') {
-      const channel = this.slackOut(m);
+      const channel = this.slackOut(m, approved);
       if (!channel?.react) throw new TeamError('канал Slack не подключён');
       await channel.react(m.action.conversation, m.action.ts, m.action.emoji);
       team.db.update('messages', m.id, { status: 'sent', finalText: m.draftText, sentAt: now() });
       team.emit({ type: 'gateway.sent', projectId: m.projectId, actor: agent ? { kind: 'agent', id: agent.id } : SYSTEM, taskId: m.taskId, summary: `Реакция ${m.draftText} поставлена в канале ${m.action.conversation}`, payload: { messageId: m.id, kind: m.kind } });
       return this.message(m.id);
     } else if (m.action?.type === 'review_request') {
-      const channel = this.slackOut(m);
+      const channel = this.slackOut(m, approved);
       if (!channel) throw new TeamError('канал Slack не подключён');
       const r = await channel.send({ to: m.action.conversation, text: m.draftText, threadId: null });
       team.db.update('messages', m.id, { status: 'sent', finalText: m.draftText, externalId: r.externalId, threadId: r.threadId, sentAt: now() });
@@ -927,7 +939,7 @@ export class Gateway {
       return this.message(m.id);
     } else if (m.action?.type === 'review_mark') {
       // the owner's own status in the owner's own words: no agent's name in front of it, and the text is not edited on the way
-      const channel = this.slackOut(m);
+      const channel = this.slackOut(m, approved);
       if (!channel?.react) throw new TeamError('канал Slack не подключён');
       const r = await channel.send({ to: m.action.conversation, text: m.draftText, threadId: m.threadId });
       await channel.react(m.action.conversation, m.action.ts, m.action.emoji);
@@ -937,7 +949,7 @@ export class Gateway {
       return this.message(m.id);
     } else {
       const persona = team.persona(m.personaId!);
-      const channel = m.channel === 'slack' ? this.slackOut(m) : this.channels.get(m.channel);
+      const channel = m.channel === 'slack' ? this.slackOut(m, approved) : this.channels.get(m.channel);
       if (!channel) throw new TeamError(`канал «${m.channel}» не подключён`);
       // in a channel the person is mentioned, so it reaches them and everyone there sees it
       const inChannel = m.action?.type === 'channel_post';

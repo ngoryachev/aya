@@ -9,8 +9,10 @@ import type { Hand, HandLog } from './hand.js';
 /** Who an approved text is from, for the log rows of its calls. */
 export interface HandSlackLog {
   agentId: string; role: string; projectId: string; taskId: string | null; mode: GuardMode;
-  /** The gateway message the owner approved. */
+  /** The gateway message the text is. */
   requestId: string;
+  /** The owner approved it just now: only then is the row written as looked at by him. */
+  approved: boolean;
   /** The level the table gives `ext.read` to this role, for the read back of a shared file. */
   readLevel: Level;
 }
@@ -26,7 +28,8 @@ export class HandSlackChannel implements Channel {
 
   private sendLog(why: string): HandLog {
     const l = this.log;
-    return { agentId: l.agentId, role: l.role, projectId: l.projectId, taskId: l.taskId, mode: l.mode, klass: 'ext.send', level: 1, decision: 'ask_owner', why, requestId: l.requestId, approved: true };
+    // a text the owner approved is his ask; one that left without him (an assembly without the guard's rule) is not claimed as his
+    return { agentId: l.agentId, role: l.role, projectId: l.projectId, taskId: l.taskId, mode: l.mode, klass: 'ext.send', level: 1, decision: l.approved ? 'ask_owner' : 'run', why: l.approved ? why : `${why}: ушло без одобрения владельца`, requestId: l.requestId, approved: l.approved };
   }
 
   /** One call that must work: a tool's own failure is an error here, the text is not sent. */

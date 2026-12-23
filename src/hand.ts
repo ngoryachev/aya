@@ -192,8 +192,9 @@ export class Hand {
 
   /** The probe read; null when it worked, else why not. Writes its own log row. */
   private async probe(s: HandSession): Promise<string | null> {
-    const mode = this.deps.mode?.() ?? 'current';
-    const log = SYSTEM_LOG(mode, this.deps.probeLevel?.() ?? 1);
+    let mode: GuardMode = 'current'; let level: Level = 1;
+    try { mode = this.deps.mode?.() ?? 'current'; level = this.deps.probeLevel?.() ?? 1; } catch { /* the probe's row takes the strictest defaults */ }
+    const log = SYSTEM_LOG(mode, level);
     let problem: string | null = null;
     try {
       const r = await s.call(fullToolName(PROBE.server, PROBE.tool), PROBE.params);
