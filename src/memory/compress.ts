@@ -185,7 +185,11 @@ export class MemoryCompressor {
     const texts = new Map<string, string>([...sec.withdrawn.map((w) => [w.hash, w.text] as const), ...journalNow.map((e) => [e.hash, e.text] as const)]);
     const hops = new Map(topics.filter((t) => t.redirectTo).map((t) => [t.slug, t.redirectTo!]));
     const follow = (x: string) => { for (let i = 0; i < 5 && hops.has(x); i++) x = hops.get(x)!; return x; };
-    const entriesOf = (slug: string) => Object.entries(base?.consumed ?? {}).filter(([h, to]) => texts.has(h) && follow(to) === slug).map(([h]) => ({ hash: h, text: texts.get(h)! }));
+    const entriesOf = (slug: string) => [...new Map([
+      ...Object.entries(base?.consumed ?? {}).filter(([h, to]) => texts.has(h) && follow(to) === slug).map(([h]) => [h, { hash: h, text: texts.get(h)! }] as const),
+      // entries withdrawn from the topic, including one withdrawn while the last pass ran (no longer in `consumed`)
+      ...sec.withdrawn.filter((w) => w.to !== 'superseded' && w.to !== 'rule' && follow(w.to) === slug).map((w) => [w.hash, { hash: w.hash, text: w.text }] as const),
+    ]).values()];
     return {
       section: { scope, name: this.store.name(scope, id) },
       today: new Date(ms).toISOString().slice(0, 10),

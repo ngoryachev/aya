@@ -115,7 +115,7 @@ const entryBody = (text: string) => text.replace(/^- \d{4}-\d{2}-\d{2}(?: \[[^\]
  */
 export function sourcesOf(removed: string, candidates: { hash: string; text: string }[]): string[] {
   const r = norm(removed); if (!r) return [];
-  return candidates.filter((c) => norm(entryBody(c.text)).includes(r)).map((c) => c.hash);
+  return candidates.filter((c) => norm(entryBody(c.text)).includes(r) || norm(c.text).includes(r)).map((c) => c.hash);
 }
 /**
  * Whether a restored text came from a withdrawn entry, by the provenance recorded when the pass removed it. A change
@@ -248,7 +248,12 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
   const follow = (slug: string) => { let x = slug; for (let i = 0; i < 5 && hops.has(x); i++) x = hops.get(x)!; return x; };
   // ---- where the removed text came from: entries used in that topic before; without it, the topic's only entry
   const base = ctx.consumedBase ?? {};
-  const entriesOf = (topic: string) => Object.entries(base).filter(([h, to]) => follow(to) === topic && ctx.journalHashes.has(h) || follow(to) === topic && withdrawn.has(h)).map(([h]) => h);
+  // the topic's entries: used in it by the base version and still in the journal or withdrawn, plus the entries the
+  // owner withdrew from it (one withdrawn while a pass ran is in no version's `consumed` any more)
+  const entriesOf = (topic: string) => [...new Set([
+    ...Object.entries(base).filter(([h, to]) => follow(to) === topic && (ctx.journalHashes.has(h) || withdrawn.has(h))).map(([h]) => h),
+    ...input.withdrawn.filter((w) => w.to !== 'superseded' && w.to !== 'rule' && follow(w.to) === topic).map((w) => w.hash),
+  ])];
   const changes: Accepted['changes'] = [];
   for (const c of a.changes) {
     const own = entriesOf(c.topic);

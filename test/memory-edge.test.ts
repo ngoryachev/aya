@@ -751,3 +751,70 @@ describe('memory compression: edge cases (bare withdrawn citation, provenance ta
     expect(m.team.memory.topics('project', m.p.id)[0]!.text).toContain('Выкладку делаем по пятницам.');
   });
 });
+
+describe('memory compression: entries withdrawn while a pass runs, in a topic of several entries', () => {
+  const withdrawOf = (m: ReturnType<typeof memTeam>) => (part: string) => {
+    const b = m.project().memory; const a = b.split('\n').filter((l) => !l.includes(part)).join('\n');
+    m.team.memory.journalEdited('project', m.p.id, b, a); m.db.update('projects', m.p.id, { memory: a });
+  };
+
+  it('a tail entry deleted mid-pass can be taken out by the next pass, naming it as the source', async () => {
+    const m = memTeam(); const withdraw = withdrawOf(m);
+    m.note('Склад в Твери.'); m.note('Курьер Пётр.'); m.note('Упаковка крафт.');
+    await goLive(m);
+    m.note('Скидка по средам.');
+    // the pass puts the new entry into the topic; the owner deletes that entry while the model works
+    m.model.answers.push((input: PassInput) => { const out = plainAnswer(input); withdraw('Скидка по средам'); return { output: out }; });
+    expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
+    const w = m.team.memory.section('project', m.p.id).withdrawn;
+    expect(w).toHaveLength(1);
+    expect(m.team.memory.topics('project', m.p.id).find((t) => t.slug === 'notes')!.text).toContain('Скидка по средам.');
+    // the next pass removes what came from it, honestly naming the withdrawn entry as the source
+    m.model.answers.push((input: PassInput) => {
+      const hw = input.withdrawn[0]!.hash; const line = input.withdrawn[0]!.text;
+      const t = input.topics.find((x) => x.slug === 'notes')!;
+      return { output: { ...NONE, topics: [{ slug: 'notes', text: t.text.split('\n').filter((l) => l !== line).join('\n') }], consumed: [],
+        changes: [{ kind: 'removed', topic: 'notes', before: line, after: '', reason: 'запись снята владельцем', source_ref: `withdrawn:${hw}`, from: [hw] }] } };
+    });
+    const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
+    expect(r.reason ?? '').toBe('');
+    expect(r.status).toBe('live');
+  });
+
+  it('the same answer without from is accepted too: the removed text is word for word the withdrawn entry', async () => {
+    const m = memTeam(); const withdraw = withdrawOf(m);
+    m.note('Склад в Твери.'); m.note('Курьер Пётр.'); m.note('Упаковка крафт.');
+    await goLive(m);
+    m.note('Скидка по средам.');
+    m.model.answers.push((input: PassInput) => { const out = plainAnswer(input); withdraw('Скидка по средам'); return { output: out }; });
+    expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
+    m.model.answers.push((input: PassInput) => {
+      const hw = input.withdrawn[0]!.hash; const line = input.withdrawn[0]!.text;
+      const t = input.topics.find((x) => x.slug === 'notes')!;
+      return { output: { ...NONE, topics: [{ slug: 'notes', text: t.text.split('\n').filter((l) => l !== line).join('\n') }], consumed: [],
+        changes: [{ kind: 'removed', topic: 'notes', before: line, after: '', reason: 'запись снята владельцем', source_ref: `withdrawn:${hw}` }] } };
+    });
+    const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
+    expect(r.reason ?? '').toBe('');
+    expect(r.status).toBe('live');
+  });
+
+  it('an old entry withdrawn mid-pass can be taken out by the next pass, naming it as the source', async () => {
+    const m = memTeam(); const withdraw = withdrawOf(m);
+    m.note('Склад в Твери.'); m.note('Курьер Пётр.'); m.note('Упаковка крафт.');
+    await goLive(m);
+    m.note('Скидка по средам.');
+    m.model.answers.push((input: PassInput) => { const out = plainAnswer(input); withdraw('Курьер Пётр'); return { output: out }; });
+    expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
+    expect(m.team.memory.section('project', m.p.id).withdrawn).toHaveLength(1);
+    m.model.answers.push((input: PassInput) => {
+      const hw = input.withdrawn[0]!.hash; const line = input.withdrawn[0]!.text;
+      const t = input.topics.find((x) => x.slug === 'notes')!;
+      return { output: { ...NONE, topics: [{ slug: 'notes', text: t.text.split('\n').filter((l) => l !== line).join('\n') }], consumed: [],
+        changes: [{ kind: 'removed', topic: 'notes', before: line, after: '', reason: 'запись снята владельцем', source_ref: `withdrawn:${hw}`, from: [hw] }] } };
+    });
+    const r = await m.comp.run('project', m.p.id, { trigger: 'now' });
+    expect(r.reason ?? '').toBe('');
+    expect(r.status).toBe('live');
+  });
+});
