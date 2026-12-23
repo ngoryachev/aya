@@ -474,7 +474,7 @@ export const TOOLS: ToolDef[] = [
     handler: ({ team, agent }, a) => { const s = team.schedules.create({ agentId: agent.id, title: a.title, text: a.text, at: a.at ?? null, everyMinutes: a.every_minutes ?? null, hours: a.hours ?? null, days: a.days ?? null }, new Date(), { kind: 'agent', id: agent.id }); return { routine: s.id, when: team.schedules.describe(s), next: s.nextRunAt }; },
   },
   {
-    name: 'watch_set', description: 'Завести наблюдение: регулярную проверку, которую делает сам код aya, без твоего хода. В срок код смотрит источники (PR на GitHub, задачи трекера, канал или тред Slack, доски целей) и сравнивает с прошлым разом; тебя будят, только когда что-то изменилось, со списком изменений и этим поручением. Пустая проверка ничего не стоит. Для любой регулярной проверки «не появилось ли нового» это лучше routine_set. Свою уже заведённую проверку переведи в наблюдение через routine_watch. Первая проверка идёт сразу и только запоминает, что есть сейчас: если источник не читается, наблюдение не создаётся и ты получишь ошибку. Канал Slack, который владелец не открыл команде, может потребовать его одобрения: до него наблюдение выключено.',
+    name: 'watch_set', description: 'Завести наблюдение: регулярную проверку, которую делает сам код aya, без твоего хода. В срок код смотрит источники (PR на GitHub, задачи трекера, канал или тред Slack, доски целей) и сравнивает с прошлым разом; тебя будят, только когда что-то изменилось, со списком изменений и этим поручением. Пустая проверка ничего не стоит. Для любой регулярной проверки «не появилось ли нового» это лучше routine_set. Свою уже заведённую проверку переведи в наблюдение через routine_watch. Первая проверка идёт сразу и только запоминает, что есть сейчас: если источник не читается, наблюдение не создаётся и ты получишь ошибку. Канал Slack, который владелец не открыл команде, может потребовать его одобрения: до него наблюдение выключено. Ограничение Slack: источник-канал видит только новые сообщения самого канала, ответы в тредах и реакции — нет; за конкретным тредом следи источником с thread. Проверку, где главное происходит в тредах канала, в наблюдение не переводи, оставь обычным делом.',
     schema: {
       title: z.string().min(3).max(80), text: z.string().min(10).max(1500).describe('Что делать, когда источник изменился: так, чтобы было понятно без контекста'),
       sources: watchSourcesSchema.describe('Что смотреть: один или несколько источников'),
@@ -488,7 +488,7 @@ export const TOOLS: ToolDef[] = [
     },
   },
   {
-    name: 'routine_watch', description: 'Перевести своё регулярное дело в наблюдение: время и поручение остаются, но тебя будят, только когда в указанных источниках что-то изменилось (со списком изменений). Если у тебя есть регулярная проверка «не появилось ли нового» в GitHub, трекере, Slack или на досках целей, переведи её: пустые проверки перестанут тратить ходы. Так же меняются источники уже заведённого наблюдения; sources: [] снова делает дело обычным. Чужое дело перевести нельзя.',
+    name: 'routine_watch', description: 'Перевести своё регулярное дело в наблюдение: время и поручение остаются, но тебя будят, только когда в указанных источниках что-то изменилось (со списком изменений). Если у тебя есть регулярная проверка «не появилось ли нового» в GitHub, трекере, Slack или на досках целей, переведи её: пустые проверки перестанут тратить ходы. Исключение: проверка, где главное — ответы в тредах канала Slack (источник-канал их не видит, только новые сообщения самого канала и тред, указанный в thread); такую оставь обычным делом. Так же меняются источники уже заведённого наблюдения; sources: [] снова делает дело обычным. Чужое дело перевести нельзя.',
     schema: { id: z.string(), sources: z.array(watchSourceSchema).max(10).describe('Новые источники; пустой список снимает наблюдение') },
     handler: async ({ team, agent }, a) => {
       const s = team.schedules.list(agent.projectId).find((x) => x.id === a.id);
@@ -607,7 +607,6 @@ export const TOOLS: ToolDef[] = [
   },
 ];
 
-/** The widget as an agent reads it: one short line per item. */
 /** A watcher kept off because its standing Slack read was turned down or withdrawn: its author still has to see it. */
 function refused(team: Team, scheduleId: string): boolean {
   const last = lastWatchRead(team, scheduleId);
@@ -634,6 +633,7 @@ function baselineLine(kind: string, snap: Record<string, unknown>): string {
   return `активных целей: ${Object.keys(snap).length}`;
 }
 
+/** The widget as an agent reads it: one short line per item. */
 function compactWidget(team: Team, goalId: string) {
   const w = team.goals.widget(goalId);
   const blocker = (b: WidgetBlocker) => ({ blocker: b.type, holds: b.holds ?? undefined, label: b.label, waits_owner: b.owner || undefined, note: b.note ?? undefined, who: b.who, since: b.since ?? undefined, decision_id: b.decisionId, message_id: b.messageId, gap_id: b.gapId, external_id: b.externalId, done: b.done || undefined });

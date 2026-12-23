@@ -4,7 +4,7 @@ import { callTool, toolsFor } from '../src/tools.js';
 import { createProject } from '../src/seed.js';
 import { MockTracker, maskSecrets } from '../src/gateway.js';
 import { sourceKey } from '../src/watch.js';
-import { parseChannel } from '../src/connector.js';
+import { SlackConnector, parseChannel, type OutsideCall, type SessionOpts } from '../src/connector.js';
 import { OWNER } from '../src/team.js';
 import type { Message, Schedule, WatchSource, Wakeup } from '../src/types.js';
 
@@ -291,7 +291,74 @@ describe('reading a Slack channel\'s history', () => {
   });
 });
 
+describe('the Slack connector\'s reads for watchers', () => {
+  const block = (ts: string, who = 'Оля', id = 'U0OLGA001', text = 'сообщение') => `=== Message ===\nFrom: ${who} (${id})\nMessage TS: ${ts}\n> ${text}`;
+  /** A service session that answers each allowed call from a script; calls the gate denies do not run. */
+  const scripted = (answer: (input: Record<string, unknown>, tool: string) => { output: string; isError?: boolean }, extra: { tool: string; input: Record<string, unknown> }[] = []) => {
+    const seen: { allowed: boolean; input: Record<string, unknown> }[] = [];
+    const run = async (o: SessionOpts) => {
+      const asked = JSON.parse(o.prompt.slice(o.prompt.indexOf('['))) as { tool: string; input: Record<string, unknown> }[];
+      const calls: OutsideCall[] = [];
+      const queue = [...asked, ...extra];
+      while (queue.length) {
+        const c = queue.shift()!;
+        const g = await o.canUseTool!(`mcp__claude_ai_Slack__${c.tool}`, c.input, {} as never);
+        seen.push({ allowed: g.behavior === 'allow', input: c.input });
+        if (g.behavior !== 'allow') continue;
+        const a = answer(c.input, c.tool);
+        calls.push({ tool: c.tool, input: c.input, output: a.output, isError: !!a.isError });
+        const next = /next_cursor: (\S+)/.exec(a.output)?.[1];
+        if (next) queue.push({ tool: c.tool, input: { ...c.input, cursor: next } });
+      }
+      return { calls };
+    };
+    return { run, seen };
+  };
+
+  it('makes the same read once for every source that asks it and gives each its result', async () => {
+    const s = scripted(() => ({ output: block('1797000100.000100') }));
+    const slack = new SlackConnector({ session: s.run as never });
+    const res = await slack.history([{ key: 'a', channel: 'C0REVIEW1', oldest: '1797000000.000000' }, { key: 'b', channel: 'C0REVIEW1', oldest: '1797000000.000000' }]);
+    expect(s.seen.filter((x) => x.allowed)).toHaveLength(1);
+    expect(res.map((r) => [r.key, r.messages?.length, r.error])).toEqual([['a', 1, undefined], ['b', 1, undefined]]);
+  });
+
+  it('denies calls not asked for, maps an error to its read only, reads every page and refuses a cut one', async () => {
+    const s = scripted((input) => (input.channel_id === 'C0BROKEN1' ? { output: 'not_in_channel', isError: true }
+      : input.channel_id === 'C0PAGES01' ? { output: input.cursor ? block('1797000200.000100') : `${block('1797000100.000100')}\nnext_cursor: dGVzdDI=` }
+        : input.channel_id === 'C0FULL001' ? { output: Array.from({ length: 100 }, (_, i) => block(`17970001${String(i).padStart(2, '0')}.000100`)).join('\n') }
+          : input.channel_id === 'C0ODD0001' ? { output: 'You do not have access to this channel.' }
+            : { output: 'No messages found.' }), [{ tool: 'slack_read_channel', input: { channel_id: 'C0OTHER01', oldest: '1797000000.000000' } }]);
+    const slack = new SlackConnector({ session: s.run as never });
+    const oldest = '1797000000.000000';
+    const res = Object.fromEntries((await slack.history(['C0BROKEN1', 'C0PAGES01', 'C0FULL001', 'C0ODD0001', 'C0QUIET01'].map((channel) => ({ key: channel, channel, oldest })))).map((r) => [r.key, r]));
+    expect(s.seen.find((x) => x.input.channel_id === 'C0OTHER01')!.allowed).toBe(false);
+    expect(res.C0BROKEN1!.error).toMatch(/not_in_channel/);
+    expect(res.C0PAGES01!.messages!.map((m) => m.ts)).toEqual(['1797000100.000100', '1797000200.000100']);
+    expect(res.C0FULL001!.error).toMatch(/прочитано не всё/);
+    expect(res.C0ODD0001!.error).toMatch(/не разобран/);
+    expect(res.C0QUIET01!.messages).toEqual([]);
+  });
+
+  it('a page announced but not read is an error, not a quiet poll', async () => {
+    const run = async () => ({ calls: [{ tool: 'slack_read_channel', input: { channel_id: 'C0PAGES01', oldest: '1797000000.000000' }, output: `${block('1797000100.000100')}\nnext_cursor: dGVzdDI=`, isError: false }] });
+    const res = await new SlackConnector({ session: run as never }).history([{ key: 'x', channel: 'C0PAGES01', oldest: '1797000000.000000' }]);
+    expect(res[0]!.error).toMatch(/следующая страница/);
+  });
+});
+
 describe('Slack sources and the owner\'s approval', () => {
+  it('switching a watcher off while its standing read waits withdraws the request, so an approval cannot switch it on', async () => {
+    const c = setup();
+    c.team.gateway.setApprovalRule('read', '*', true);
+    const s = await c.team.schedules.createWatcher({ agentId: c.pm.id, title: 'Внешний PM', text: 'Ответь внешнему PM', everyMinutes: 15, sources: [{ kind: 'slack', channel: 'C0EXTERN1' }] }, T0);
+    const asked = c.team.gateway.pendingWatch(s.id)!;
+    expect((await callTool(c.tool('pm', 'routine_off'), { team: c.team, agent: c.pm }, { id: s.id })).isError).toBe(false);
+    expect(c.team.gateway.message(asked.id).status).toBe('rejected');
+    await expect(c.team.gateway.approve(asked.id)).rejects.toThrow();
+    expect(c.team.schedules.get(s.id).enabled).toBe(false);
+  });
+
   it('a channel not opened to the team waits for the owner; the approval takes the start; a changed author asks again', async () => {
     const c = setup();
     c.team.gateway.setApprovalRule('read', '*', true);

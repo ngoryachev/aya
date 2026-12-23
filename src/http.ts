@@ -442,9 +442,12 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
   });
   app.patch('/api/schedules/:id', async (c) => {
     const { sources, ...patch } = scheduleBody.omit({ agentId: true }).partial().extend({ enabled: z.boolean().optional() }).parse(await c.req.json());
-    // new sources are looked at before they are stored: one that cannot be read is an error here, and its start is taken
-    if (sources !== undefined) await team.schedules.watch(c.req.param('id'), (sources as WatchSource[] | null) ?? null);
-    return c.json(Object.keys(patch).length ? team.schedules.update(c.req.param('id'), patch) : team.schedules.get(c.req.param('id')));
+    // the timing first, so a wrong one changes nothing; new sources are looked at before they are stored, and their start is taken
+    const id = c.req.param('id');
+    if (sources) team.schedules.checkSources(team.project(team.schedules.get(id).projectId), sources);
+    if (Object.keys(patch).length) team.schedules.update(id, patch);
+    if (sources !== undefined) await team.schedules.watch(id, (sources as WatchSource[] | null) ?? null);
+    return c.json(team.schedules.get(id));
   });
   app.delete('/api/schedules/:id', (c) => { team.schedules.remove(c.req.param('id')); return c.json({ ok: true }); });
 

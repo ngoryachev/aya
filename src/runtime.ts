@@ -285,7 +285,8 @@ export class Runtime {
         // the watcher's code has already looked: the agent is told what changed, or that the look itself keeps failing
         const changes = (p.changes as string[] | undefined) ?? []; const detail = (p.detail as { who: string; text: string }[] | undefined) ?? [];
         const parts: string[] = [];
-        if (changes.length) parts.push(`Проверка «${p.title}»: код aya сам посмотрел источники, с прошлой проверки изменилось:\n${changes.map((l) => `- ${l}`).join('\n')}${detail.map((d) => `\n\n${external(d.who, d.text)}`).join('')}`);
+        // the lines carry titles and names people outside wrote: they are data too
+        if (changes.length) parts.push(`Проверка «${p.title}»: код aya сам посмотрел источники, с прошлой проверки изменилось:\n${external('источники наблюдения', changes.map((l) => `- ${l}`).join('\n'))}${detail.map((d) => `\n\n${external(d.who, d.text)}`).join('')}`);
         if (p.error) parts.push(`Автоматическая проверка «${p.title}» не работает с ${new Date(String(p.since)).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}, неудачных попыток подряд: ${p.errors}. Ошибка: ${p.error}\nПока она не починится, изменения в этих источниках сами до тебя не дойдут: сделай эту проверку сам, как сказано в поручении. Если сбой не проходит, скажи владельцу (owner_report), что именно не работает.`);
         parts.push(`Поручение: ${p.text}\n\nЕсли по этим изменениям делать нечего, ничего не делай и коротко заверши ход.`);
         return parts.join('\n\n');

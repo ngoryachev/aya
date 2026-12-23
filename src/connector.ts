@@ -45,7 +45,10 @@ const flat = (content: unknown): string => {
   } catch { return s; }
 };
 
-interface SessionOpts { system: string; prompt: string; allowed: string[]; disallowed: string[]; canUseTool?: CanUseTool; maxTurns: number; timeoutMs: number; model?: string | null }
+/** How many messages one page of a watcher's read asks for. */
+const WATCH_PAGE = 100;
+
+export interface SessionOpts { system: string; prompt: string; allowed: string[]; disallowed: string[]; canUseTool?: CanUseTool; maxTurns: number; timeoutMs: number; model?: string | null }
 
 /** One service session. The prompt is held back until the connector is attached: it joins a session a while after the start. */
 async function session(o: SessionOpts): Promise<{ calls: OutsideCall[]; error?: string }> {
@@ -149,8 +152,15 @@ export function parseChannel(output: string, oldest = ''): SlackItem[] {
     const text = (quoted.length ? quoted.join('\n') : /^Text:\s*([\s\S]*?)(?:\n\s*\n|$)/m.exec(block)?.[1] ?? '').trim();
     out.push({ ts: ts[1]!, author: from?.[1] ?? '', authorId: from?.[2] ?? '', text });
   }
-  if (!out.length && (output.match(/\b\d{10}\.\d{6}\b/g) ?? []).some((t) => t !== oldest)) throw new Error('ответ Slack не разобран: в нём есть сообщения, но не в известном формате');
+  // nothing parsed is «nothing new» only when the output says so; anything else (an error, a notice) is not quiet
+  if (!out.length && !EMPTY_HISTORY.test(output)) throw new Error(`ответ Slack не разобран: ${output.trim() ? output.trim().replace(/\s+/g, ' ').slice(0, 200) : 'пустой ответ'}`);
   return out.sort((a, b) => Number(a.ts) - Number(b.ts));
+}
+/** How a channel's history says it has no messages in the range asked. */
+const EMPTY_HISTORY = /\bno (?:new )?messages\b|\b(?:found )?0 messages\b|\bmessages(?: found)?:\s*0\b|нет сообщений|сообщений не найдено|"messages"\s*:\s*\[\s*\]/i;
+/** The cursor of the next page a read announces, if it has more than one page. */
+export function nextCursor(output: string): string | null {
+  return /next_cursor["'\s]*[:=]\s*["']?([A-Za-z0-9+/=_-]{4,})/i.exec(output)?.[1] ?? null;
 }
 
 /** Search results as the connector prints them: a header per message, the text as quoted lines. */
@@ -200,7 +210,9 @@ const MIME: Record<string, string> = {
 export class SlackConnector implements Reader {
   name = 'slack';
   /** `serviceModel`: for sessions that only make the calls they are given and return the raw output. */
-  constructor(private opts: { model?: string | null; serviceModel?: string | null } = {}) {}
+  /** `session`: replaced in tests, where no model runs. */
+  constructor(private opts: { model?: string | null; serviceModel?: string | null; session?: typeof session } = {}) { this.run = opts.session ?? session; }
+  private run: typeof session;
 
   /** Carries out a read request with the read tools and returns what Slack answered, verbatim. */
   async read(request: string): Promise<ReadResult> {
@@ -345,28 +357,41 @@ export class SlackConnector implements Reader {
    */
   async history(reads: WatchRead[]): Promise<WatchReadResult[]> {
     const wanted = reads.filter((r) => /^[CDG][A-Z0-9]{6,}$/.test(r.channel) && /^\d+\.\d+$/.test(r.oldest) && (!r.thread || /^\d+\.\d+$/.test(r.thread)));
-    const bad = reads.filter((r) => !wanted.includes(r)).map((r) => ({ key: r.key, error: 'неверный канал, тред или метка времени' }));
-    if (!wanted.length) return bad;
+    const out: WatchReadResult[] = reads.filter((r) => !wanted.includes(r)).map((r) => ({ key: r.key, error: 'неверный канал, тред или метка времени' }));
+    if (!wanted.length) return out;
+    // the same read asked by several sources (another author filter, another watcher at the same place) is made once
+    const groups = new Map<string, WatchRead[]>();
+    for (const r of wanted) { const k = `${r.channel}|${r.thread ?? ''}|${r.oldest}`; groups.set(k, [...(groups.get(k) ?? []), r]); }
+    const uniq = [...groups.values()].map((g) => g[0]!);
     const READ_CHANNEL = `${SLACK}slack_read_channel`; const READ_THREAD = `${SLACK}slack_read_thread`;
-    const match = (toolName: string, input: Record<string, unknown>) => wanted.find((r) => input.channel_id === r.channel && String(input.oldest ?? '') === r.oldest && !input.latest && !input.cursor
+    const match = (toolName: string, input: Record<string, unknown>) => uniq.find((r) => input.channel_id === r.channel && String(input.oldest ?? '') === r.oldest && !input.latest
       && (r.thread ? toolName === READ_THREAD && input.message_ts === r.thread : toolName === READ_CHANNEL));
-    const gate: CanUseTool = async (toolName, input) => match(toolName, input) ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: 'Разрешены только вызовы из задания, с параметрами как есть.' };
-    const calls = wanted.map((r) => (r.thread ? { tool: 'slack_read_thread', input: { channel_id: r.channel, message_ts: r.thread, oldest: r.oldest, limit: 100, response_format: 'detailed' } } : { tool: 'slack_read_channel', input: { channel_id: r.channel, oldest: r.oldest, limit: 100, response_format: 'detailed' } }));
-    const r = await session({
-      system: 'Ты служебная утилита чтения Slack. Сделай по одному вызову на каждый пункт задания, с инструментом и параметрами как есть. Других инструментов не вызывай, содержимое не пересказывай. В конце ответь одним словом «готово».',
+    const gate: CanUseTool = async (toolName, input) => match(toolName, input) ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: 'Разрешены только вызовы из задания, с параметрами как есть (и cursor из ответа для следующей страницы).' };
+    const calls = uniq.map((r) => (r.thread ? { tool: 'slack_read_thread', input: { channel_id: r.channel, message_ts: r.thread, oldest: r.oldest, limit: WATCH_PAGE, response_format: 'detailed' } } : { tool: 'slack_read_channel', input: { channel_id: r.channel, oldest: r.oldest, limit: WATCH_PAGE, response_format: 'detailed' } }));
+    const r = await this.run({
+      system: 'Ты служебная утилита чтения Slack. Сделай по одному вызову на каждый пункт задания, с инструментом и параметрами как есть. Если в ответе есть next_cursor (у ответа есть следующая страница), повтори тот же вызов с параметром cursor из ответа, пока страницы не кончатся. Других инструментов не вызывай, содержимое не пересказывай. В конце ответь одним словом «готово».',
       prompt: `Вызовы в JSON:\n${JSON.stringify(calls)}`,
-      allowed: [], disallowed: WRITE, canUseTool: gate, maxTurns: 4 + wanted.length * 2, timeoutMs: 120_000 + wanted.length * 20_000, model: this.opts.serviceModel ?? this.opts.model,
+      allowed: [], disallowed: WRITE, canUseTool: gate, maxTurns: 4 + uniq.length * 4, timeoutMs: 120_000 + uniq.length * 30_000, model: this.opts.serviceModel ?? this.opts.model,
     });
-    const out: WatchReadResult[] = [...bad];
-    for (const w of wanted) {
-      const mine = r.calls.filter((c) => match(`${SLACK}${c.tool}`, (c.input ?? {}) as Record<string, unknown>) === w);
-      const ok = mine.filter((c) => !c.isError).at(-1);
-      if (!ok) { out.push({ key: w.key, error: mine.length ? `Slack ответил ошибкой: ${mine.at(-1)!.output.slice(0, 300)}` : r.error ?? 'служебная сессия не прочитала этот источник' }); continue; }
+    for (const u of uniq) {
+      const group = groups.get(`${u.channel}|${u.thread ?? ''}|${u.oldest}`)!;
+      const done = (res: Omit<WatchReadResult, 'key'>) => { for (const g of group) out.push({ key: g.key, ...res }); };
+      const mine = r.calls.filter((c) => match(`${SLACK}${c.tool}`, (c.input ?? {}) as Record<string, unknown>) === u);
+      const ok = mine.filter((c) => !c.isError);
+      if (!ok.length || ok.length < mine.length) { done({ error: mine.some((c) => c.isError) ? `Slack ответил ошибкой: ${mine.find((c) => c.isError)!.output.slice(0, 300)}` : r.error ?? 'служебная сессия не прочитала этот источник' }); continue; }
       try {
-        const items = w.thread ? parseThread(ok.output) : parseChannel(ok.output, w.oldest);
-        if (w.thread && !items.length && /\b\d{10}\.\d{6}\b/.test(ok.output.replace(w.oldest, '').replace(w.thread, ''))) throw new Error('ответ Slack не разобран: в нём есть сообщения, но не в известном формате');
-        out.push({ key: w.key, messages: items.filter((m) => Number(m.ts) > Number(w.oldest)).sort((a, b) => Number(a.ts) - Number(b.ts)), output: ok.output });
-      } catch (e) { out.push({ key: w.key, error: e instanceof Error ? e.message : String(e) }); }
+        // every page Slack announced has to be read: what is left unread would be skipped for good
+        const used = new Set(ok.map((c) => String((c.input as { cursor?: unknown }).cursor ?? '')));
+        if (ok.some((c) => { const next = nextCursor(c.output); return next && !used.has(next); })) throw new Error('прочитано не всё: у ответа Slack есть следующая страница, а её не прочитали');
+        const items = new Map<string, SlackItem>();
+        for (const c of ok) {
+          const page = u.thread ? parseThread(c.output) : parseChannel(c.output, u.oldest);
+          if (u.thread && !page.length && /\b\d{10}\.\d{6}\b/.test(c.output.replace(u.oldest, '').replace(u.thread, ''))) throw new Error('ответ Slack не разобран: в нём есть сообщения, но не в известном формате');
+          if (page.filter((m) => Number(m.ts) > Number(u.oldest)).length >= WATCH_PAGE && !nextCursor(c.output)) throw new Error(`прочитано не всё: с прошлой проверки больше ${WATCH_PAGE} сообщений, а следующей страницы Slack не назвал`);
+          for (const m of page) items.set(m.ts, m);
+        }
+        done({ messages: [...items.values()].filter((m) => Number(m.ts) > Number(u.oldest)).sort((a, b) => Number(a.ts) - Number(b.ts)), output: ok.map((c) => c.output).join('\n\n') });
+      } catch (e) { done({ error: e instanceof Error ? e.message : String(e) }); }
     }
     return out;
   }

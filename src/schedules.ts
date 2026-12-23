@@ -333,6 +333,9 @@ export class Schedules {
     const retimed = patch.at !== undefined || patch.days !== undefined || patch.everyMinutes !== undefined || patch.minMinutes !== undefined || patch.hours !== undefined || (patch.enabled === true && !s.enabled);
     this.team.db.update('schedules', id, { title: next.title.trim(), text: next.text.trim(), at: next.at, days: next.days, everyMinutes: next.everyMinutes, hours: next.hours ?? null, minMinutes: next.minMinutes, paceMinutes: next.paceMinutes, enabled: next.enabled, ...(retimed ? { nextRunAt: nextRun(next, at).toISOString() } : {}) });
     this.team.emit({ type: 'schedule.updated', projectId: s.projectId, actor, summary: `Расписание «${next.title}» ${patch.enabled === false ? 'остановлено' : patch.enabled === true && !s.enabled ? 'включено' : 'изменено'}`, payload: { scheduleId: id } });
+    // switched off on purpose: a standing read still waiting for the owner would switch it on again when approved
+    const asked = patch.enabled === false ? this.team.gateway.pendingWatch(id) : undefined;
+    if (asked) this.team.db.update('messages', asked.id, { status: 'rejected', rejectReason: 'Наблюдение отключено: читать по расписанию больше не нужно.' });
     return sources !== undefined ? this.setSources(this.get(id), sources, {}, actor, at) : this.get(id);
   }
 
