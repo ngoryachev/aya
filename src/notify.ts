@@ -128,7 +128,7 @@ export class OwnerNotifier {
   private fullText(e: TeamEvent): boolean {
     const p = e.payload as Record<string, any>;
     let text: string | null = null;
-    if (e.type === 'agent.report') text = typeof p.text === 'string' ? p.text : e.summary;
+    if (e.type === 'agent.report') text = `${p.additionTo != null ? 'дополнение: ' : ''}${typeof p.text === 'string' ? p.text : e.summary}`;
     else if (e.type === 'assignment.answered') {
       // one turn that answers several of the owner's words at once is one answer: the chat gets it once, not per word
       if (p.runId) { const id = String(p.runId); if (this.answeredRuns.includes(id)) return true; this.answeredRuns = [...this.answeredRuns.slice(-49), id]; }

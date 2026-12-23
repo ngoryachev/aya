@@ -488,9 +488,13 @@ export const TOOLS: ToolDef[] = [
     },
   },
   {
-    name: 'owner_report', description: 'Сообщить владельцу то, что ему нужно узнать сейчас: человек написал что-то, что его касается; изменились планы или сроки; в регулярной проверке нашлось новое. Одна-три фразы, по сути. Не для отчёта о сделанном (он и так в итоге хода) и не для вопроса с выбором (для него decision_propose).',
-    schema: { text: z.string().min(10).max(1200), task_id: z.string().optional() },
-    handler: ({ team, agent }, a) => { team.emit({ type: 'agent.report', projectId: agent.projectId, actor: { kind: 'agent', id: agent.id }, taskId: a.task_id ?? null, summary: `${agent.alias}: ${a.text.replace(/\s+/g, ' ').slice(0, 600)}`, payload: { text: a.text } }); return 'Передано владельцу.'; },
+    name: 'owner_report', description: 'Сообщить владельцу то, что ему нужно узнать сейчас: человек написал что-то, что его касается; изменились планы или сроки; в регулярной проверке нашлось новое. Одна-три фразы, по сути. Не для отчёта о сделанном (он и так в итоге хода) и не для вопроса с выбором (для него decision_propose). Об одном деле владелец слышит один раз: если по задаче уже есть открытая эскалация или сообщение владельцу за последние сутки (от тебя или другой роли), твоё не уйдёт, а вернётся тебе вместе с тем, что уже есть. Тогда: о том же и нового нет — ничего не пиши; есть новое — повтори с addition_to (уйдёт дополнением к тому сообщению); это другое дело — повтори с new_matter: true.',
+    schema: { text: z.string().min(10).max(1200), task_id: z.string().optional(), addition_to: z.number().int().optional().describe('Номер сообщения владельцу (report_id), которое ты дополняешь новым'), new_matter: z.boolean().optional().describe('true: по этой задаче уже сообщали, но это другое дело') },
+    handler: ({ team, agent }, a) => {
+      const r = team.reportToOwner(agent.id, { text: a.text, taskId: a.task_id ?? null, additionTo: a.addition_to ?? null, newMatter: a.new_matter ?? false });
+      if (r.sent) return a.addition_to != null ? 'Передано владельцу дополнением.' : 'Передано владельцу.';
+      return { not_sent: true, already: { ...(r.escalation ? { escalation: r.escalation } : {}), reports: r.reports }, next: 'Владельцу об этой задаче уже сообщили (см. already). О том же и нового нет — ничего не пиши. Есть новое — повтори owner_report с addition_to (номер сообщения), а если есть только эскалация — escalate по этой задаче, уйдёт дополнением к ней. Другое дело — повтори с new_matter: true.' };
+    },
   },
   {
     name: 'report_settle', description: 'Снять своё сообщение владельцу, которое больше не требует его внимания: он уже сам ответил человеку, вопрос решился, сообщение устарело. Оно уйдёт из списка «Команда сообщает», чтобы не висело. Без report_id покажет открытые сообщения проекта с их номерами.',

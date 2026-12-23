@@ -450,6 +450,32 @@ export class Team {
   openReports(projectId?: string, limit = 30): { id: number; ts: string; projectId: string | null; actorId: string | null; taskId: string | null; payload: { text?: string } }[] {
     return this.db.all('events', `type = 'agent.report' AND id NOT IN (SELECT event_id FROM report_settled)${projectId ? ' AND project_id = ?' : ''} ORDER BY id DESC LIMIT ${Math.floor(limit)}`, ...(projectId ? [projectId] : []));
   }
+  /**
+   * A word to the owner from an agent. One matter reaches him once: when the task already has an open escalation, or
+   * an open report from the last day, the new word does not go out but comes back to the agent with what is already
+   * there. It then goes as an addition to that report (`additionTo`), as a new matter (`newMatter`), or not at all.
+   */
+  reportToOwner(agentId: string, input: { text: string; taskId?: string | null; additionTo?: number | null; newMatter?: boolean }):
+    { sent: true; reportId: number } | { sent: false; escalation?: { id: string; what: string }; reports: { report_id: number; from: string; at: string; text: string }[] } {
+    const a = this.agent(agentId); const taskId = input.taskId ?? null; if (taskId) this.task(taskId);
+    const text = input.text.trim();
+    if (input.additionTo != null) {
+      const r = this.db.one<{ id: number; projectId: string | null; type: string; actorId: string | null }>('events', 'id = ?', input.additionTo);
+      if (!r || r.type !== 'agent.report') throw new TeamError(`сообщение владельцу ${input.additionTo} не найдено`, 404);
+      if (r.projectId !== a.projectId) throw new TeamError('это сообщение другого проекта');
+      const id = this.emit({ type: 'agent.report', projectId: a.projectId, actor: { kind: 'agent', id: a.id }, taskId, summary: `${a.alias} (дополнение): ${text.replace(/\s+/g, ' ').slice(0, 600)}`, payload: { text, additionTo: r.id } }).id;
+      return { sent: true, reportId: id };
+    }
+    if (taskId && !input.newMatter) {
+      const gap = this.db.one<Gap>('gaps', "task_id = ? AND status = 'open'", taskId);
+      const dayAgo = new Date(Date.now() - 86_400_000).toISOString();
+      const reports = this.openReports(a.projectId, 100).filter((r) => r.taskId === taskId && r.ts > dayAgo)
+        .map((r) => ({ report_id: r.id, from: r.actorId ? this.agent(r.actorId).alias : '', at: r.ts, text: (r.payload.text ?? '').slice(0, 400) }));
+      if (gap || reports.length) return { sent: false, ...(gap ? { escalation: { id: gap.id, what: gap.what.slice(0, 400) } } : {}), reports };
+    }
+    const id = this.emit({ type: 'agent.report', projectId: a.projectId, actor: { kind: 'agent', id: a.id }, taskId, summary: `${a.alias}: ${text.replace(/\s+/g, ' ').slice(0, 600)}`, payload: { text } }).id;
+    return { sent: true, reportId: id };
+  }
   /** Takes a report off the owner's list: he dealt with it himself, or the agent saw that the matter is closed. */
   settleReport(eventId: number, by: Actor, why = ''): void {
     const e = this.db.one<{ id: number; projectId: string | null; type: string }>('events', 'id = ?', eventId);
