@@ -127,6 +127,18 @@ describe('masking', () => {
     }
   });
 
+  it('test phase: a quote the flat scan misreads (a nested ${…:-"…"} default, an apostrophe in a comment) does not unmask the header value', async () => {
+    for (const cmd of [
+      'curl -H "${AUTH:-"X-Id: 1, Authorization: Custom FAKEcred01 FAKEcred02"}" https://example.org/a',
+      "# don't log it\ncurl -H 'X-Id: 1, Authorization: Custom FAKEcred05 FAKEcred06' https://example.org/a",
+      "# don't log it\ncurl -H ' Authorization: Custom FAKEcred07 FAKEcred08' https://example.org/a",
+    ]) {
+      const row = await checkRow(cmd, ctx([]));
+      expect(row.command, cmd).not.toMatch(/FAKEcred/);
+      expect(JSON.stringify(row.parts), cmd).not.toMatch(/FAKEcred/);
+    }
+  });
+
   it('a header line in a heredoc is masked to the end of the line', () => {
     expect(mask('cat <<EOF > /tmp/h\nAuthorization: Custom FAKEcred50 FAKEcred51\nX-Other: 1\nEOF', [])).toBe('cat <<EOF > /tmp/h\nAuthorization: ***\nX-Other: 1\nEOF');
     expect(mask('cat <<EOF\n  Proxy-Authorization: Custom FAKEcred52 x\nEOF', [])).not.toMatch(/FAKEcred/);
@@ -139,6 +151,12 @@ describe('masking', () => {
       'eval curl -H \\"X-Id: 1, Authorization: Custom FAKEcred96 FAKEcred97\\" https://example.org/a',
       'curl -H "`echo X: 1, Authorization: Custom FAKEcred70 FAKEcred71`" https://example.org/a',
       'cat <<EOF > /tmp/h\nX-A: 1 Authorization: Custom FAKEcred80 FAKEcred81\nEOF',
+    ]) expect(mask(cmd, []), cmd).not.toMatch(/FAKEcred/);
+    for (const cmd of [
+      'curl -H "${AUTH:-"X-Id: 1, Authorization: Custom FAKEcred01 FAKEcred02"}" https://example.org/a',
+      "# don't log it\ncurl -H 'X-Id: 1, Authorization: Custom FAKEcred05 FAKEcred06' https://example.org/a",
+      "# don't log it\ncurl -H ' Authorization: Custom FAKEcred07 FAKEcred08' https://example.org/a",
+      'echo $HOME; curl -H X:1,Authorization:\\ Custom\\ FAKEcred09 https://example.org/a',
     ]) expect(mask(cmd, []), cmd).not.toMatch(/FAKEcred/);
     // the plainly unquoted header keeps the command after it readable
     expect(mask('curl -H Authorization:x https://example.org/a && rm -rf /opt/demo', [])).toBe('curl -H Authorization: *** https://example.org/a && rm -rf /opt/demo');

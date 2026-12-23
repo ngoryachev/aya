@@ -67,12 +67,12 @@ function maskAuthorization(t: string): string {
         let k = end; while (t[k] === ' ' || t[k] === '\t') k++;
         const next = wordEnd(t, k); if (next > k) end = next;
       }
-      // The narrow cut is kept only where the flat scan is sure the header is plainly unquoted: no quote in its own token
-      // and nothing before it that opens another quoting context (`$(…)`, backticks, eval's escaped quotes, a heredoc).
+      // The narrow cut is kept only where the header is plainly unquoted beyond doubt: nothing before it that quotes,
+      // escapes, expands or comments (`"`, `'`, `\\`, `$(…)`, `${…}`, backticks, `#`, a heredoc).
       // Anywhere else the plan's rule is the floor: the value is masked to the next quote or the end of the line.
       const at = from - 'authorization:'.length;
-      let b = at; while (b > 0 && !/\s/.test(t[b - 1]!)) b--;
-      const sure = !/['"]/.test(t.slice(b, at)) && !/\$\(|`|\\["']|<</.test(t.slice(0, at));
+      // sure means the quote scan had nothing to get wrong: no quote, backslash, `$`, backtick, heredoc or comment before it
+      const sure = !/['"\\$`#]|<</.test(t.slice(0, at));
       if (!sure) {
         const eol = t.indexOf('\n', from) < 0 ? t.length : t.indexOf('\n', from);
         const qi = t.slice(from, eol).search(/['"]/);
