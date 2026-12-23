@@ -123,7 +123,8 @@ export class Goals {
     if ((before > 0) === (after > 0)) return;
     const pm = this.team.pm(projectId); if (!pm) return;
     const s = this.team.db.one<Schedule>('schedules', 'project_id = ? AND agent_id = ? AND title = ?', projectId, pm.id, GOAL_SCHEDULE_TITLE);
-    if (after > 0 && !s) this.team.schedules.create({ agentId: pm.id, title: GOAL_SCHEDULE_TITLE, text: GOAL_SCHEDULE_TEXT, everyMinutes: 90, minMinutes: 30, hours: '09:00-19:00', days: [1, 2, 3, 4, 5] }, new Date(), SYSTEM);
+    // a new one is a watcher of the goal boards: the PM is woken when a board changed, not every time; older ones stay as they are
+    if (after > 0 && !s) this.team.schedules.create({ agentId: pm.id, title: GOAL_SCHEDULE_TITLE, text: GOAL_SCHEDULE_TEXT, everyMinutes: 90, minMinutes: 30, hours: '09:00-19:00', days: [1, 2, 3, 4, 5], sources: [{ kind: 'goals' }] }, new Date(), SYSTEM);
     else if (s && s.enabled !== after > 0) this.team.schedules.update(s.id, { enabled: after > 0 }, new Date(), SYSTEM);
   }
 

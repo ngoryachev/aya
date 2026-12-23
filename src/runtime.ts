@@ -166,7 +166,7 @@ export class Runtime {
     // a scheduled check that did something (told someone, wrote something down, asked, created) found something: its schedule speeds up
     if (!aborted && !result.error) {
       const did = team.db.query<{ n: number }>("SELECT COUNT(*) n FROM events WHERE type = 'agent.tool' AND actor_id = ? AND id > (SELECT COALESCE(MAX(id), 0) FROM events WHERE type = 'agent.run_started' AND actor_id = ?) AND (" + ACTIVE_TOOLS.map(() => 'payload LIKE ?').join(' OR ') + ')', agent.id, agent.id, ...ACTIVE_TOOLS.map((t) => `%"tool":"${t}"%`))[0]!.n > 0;
-      for (const w of wakeups) if (w.reason === 'schedule' && w.payload.scheduleId) team.schedules.ran(String(w.payload.scheduleId), did);
+      for (const w of wakeups) if ((w.reason === 'schedule' || w.reason === 'watch') && w.payload.scheduleId) team.schedules.ran(String(w.payload.scheduleId), did);
     }
     // an interrupted turn keeps its work queued, so nothing the agent was told is lost
     for (const w of wakeups) team.db.update('wakeups', w.id, aborted ? { status: 'queued', startedAt: null } : { status: result.error ? 'failed' : 'done', error: result.error ?? null, endedAt: now() });
@@ -280,6 +280,15 @@ export class Runtime {
       case 'message_rejected': { const m = team.db.get<Message>('messages', p.messageId)!; if (m.kind === 'read') return `Твой запрос на чтение не выполнен. Причина: ${m.rejectReason}\n\nЗапрос был:\n${m.draftText}`; return `Владелец отклонил твоё сообщение. Причина: ${m.rejectReason}\n\nТвой текст был:\n${m.draftText}\n\nЕсли сообщение всё ещё нужно, перепиши его с учётом причины.`; }
       case 'read_result': { const m = team.db.get<Message>('messages', p.messageId)!; const req = team.db.get<Message>('messages', p.requestId)!; return `Владелец одобрил твой запрос на чтение${m.taskId ? ` (задача ${m.taskId})` : ''}: «${req.finalText ?? req.draftText}».\n\n${external('Slack', team.gateway.readText(m.id))}`; }
       case 'schedule': return `Поручение по расписанию «${p.title}»:\n\n${p.text}`;
+      case 'watch': {
+        // the watcher's code has already looked: the agent is told what changed, or that the look itself keeps failing
+        const changes = (p.changes as string[] | undefined) ?? []; const detail = (p.detail as { who: string; text: string }[] | undefined) ?? [];
+        const parts: string[] = [];
+        if (changes.length) parts.push(`Проверка «${p.title}»: код aya сам посмотрел источники, с прошлой проверки изменилось:\n${changes.map((l) => `- ${l}`).join('\n')}${detail.map((d) => `\n\n${external(d.who, d.text)}`).join('')}`);
+        if (p.error) parts.push(`Автоматическая проверка «${p.title}» не работает с ${new Date(String(p.since)).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}, неудачных попыток подряд: ${p.errors}. Ошибка: ${p.error}\nПока она не починится, изменения в этих источниках сами до тебя не дойдут: сделай эту проверку сам, как сказано в поручении. Если сбой не проходит, скажи владельцу (owner_report), что именно не работает.`);
+        parts.push(`Поручение: ${p.text}\n\nЕсли по этим изменениям делать нечего, ничего не делай и коротко заверши ход.`);
+        return parts.join('\n\n');
+      }
       case 'owner_slack': {
         const items = (p.items as OwnerMessage[]).map((m) => `— ${m.author}, ${m.where === 'DM' ? 'в личку владельцу' : `${m.where}${m.threadTs ? ', в треде' : ''}`} (channel_id ${m.conversation}, ts ${m.ts}${m.threadTs ? `, thread_ts ${m.threadTs}` : ''})${m.link ? ` ${m.link}` : ''}:\n${m.text}`).join('\n\n');
         return `Владельцу в Slack написали: в тредах, где он участвовал, или в личку. Это всё, что пришло с прошлой проверки, без разбора, касается ли оно проекта. Реши сам: что касается проекта, учти по своей роли (обнови задачи и доску цели, передай коллегам, сообщи владельцу через owner_report то, что ему нужно знать сейчас). Что не касается, пропусти и ничего не делай. Пароли, ключи и токены из этих сообщений никуда не переписывай и не пересказывай: достаточно сказать, что доступы пришли и где они.\n\n${external('Slack', items)}`;
@@ -324,6 +333,6 @@ export const REASON_TITLES: Record<string, string> = {
   goal_changed: 'изменения по цели',
   project_started: 'старт проекта', external_issue: 'задача из трекера', tasks_to_assign: 'назначение задач', task_assigned: 'новая задача', task_blocked: 'задача заблокирована',
   tasks_to_package: 'сбор пакета', dependents_review: 'пересмотр зависимых задач', decision_to_decide: 'принять решение', decision_send_package: 'пакет решения эксперту',
-  decision_resolved: 'решение принято', decision_cancelled: 'вопрос снят владельцем', decision_postponed: 'решение отложено владельцем', decision_overridden: 'решение изменено владельцем', message_reply: 'ответ эксперта', handoff_pause: 'внешний исполнитель затих', message_rejected: 'сообщение отклонено', read_result: 'прочитанное в Slack', owner_slack: 'владельцу написали в Slack', schedule: 'по расписанию',
+  decision_resolved: 'решение принято', decision_cancelled: 'вопрос снят владельцем', decision_postponed: 'решение отложено владельцем', decision_overridden: 'решение изменено владельцем', message_reply: 'ответ эксперта', handoff_pause: 'внешний исполнитель затих', message_rejected: 'сообщение отклонено', read_result: 'прочитанное в Slack', owner_slack: 'владельцу написали в Slack', schedule: 'по расписанию', watch: 'наблюдение: изменилось',
   agent_message: 'сообщение от коллеги', base_changed: 'базовая ветка изменилась', task_stalled: 'задача стоит без движения', tasks_to_land: 'слияние принятых задач', gap_closed: 'эскалация закрыта', assistant_note: 'ответ ассистента', task_done: 'задача закончена', executor_updated: 'исполнитель обновлён', quota_released: 'квота снова доступна', tasks_to_test: 'приёмка работы', acceptance_failed: 'работу вернули', message_sent: 'сообщение ушло', contact_approved: 'контакт утверждён', decision_made: 'решение в проекте', owner_change: 'правка владельца', agent_failed: 'сбой у коллеги', task_merged: 'задача слита', checkpoint: 'чекпоинт исполнителя', executor_finished: 'исполнитель закончил', executor_failed: 'исполнитель не справился', owner_note: 'сообщение владельца',
 };

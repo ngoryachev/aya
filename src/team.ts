@@ -176,6 +176,17 @@ export class Team {
     return w;
   }
 
+  /**
+   * Changes the payload of a notification still queued under this key: news that came while the agent has not got to
+   * the previous one is added to it instead of being dropped by the dedupe. False when nothing is queued.
+   */
+  amendQueuedWake(agentId: string, reason: string, dedupeKey: string, mutate: (payload: Record<string, unknown>) => Record<string, unknown>): boolean {
+    const w = this.db.all<Wakeup>('wakeups', "agent_id = ? AND reason = ? AND status = 'queued'", agentId, reason).find((x) => x.payload.dedupeKey === dedupeKey);
+    if (!w) return false;
+    this.db.update('wakeups', w.id, { payload: { ...mutate(w.payload), dedupeKey } });
+    return true;
+  }
+
   // ------------------------------------------------------------------ tasks
   deps(taskId: string): string[] { return this.db.query<{ depends_on: string }>('SELECT depends_on FROM task_deps WHERE task_id = ?', taskId).map((r) => r.depends_on); }
   dependents(taskId: string): string[] { return this.db.query<{ task_id: string }>('SELECT task_id FROM task_deps WHERE depends_on = ?', taskId).map((r) => r.task_id); }

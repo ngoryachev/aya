@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { TrackerIssue } from './types.js';
-import type { Tracker } from './gateway.js';
+import type { Tracker, TrackerHit } from './gateway.js';
 import { TeamError } from './team.js';
 
 /**
@@ -36,7 +36,7 @@ export function adfToText(node: Adf | string | null | undefined): string {
 const textToAdf = (text: string) => ({ type: 'doc', version: 1, content: text.split(/\n{2,}/).map((p) => ({ type: 'paragraph', content: p.split('\n').flatMap((line, i) => [...(i ? [{ type: 'hardBreak' }] : []), ...(line ? [{ type: 'text', text: line }] : [])]) })) });
 
 interface JiraChange { created: string; author?: { displayName?: string }; items?: { field?: string; fromString?: string | null; toString?: string | null }[] }
-interface JiraIssue { key: string; changelog?: { histories?: JiraChange[] }; fields: { summary?: string; description?: Adf | null; status?: { name?: string }; project?: { key?: string }; created?: string; updated?: string; comment?: { comments?: { created: string; author?: { displayName?: string }; body?: Adf }[] } } }
+interface JiraIssue { key: string; changelog?: { histories?: JiraChange[] }; fields: { summary?: string; description?: Adf | null; status?: { name?: string }; project?: { key?: string }; created?: string; updated?: string; comment?: { total?: number; comments?: { created: string; author?: { displayName?: string }; body?: Adf }[] } } }
 
 export class JiraTracker implements Tracker {
   private auth: string; private base: string;
@@ -87,6 +87,18 @@ export class JiraTracker implements Tracker {
     const where = /^[A-Z][A-Z0-9]*$/.test(scope.trim()) ? `project = ${scope.trim()}` : `(${scope.trim()})`;
     const r = await this.call<{ issues?: JiraIssue[] }>('POST', '/rest/api/3/search/jql', { jql: `${where} AND statusCategory != Done ORDER BY updated DESC`, maxResults: MAX_LIST, fields: ['summary', 'status', 'project', 'created', 'updated'] });
     return (r?.issues ?? []).map((i) => this.issue(i));
+  }
+
+  /**
+   * What a query finds, closed issues included, with what a watcher compares between two looks: the status, the moment
+   * of the last change and the number of comments. Nothing filters by status here: an issue that leaves the query or
+   * gets closed is a change too.
+   */
+  async search(jql: string, max = MAX_LIST): Promise<TrackerHit[]> {
+    if (!jql.trim()) throw new TeamError('пустой запрос JQL');
+    const r = await this.call<{ issues?: JiraIssue[] }>('POST', '/rest/api/3/search/jql', { jql: jql.trim(), maxResults: Math.min(Math.max(1, max), MAX_LIST), fields: ['summary', 'status', 'updated', 'comment'] });
+    if (!r) throw new TeamError('Jira не нашла адрес поиска');
+    return (r.issues ?? []).map((i) => ({ key: i.key, title: i.fields.summary ?? '', status: i.fields.status?.name ?? '', updatedAt: i.fields.updated ?? '', comments: i.fields.comment?.total ?? i.fields.comment?.comments?.length ?? 0 }));
   }
 
   /** The issue type by its name in English or in the account's language («Task» is «Задача»). */

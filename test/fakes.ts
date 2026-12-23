@@ -116,3 +116,54 @@ export function makeTeam() {
   const runtime = new Runtime(team, runner, { maxRunsPerHour: 1000 });
   return { db, team, executor, runner, runtime };
 }
+
+/** A synthetic pull request as the GitHub GraphQL API gives it to a watcher. */
+export interface FakePr { number: number; title: string; state?: 'OPEN' | 'MERGED' | 'CLOSED'; isDraft?: boolean; head?: string; author?: string; comments?: number; threads?: number; checks?: Record<string, string>; reviews?: { id: string; state: string; author: string }[] }
+
+/** GitHub for watchers: answers their GraphQL queries from a list of synthetic pull requests. */
+export class FakeGithub {
+  prs: FakePr[] = [];
+  /** The next queries fail with this, when set. */
+  fail: string | null = null;
+  queries: { query: string; vars: Record<string, string | number>; ghUser: string | null }[] = [];
+  private node(p: FakePr) {
+    return {
+      number: p.number, title: p.title, state: p.state ?? 'OPEN', isDraft: !!p.isDraft, headRefOid: p.head ?? 'sha1', author: { login: p.author ?? 'dev' },
+      comments: { totalCount: p.comments ?? 0 }, reviewThreads: { totalCount: p.threads ?? 0 },
+      reviews: { nodes: (p.reviews ?? []).map((r) => ({ id: r.id, state: r.state, author: { login: r.author } })) },
+      commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: Object.entries(p.checks ?? {}).map(([name, v]) => (v === 'PENDING' ? { __typename: 'CheckRun', name, status: 'IN_PROGRESS', conclusion: null } : { __typename: 'CheckRun', name, status: 'COMPLETED', conclusion: v })) } } } }] },
+    };
+  }
+  gh = async (query: string, vars: Record<string, string | number>, ghUser: string | null): Promise<unknown> => {
+    this.queries.push({ query, vars, ghUser });
+    if (this.fail) throw new Error(this.fail);
+    if (query.includes('pullRequests(')) return { repository: { pullRequests: { nodes: this.prs.filter((p) => (p.state ?? 'OPEN') === 'OPEN').map((p) => this.node(p)) } } };
+    const repository: Record<string, unknown> = {};
+    for (const m of query.matchAll(/p(\d+): pullRequest/g)) { const p = this.prs.find((x) => x.number === Number(m[1])); repository[`p${m[1]}`] = p ? this.node(p) : null; }
+    return { repository };
+  };
+}
+
+/**
+ * Slack for watchers: a channel whose history is synthetic messages by conversation (`C…`) or thread (`C…:ts`).
+ * It records every batch of reads, as one service session would get them.
+ */
+export class FakeSlack {
+  name = 'slack';
+  messages: Record<string, { ts: string; author: string; authorId: string; text: string }[]> = {};
+  batches: { key: string; channel: string; thread?: string; oldest: string }[][] = [];
+  /** Reads of these conversations fail with this text. */
+  failing: Record<string, string> = {};
+  sent: { to: string; text: string }[] = [];
+  async send(msg: { to: string; text: string; threadId: string | null }) { this.sent.push(msg); return { externalId: `${Date.now() / 1000}`, threadId: msg.threadId ?? 'th' }; }
+  async history(reads: { key: string; channel: string; thread?: string; oldest: string }[]) {
+    this.batches.push(reads);
+    return reads.map((r) => {
+      if (this.failing[r.channel]) return { key: r.key, error: this.failing[r.channel] };
+      const all = this.messages[r.thread ? `${r.channel}:${r.thread}` : r.channel] ?? [];
+      const messages = all.filter((m) => Number(m.ts) > Number(r.oldest)).sort((a, b) => Number(a.ts) - Number(b.ts));
+      return { key: r.key, messages, output: messages.map((m) => `From: ${m.author} (${m.authorId})\nMessage TS: ${m.ts}\n> ${m.text}`).join('\n---\n') };
+    });
+  }
+  post(where: string, author: string, authorId: string, text: string, at: Date) { (this.messages[where] ??= []).push({ ts: `${Math.floor(at.getTime() / 1000)}.000100`, author, authorId, text }); }
+}

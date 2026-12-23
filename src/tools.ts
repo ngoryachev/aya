@@ -4,6 +4,7 @@ import { CLASS_TITLES, DECISION_CLASSES, TASK_STATUSES, type Agent, type Message
 import { TeamError, type Actor, type Team } from './team.js';
 import { layoutSchema } from './goals.js';
 import { readArtifact } from './artifact.js';
+import { describeSource, sourceKey as sourceKeyOf, watchSourceSchema, watchSourcesSchema } from './watch.js';
 
 /** A moment as the server's local time, the way agents give times: 2026-12-03T09:00. */
 const localTime = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}T${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
@@ -468,14 +469,41 @@ export const TOOLS: ToolDef[] = [
     handler: ({ team, agent }, a) => { const s = team.schedules.remind(agent.id, new Date(a.when), a.title, a.text); return { reminder: s.id, at: s.nextRunAt }; },
   },
   {
-    name: 'routine_set', description: 'Завести себе регулярное дело: тебя будут будить в это время каждый день (или в указанные дни недели) с этим текстом, пока ты его не отключишь. Вместо времени можно задать интервал (every_minutes, например 60) и рабочие часы (hours, «09:00-21:00»): одно дело вместо нескольких одинаковых на разное время. Для того, что владелец просит делать постоянно («каждое утро присылай…»). Разовое дело ставь через remind_me. Посмотреть свои напоминания и регулярные дела — routine_list.',
+    name: 'routine_set', description: 'Завести себе регулярное дело: тебя будут будить в это время каждый день (или в указанные дни недели) с этим текстом, пока ты его не отключишь. Вместо времени можно задать интервал (every_minutes, например 60) и рабочие часы (hours, «09:00-21:00»): одно дело вместо нескольких одинаковых на разное время. Для того, что владелец просит делать постоянно («каждое утро присылай…»). Разовое дело ставь через remind_me. Посмотреть свои напоминания и регулярные дела — routine_list. Если дело — проверка «не появилось ли нового» в GitHub, трекере, Slack или на досках целей, заводи не его, а наблюдение (watch_set): тебя разбудят, только когда что-то изменилось.',
     schema: { title: z.string().min(3).max(80), text: z.string().min(10).max(1500).describe('Что делать каждый раз: так, чтобы было понятно без контекста'), at: z.string().optional().describe('Время суток по местному времени сервера, «ЧЧ:ММ», например 09:00. Либо это, либо every_minutes'), every_minutes: z.number().int().min(5).optional().describe('Интервал в минутах вместо времени суток'), hours: z.string().optional().describe('Для интервала: часы, в которые он идёт, «ЧЧ:ММ-ЧЧ:ММ», например 09:00-21:00'), days: z.array(z.number().int().min(1).max(7)).optional().describe('Дни недели: 1 понедельник … 7 воскресенье; без них каждый день') },
     handler: ({ team, agent }, a) => { const s = team.schedules.create({ agentId: agent.id, title: a.title, text: a.text, at: a.at ?? null, everyMinutes: a.every_minutes ?? null, hours: a.hours ?? null, days: a.days ?? null }, new Date(), { kind: 'agent', id: agent.id }); return { routine: s.id, when: team.schedules.describe(s), next: s.nextRunAt }; },
   },
   {
-    name: 'routine_list', description: 'Твои напоминания и регулярные дела, которые ещё в силе: номер, название, когда сработают.',
+    name: 'watch_set', description: 'Завести наблюдение: регулярную проверку, которую делает сам код aya, без твоего хода. В срок код смотрит источники (PR на GitHub, задачи трекера, канал или тред Slack, доски целей) и сравнивает с прошлым разом; тебя будят, только когда что-то изменилось, со списком изменений и этим поручением. Пустая проверка ничего не стоит. Для любой регулярной проверки «не появилось ли нового» это лучше routine_set. Свою уже заведённую проверку переведи в наблюдение через routine_watch. Первая проверка идёт сразу и только запоминает, что есть сейчас: если источник не читается, наблюдение не создаётся и ты получишь ошибку. Канал Slack, который владелец не открыл команде, может потребовать его одобрения: до него наблюдение выключено.',
+    schema: {
+      title: z.string().min(3).max(80), text: z.string().min(10).max(1500).describe('Что делать, когда источник изменился: так, чтобы было понятно без контекста'),
+      sources: watchSourcesSchema.describe('Что смотреть: один или несколько источников'),
+      at: z.string().optional().describe('Время суток «ЧЧ:ММ». Либо это, либо every_minutes'), every_minutes: z.number().int().min(5).optional().describe('Интервал проверок в минутах'),
+      min_minutes: z.number().int().min(1).optional().describe('Для интервала: после найденного следующая проверка через столько минут, затем пауза удваивается до every_minutes'),
+      hours: z.string().optional().describe('Для интервала: часы, в которые он идёт, «ЧЧ:ММ-ЧЧ:ММ»'), days: z.array(z.number().int().min(1).max(7)).optional().describe('Дни недели: 1 понедельник … 7 воскресенье'),
+    },
+    handler: async ({ team, agent }, a) => {
+      const s = await team.schedules.createWatcher({ agentId: agent.id, title: a.title, text: a.text, at: a.at ?? null, everyMinutes: a.every_minutes ?? null, minMinutes: a.min_minutes ?? null, hours: a.hours ?? null, days: a.days ?? null, sources: a.sources }, new Date(), { kind: 'agent', id: agent.id });
+      return watchResult(team, s.id);
+    },
+  },
+  {
+    name: 'routine_watch', description: 'Перевести своё регулярное дело в наблюдение: время и поручение остаются, но тебя будят, только когда в указанных источниках что-то изменилось (со списком изменений). Если у тебя есть регулярная проверка «не появилось ли нового» в GitHub, трекере, Slack или на досках целей, переведи её: пустые проверки перестанут тратить ходы. Так же меняются источники уже заведённого наблюдения; sources: [] снова делает дело обычным. Чужое дело перевести нельзя.',
+    schema: { id: z.string(), sources: z.array(watchSourceSchema).max(10).describe('Новые источники; пустой список снимает наблюдение') },
+    handler: async ({ team, agent }, a) => {
+      const s = team.schedules.list(agent.projectId).find((x) => x.id === a.id);
+      if (!s || s.agentId !== agent.id) throw new TeamError('такого твоего напоминания нет, смотри routine_list');
+      await team.schedules.watch(s.id, a.sources.length ? a.sources : null, { kind: 'agent', id: agent.id });
+      return a.sources.length ? watchResult(team, s.id) : 'Наблюдение снято: дело снова обычное, тебя будят каждый раз.';
+    },
+  },
+  {
+    name: 'routine_list', description: 'Твои напоминания, регулярные дела и наблюдения, которые ещё в силе: номер, название, когда сработают; у наблюдения ещё его источники, когда код проверял их в последний раз и ошибка проверки, если она есть.',
     schema: {},
-    handler: ({ team, agent }) => team.schedules.list(agent.projectId).filter((s) => s.agentId === agent.id && s.enabled).map((s) => ({ id: s.id, title: s.title, when: team.schedules.describe(s), next: s.nextRunAt, text: s.text.slice(0, 300) })),
+    handler: ({ team, agent }) => team.schedules.list(agent.projectId).filter((s) => s.agentId === agent.id && (s.enabled || (s.sources?.length && team.gateway.pendingWatch(s.id)))).map((s) => {
+      const w = team.schedules.watchInfo(s); const asked = w ? team.gateway.pendingWatch(s.id)?.id : undefined;
+      return { id: s.id, title: s.title, when: team.schedules.describe(s), next: s.nextRunAt, text: s.text.slice(0, 300), ...(w ? { watch: { sources: w.sources, checkedAt: w.checkedAt, error: w.error, ...(asked ? { pending_approval: asked } : {}) } } : {}) };
+    }),
   },
   {
     name: 'routine_off', description: 'Отключить своё напоминание или регулярное дело, которое больше не нужно или заменено другим.',
@@ -577,6 +605,21 @@ export const TOOLS: ToolDef[] = [
 ];
 
 /** The widget as an agent reads it: one short line per item. */
+/** What a watcher tool answers: its timing and what its first look found, or that it waits for the owner. */
+function watchResult(team: Team, id: string) {
+  const s = team.schedules.get(id); const w = team.schedules.watchInfo(s)!; const asked = team.gateway.pendingWatch(s.id)?.id;
+  if (asked) return { id: s.id, when: team.schedules.describe(s), pending_approval: asked, next: 'Владелец хочет видеть чтение Slack: запрос на постоянное наблюдение ушёл ему. До одобрения наблюдение выключено, включится само; заверши ход.' };
+  const st = team.schedules.state(s.id)?.state ?? {};
+  const baseline = w.sources.map((x) => { const snap = st[sourceKeyOf(x)] as Record<string, unknown> | undefined; return `${describeSource(x)}: ${snap ? baselineLine(x.kind, snap) : 'база будет снята при первой проверке'}`; });
+  return { id: s.id, when: team.schedules.describe(s), next: s.nextRunAt, baseline };
+}
+function baselineLine(kind: string, snap: Record<string, unknown>): string {
+  if (kind === 'github') return `открытых PR под наблюдением: ${Object.keys((snap.prs as object) ?? {}).length}`;
+  if (kind === 'tracker') return `задач в выборке: ${Object.keys(snap).length}`;
+  if (kind === 'slack') return 'запомнено последнее сообщение, новые будут с этого места';
+  return `активных целей: ${Object.keys(snap).length}`;
+}
+
 function compactWidget(team: Team, goalId: string) {
   const w = team.goals.widget(goalId);
   const blocker = (b: WidgetBlocker) => ({ blocker: b.type, holds: b.holds ?? undefined, label: b.label, waits_owner: b.owner || undefined, note: b.note ?? undefined, who: b.who, since: b.since ?? undefined, decision_id: b.decisionId, message_id: b.messageId, gap_id: b.gapId, external_id: b.externalId, done: b.done || undefined });
@@ -598,7 +641,7 @@ function ownOpenDecision(team: Team, agent: Agent, id: string) {
   return d;
 }
 
-const COMMON = ['correspondence', 'artifact_read', 'slack_react', 'decision_withdraw', 'message_withdraw', 'message_settle', 'goal_list', 'goal_widget_get', 'escalate', 'escalation_close', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
+const COMMON = ['correspondence', 'artifact_read', 'slack_react', 'decision_withdraw', 'message_withdraw', 'message_settle', 'goal_list', 'goal_widget_get', 'escalate', 'escalation_close', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'watch_set', 'routine_watch', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'agent_message', 'memory_append', 'tracker_get'];
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
   pm: [...COMMON, 'goal_create', 'goal_layout_set', 'person_propose', 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'tracker_create', 'package_create', 'package_mark_sent', 'package_result'],

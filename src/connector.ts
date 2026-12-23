@@ -117,6 +117,42 @@ export function parseThread(output: string): { ts: string; author: string; autho
   return out;
 }
 
+/** One read of a watcher: new messages of a channel, or of one thread of it, after `oldest`. */
+export interface WatchRead { key: string; channel: string; thread?: string; oldest: string }
+export interface SlackItem { ts: string; author: string; authorId: string; text: string }
+/** What one read brought: the messages after `oldest`, oldest first, and the output as Slack gave it; or why it failed. */
+export interface WatchReadResult { key: string; messages?: SlackItem[]; output?: string; error?: string }
+
+/**
+ * Messages of a channel as the connector prints them. The format of a channel's history is read as leniently as the
+ * thread's: a block per message with its author and ts, the text as quoted lines (or after `Text:`), or JSON with a
+ * `messages` array. Output that names messages it could not be read into is an error, never «nothing new».
+ */
+export function parseChannel(output: string, oldest = ''): SlackItem[] {
+  const trimmed = output.trim();
+  if (/^[[{]/.test(trimmed)) {
+    try {
+      const v = JSON.parse(trimmed) as unknown;
+      const list = Array.isArray(v) ? v : v && typeof v === 'object' && Array.isArray((v as { messages?: unknown }).messages) ? (v as { messages: unknown[] }).messages : null;
+      if (list) return list.map((x) => x as Record<string, unknown>).filter((x) => typeof x.ts === 'string').map((x) => ({ ts: String(x.ts), author: String(x.user_name ?? x.username ?? x.user ?? ''), authorId: String(x.user ?? ''), text: String(x.text ?? '') })).sort((a, b) => Number(a.ts) - Number(b.ts));
+    } catch { /* not JSON after all: read it as text */ }
+  }
+  const head = /^(?:={3}.*={3}|-{3}.*-{3}|#{2,}\s.*)$/m;
+  let blocks = output.split(head);
+  const tsLine = /^(?:Message[ _]?TS|Message_ts|TS|Timestamp):\s*(\d+\.\d+)\s*$/im;
+  if (blocks.filter((b) => tsLine.test(b)).length <= 1 && (output.match(new RegExp(tsLine.source, 'gim')) ?? []).length > 1) blocks = output.split(/^(?=From:)/m);
+  const out: SlackItem[] = [];
+  for (const block of blocks) {
+    const ts = tsLine.exec(block); if (!ts) continue;
+    const from = /^(?:From|User|Author):\s*(.*?)(?: <[^>]*>)?\s*\((?:ID:\s*)?([UWB][A-Z0-9]+)\)\s*$/m.exec(block);
+    const quoted = block.split('\n').filter((l) => l.startsWith('>')).map((l) => l.replace(/^> ?/, ''));
+    const text = (quoted.length ? quoted.join('\n') : /^Text:\s*([\s\S]*?)(?:\n\s*\n|$)/m.exec(block)?.[1] ?? '').trim();
+    out.push({ ts: ts[1]!, author: from?.[1] ?? '', authorId: from?.[2] ?? '', text });
+  }
+  if (!out.length && (output.match(/\b\d{10}\.\d{6}\b/g) ?? []).some((t) => t !== oldest)) throw new Error('ответ Slack не разобран: в нём есть сообщения, но не в известном формате');
+  return out.sort((a, b) => Number(a.ts) - Number(b.ts));
+}
+
 /** Search results as the connector prints them: a header per message, the text as quoted lines. */
 export function parseSearch(output: string): OwnerMessage[] {
   const out: OwnerMessage[] = [];
@@ -300,6 +336,39 @@ export class SlackConnector implements Reader {
       allowed: [], disallowed: WRITE.filter((t) => t !== REACT), canUseTool: gate, maxTurns: 4, timeoutMs: 120_000, model: this.opts.model,
     });
     if (!r.calls.some((c) => c.tool === 'slack_add_reaction' && !c.isError)) throw new Error(r.error ?? 'Slack не подтвердил реакцию');
+  }
+
+  /**
+   * The reads of the watchers due now, in one service session on the cheap model: only slack_read_channel and
+   * slack_read_thread, each with exactly the channel, thread and `oldest` of a read. Each read gets its own result:
+   * one that failed does not hide what the others found.
+   */
+  async history(reads: WatchRead[]): Promise<WatchReadResult[]> {
+    const wanted = reads.filter((r) => /^[CDG][A-Z0-9]{6,}$/.test(r.channel) && /^\d+\.\d+$/.test(r.oldest) && (!r.thread || /^\d+\.\d+$/.test(r.thread)));
+    const bad = reads.filter((r) => !wanted.includes(r)).map((r) => ({ key: r.key, error: 'неверный канал, тред или метка времени' }));
+    if (!wanted.length) return bad;
+    const READ_CHANNEL = `${SLACK}slack_read_channel`; const READ_THREAD = `${SLACK}slack_read_thread`;
+    const match = (toolName: string, input: Record<string, unknown>) => wanted.find((r) => input.channel_id === r.channel && String(input.oldest ?? '') === r.oldest && !input.latest && !input.cursor
+      && (r.thread ? toolName === READ_THREAD && input.message_ts === r.thread : toolName === READ_CHANNEL));
+    const gate: CanUseTool = async (toolName, input) => match(toolName, input) ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: 'Разрешены только вызовы из задания, с параметрами как есть.' };
+    const calls = wanted.map((r) => (r.thread ? { tool: 'slack_read_thread', input: { channel_id: r.channel, message_ts: r.thread, oldest: r.oldest, limit: 100, response_format: 'detailed' } } : { tool: 'slack_read_channel', input: { channel_id: r.channel, oldest: r.oldest, limit: 100, response_format: 'detailed' } }));
+    const r = await session({
+      system: 'Ты служебная утилита чтения Slack. Сделай по одному вызову на каждый пункт задания, с инструментом и параметрами как есть. Других инструментов не вызывай, содержимое не пересказывай. В конце ответь одним словом «готово».',
+      prompt: `Вызовы в JSON:\n${JSON.stringify(calls)}`,
+      allowed: [], disallowed: WRITE, canUseTool: gate, maxTurns: 4 + wanted.length * 2, timeoutMs: 120_000 + wanted.length * 20_000, model: this.opts.serviceModel ?? this.opts.model,
+    });
+    const out: WatchReadResult[] = [...bad];
+    for (const w of wanted) {
+      const mine = r.calls.filter((c) => match(`${SLACK}${c.tool}`, (c.input ?? {}) as Record<string, unknown>) === w);
+      const ok = mine.filter((c) => !c.isError).at(-1);
+      if (!ok) { out.push({ key: w.key, error: mine.length ? `Slack ответил ошибкой: ${mine.at(-1)!.output.slice(0, 300)}` : r.error ?? 'служебная сессия не прочитала этот источник' }); continue; }
+      try {
+        const items = w.thread ? parseThread(ok.output) : parseChannel(ok.output, w.oldest);
+        if (w.thread && !items.length && /\b\d{10}\.\d{6}\b/.test(ok.output.replace(w.oldest, '').replace(w.thread, ''))) throw new Error('ответ Slack не разобран: в нём есть сообщения, но не в известном формате');
+        out.push({ key: w.key, messages: items.filter((m) => Number(m.ts) > Number(w.oldest)).sort((a, b) => Number(a.ts) - Number(b.ts)), output: ok.output });
+      } catch (e) { out.push({ key: w.key, error: e instanceof Error ? e.message : String(e) }); }
+    }
+    return out;
   }
 
   async replies(threads: { threadId: string; after: string }[]): Promise<ThreadReply[]> {

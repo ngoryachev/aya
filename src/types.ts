@@ -251,7 +251,9 @@ export interface Message {
     /** an emoji reaction on a message in Slack, in the owner's name */
     | { type: 'reaction'; conversation: string; ts: string; emoji: string }
     /** a message to a person in one of the team's chat channels, mentioning them, instead of a direct message */
-    | { type: 'channel_post'; conversation: string } | null;
+    | { type: 'channel_post'; conversation: string }
+    /** a standing read: a watcher reads these Slack sources by the clock; the request waits for the owner, the finds are its results */
+    | { type: 'watch'; scheduleId: string } | null;
   createdAt: string; sentAt: string | null;
   /** who wrote an incoming message: in a channel's thread anyone may answer, not only a known person */
   author?: string | null;
@@ -351,6 +353,30 @@ export interface Schedule {
   /** A reminder: fires once at `nextRunAt` and is switched off. */
   once: boolean;
   enabled: boolean; lastRunAt: string | null; nextRunAt: string; createdAt: string;
+  /**
+   * A watcher: on each run aya's code polls these sources and wakes the agent only when they differ from what it saw
+   * last time. Null: a plain routine, the agent is woken every time.
+   */
+  sources?: WatchSource[] | null;
+}
+
+/** What a watcher looks at. */
+export type WatchSource =
+  /** Pull requests of a repository: the open ones (of one author, if given), or the listed ones until they close. */
+  | { kind: 'github'; repo: string; prs?: number[]; author?: string }
+  /** Issues of the company tracker: a JQL query, the listed keys, or the project's scope. */
+  | { kind: 'tracker'; jql?: string; keys?: string[] }
+  /** New messages in a Slack channel or in one thread of it, of one author if given. */
+  | { kind: 'slack'; channel: string; thread?: string; from?: string }
+  /** The boards of the project's active goals. */
+  | { kind: 'goals' };
+
+/** What a watcher saw last time, by the key of each source, and how its polls go. */
+export interface WatchState {
+  scheduleId: string; state: Record<string, unknown>; checkedAt: string; changedAt: string | null;
+  polls: number; quiet: number;
+  /** The failure of the last poll, masked and cut; null when it went well. `errors`: failures in a row. */
+  error: string | null; errorSince: string | null; errors: number;
 }
 
 /** A person met in the correspondence whom the PM proposes to add as a card. The owner decides; a declined one is not proposed again. */
