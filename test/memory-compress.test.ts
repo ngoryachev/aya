@@ -159,6 +159,24 @@ describe('memory compression: disputes, restores, withdrawn entries, rules', () 
     expect(m.team.memory.sectionSystem('project', m.p.id, m.project().memory)).not.toContain('спорно');
   });
 
+  it('the pass shows the model the entries of a topic it may change, and the source the model names is recorded', async () => {
+    const m = memTeam();
+    m.note('Релизы выкладываем по пятницам после обеда.'); m.note('Релизы выкладываем через GitHub Actions.');
+    await goLive(m, 'project', m.p.id, (input) => ({ topics: [{ slug: 'notes', title: 'Релизы', summary: 's', place: 'body', text: 'Релизы по пт во второй половине дня, через GitHub Actions.' }], consumed: input.tail.map((e) => ({ hash: e.hash, to: 'notes' })), ...NONE }));
+    m.note('[notes] Релизы теперь по вторникам.');
+    m.model.answers.push((input) => {
+      const entries = input.topics[0]!.entries!;
+      expect(entries.map((e) => e.text)).toEqual([expect.stringContaining('по пятницам после обеда'), expect.stringContaining('GitHub Actions')]);
+      const fri = entries.find((e) => e.text.includes('пятницам'))!.hash;
+      return { output: plainAnswer(input, { topics: [{ slug: 'notes', text: 'Релизы по вторникам, через GitHub Actions.' }],
+        changes: [{ kind: 'removed', topic: 'notes', before: 'по пт во второй половине дня', after: 'по вторникам', reason: 'сменилось', source_ref: `entry:${input.tail[0]!.hash}`, from: [fri] }] }) };
+    });
+    expect((await m.comp.run('project', m.p.id, { trigger: 'now' })).status).toBe('live');
+    const change = m.team.memory.changes('project', m.p.id)[0]!;
+    expect(change.fromHashes).toHaveLength(1);
+    expect(m.project().memory).toContain('по пятницам после обеда');
+  });
+
   it('a change the owner restored is not repeated without a newer entry against it', async () => {
     const m = memTeam();
     m.note('Выкладка по пятницам.');

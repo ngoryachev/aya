@@ -187,26 +187,20 @@ describe('memory pass answer: checks in code', () => {
     expect(code(mut((a) => { a.changes[0].from = [H(6)]; }), withBase(ctxOf()))).toBe('change_from');
   });
 
-  it('restoredFrom: recorded provenance decides; without it only a word-for-word match ties a restored text to an entry', () => {
-    const fri = { hash: H(3), text: '- 2026-03-02 [выкладка]: Выкладка по пятницам.' };
-    expect(restoredFrom({ before: 'Выкладка по пятницам.', from: [H(4)] }, fri)).toBe(false);   // recorded: another entry
-    expect(restoredFrom({ before: 'Что угодно.', from: [H(3)] }, fri)).toBe(true);
-    expect(restoredFrom({ before: 'Выкладка  по пятницам.' }, fri)).toBe(true);
-    expect(restoredFrom({ before: 'Склад в Твери закрыт по понедельникам.' }, { hash: H(5), text: '- 2026-03-02: Склад в Твери закрыт по субботам.' })).toBe(false);
-    expect(restoredFrom({ before: 'Выкладку делаем по пятницам.' }, fri)).toBe(false);   // a retelling needs recorded provenance
+  it('restoredFrom: the provenance recorded with the change decides; none recorded is unknown, not guessed', () => {
+    expect(restoredFrom({ from: [H(4)] }, { hash: H(3) })).toBe('no');
+    expect(restoredFrom({ from: [H(3), H(4)] }, { hash: H(3) })).toBe('yes');
+    expect(restoredFrom({ from: [] }, { hash: H(3) })).toBe('unknown');
+    expect(restoredFrom({}, { hash: H(3) })).toBe('unknown');
   });
 
-  it('sourcesOf names every entry of the topic that put something of its own into a removed line', () => {
+  it('sourcesOf: without the model\'s word, only an entry that holds the removed text word for word is its source', () => {
     const e = (n: number, text: string) => ({ hash: H(n), text: `- 2026-03-02: ${text}` });
-    // a retelling goes to the entry it retells, not to the other fact of the topic
-    expect(sourcesOf('Выкладка по пятницам.', [e(1, 'Релизы выкладываем по пятницам после обеда.'), e(2, 'Склад находится в Твери.')])).toEqual([H(1)]);
-    // facts sharing their subject words: only the distinctive word counts
-    expect(sourcesOf('Склад в Твери закрыт по понедельникам.', [e(3, 'Склад в Твери закрыт по субботам.'), e(4, 'Склад в Твери закрыт по понедельникам.')])).toEqual([H(4)]);
-    // a line joining two facts came from both entries
-    expect(sourcesOf('Релизы по пятницам через GitHub Actions.', [e(5, 'Релизы выкладываем по пятницам после обеда.'), e(6, 'Релизы выкладываем через GitHub Actions.')])).toEqual([H(5), H(6)]);
-    // nothing distinctive (the negation is too short to count), or nothing in common: nothing recorded
-    expect(sourcesOf('Выкладка по пятницам не разрешена.', [e(7, 'Выкладка по пятницам разрешена.'), e(8, 'Выкладка по пятницам не разрешена.')])).toEqual([]);
-    expect(sourcesOf('Чайники только белые.', [e(9, 'Склад находится в Твери.'), e(10, 'Релизы по средам.')])).toEqual([]);
+    expect(sourcesOf('Выкладка по пятницам.', [e(1, 'Выкладка по пятницам.'), e(2, 'Склад в Твери.')])).toEqual([H(1)]);
+    expect(sourcesOf('по понедельникам', [e(3, 'Склад в Твери закрыт по субботам.'), e(4, 'Склад в Твери закрыт по понедельникам.')])).toEqual([H(4)]);
+    // a retelling, or a line joining two facts, is unknown: no guess by shared words
+    expect(sourcesOf('Выкладка по пятницам.', [e(5, 'Релизы выкладываем по пятницам после обеда.'), e(6, 'Склад находится в Твери.')])).toEqual([]);
+    expect(sourcesOf('Релизы по пятницам через GitHub Actions.', [e(7, 'Релизы выкладываем по пятницам после обеда.'), e(8, 'Релизы выкладываем через GitHub Actions.')])).toEqual([]);
   });
 
   it('the JSON schema the model is held to is the zod schema', () => {

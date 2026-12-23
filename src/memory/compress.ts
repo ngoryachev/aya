@@ -178,13 +178,23 @@ export class MemoryCompressor {
       const tag = entryTag(e.text)?.toLowerCase();
       for (const t of live) if (tag === t.slug || tag === t.title.toLowerCase() || e.text.toLowerCase().includes(t.slug)) mentioned.add(t.slug);
     }
+    const full = !base || !sec.lastFullCheckAt || ms - Date.parse(sec.lastFullCheckAt) >= FULL_CHECK_MS;
+    const journalNow = entries(this.store.journal(scope, id));
+    const texts = new Map<string, string>([...sec.withdrawn.map((w) => [w.hash, w.text] as const), ...journalNow.map((e) => [e.hash, e.text] as const)]);
+    const hops = new Map(topics.filter((t) => t.redirectTo).map((t) => [t.slug, t.redirectTo!]));
+    const follow = (x: string) => { for (let i = 0; i < 5 && hops.has(x); i++) x = hops.get(x)!; return x; };
+    const entriesOf = (slug: string) => Object.entries(base?.consumed ?? {}).filter(([h, to]) => texts.has(h) && follow(to) === slug).map(([h]) => ({ hash: h, text: texts.get(h)! }));
+    const restoredTopics = this.db.query<{ topic: string }>('SELECT DISTINCT topic FROM memory_changes WHERE scope = ? AND owner_id = ? AND restored_at IS NOT NULL', scope, id).map((r) => r.topic);
+    const changed = new Set([...live.filter((t) => t.updatedAt > changedSince || mentioned.has(t.slug)).map((t) => t.slug), ...sec.withdrawn.map((w) => follow(w.to)), ...restoredTopics]);
     return {
       section: { scope, name: this.store.name(scope, id) },
       today: new Date(ms).toISOString().slice(0, 10),
       first_pass: !base,
-      full_check: !base || !sec.lastFullCheckAt || ms - Date.parse(sec.lastFullCheckAt) >= FULL_CHECK_MS,
+      full_check: full,
       changed_topics: live.filter((t) => t.updatedAt > changedSince || mentioned.has(t.slug)).map((t) => t.slug),
-      topics: live.map((t) => ({ slug: t.slug, title: t.title, summary: t.summary, place: t.place, pin: t.pin, text: t.text, disputed: t.disputed })),
+      topics: live.map((t) => ({ slug: t.slug, title: t.title, summary: t.summary, place: t.place, pin: t.pin, text: t.text, disputed: t.disputed,
+        // the entries of a topic the pass may change, so that a removal can name where its text came from
+        ...(full || changed.has(t.slug) ? { entries: entriesOf(t.slug) } : {}) })),
       redirects: topics.filter((t) => t.redirectTo).map((t) => ({ from: t.slug, to: t.redirectTo! })),
       tail: tail.map((e) => ({ hash: e.hash, date: e.date, text: e.text })),
       withdrawn: sec.withdrawn.map((w) => ({ hash: w.hash, text: w.text, to: w.to, at: w.at })),

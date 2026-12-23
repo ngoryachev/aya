@@ -48,7 +48,8 @@ export interface PassInput {
   first_pass: boolean;
   full_check: boolean;
   changed_topics: string[];
-  topics: { slug: string; title: string; summary: string; place: 'body' | 'index'; pin: 'body' | 'index' | null; text: string; disputed: MemoryDispute | null }[];
+  /** `entries`: the journal entries that went into the topic (still in the journal, or withdrawn), for `from` of a change. */
+  topics: { slug: string; title: string; summary: string; place: 'body' | 'index'; pin: 'body' | 'index' | null; text: string; disputed: MemoryDispute | null; entries?: { hash: string; text: string }[] }[];
   redirects: { from: string; to: string }[];
   tail: { hash: string; date: string | null; text: string }[];
   /** `at`: when the owner took the entry out. */
@@ -105,38 +106,22 @@ const norm = (s: string) => s.replace(/\s+/g, ' ').trim().toLowerCase();
  * one. Without it (several entries in the topic and the model named none), only a word-for-word match counts: the
  * entry's text, without its date and tag, is in the restored text or the other way round. Similar wording is not enough.
  */
-/** Word stems: the first five letters of each word of three letters or more (ё read as е). */
-const stems = (text: string) => new Set((text.toLowerCase().replace(/ё/g, 'е').match(/[\p{L}\p{N}]{3,}/gu) ?? []).map((w) => w.slice(0, 5)));
 const entryBody = (text: string) => text.replace(/^- \d{4}-\d{2}-\d{2}(?: \[[^\]\n]*\])?: /, '');
 /**
- * Which of a topic's entries a removed text came from, when the model did not say: every entry that put into it
- * something of its own, i.e. the text has a word stem found in that entry and in no other entry of the topic. Words the
- * topic's facts share (its subject) prove nothing; a line joining two facts names both entries. Recorded once, when
- * the pass removes the text; nothing found records nothing.
+ * Where a removed text came from, when the model did not say and the topic has several entries: the entries whose text
+ * holds the whole removed text word for word. Anything else (a retelling, a line joining facts) is unknown: no guess.
  */
 export function sourcesOf(removed: string, candidates: { hash: string; text: string }[]): string[] {
-  const line = stems(removed); if (!line.size) return [];
-  const sets = candidates.map((c) => ({ hash: c.hash, s: stems(entryBody(c.text)) }));
-  return sets.filter((c) => [...c.s].some((t) => line.has(t) && !sets.some((o) => o !== c && o.s.has(t)))).map((c) => c.hash);
+  const r = norm(removed); if (!r) return [];
+  return candidates.filter((c) => norm(entryBody(c.text)).includes(r)).map((c) => c.hash);
 }
 /**
- * Which of a topic's entries a removed text came from, when the model did not say: the entry that shares the most
- * word stems with it, only if it shares at least half of the text's stems and clearly more than any other entry of the
- * topic. Facts of one topic share their subject words, so the decision is relative to the topic's other entries; a tie
- * or a weak match records nothing. Recorded once, when the pass removes the text.
+ * Whether a restored text came from a withdrawn entry, by the provenance recorded when the pass removed it: 'yes',
+ * 'no', or 'unknown' when nothing was recorded. Unknown is settled by the owner's later action (see validate).
  */
-export function likelySource(removed: string, candidates: { hash: string; text: string }[]): string[] {
-  const s = stems(removed); if (!s.size) return [];
-  const scored = candidates.map((c) => { const e = stems(entryBody(c.text)); let n = 0; for (const t of s) if (e.has(t)) n++; return { hash: c.hash, score: n / s.size }; })
-    .sort((a, b) => b.score - a.score);
-  const [best, next] = scored;
-  if (!best || best.score < 0.5 || (next && next.score >= best.score)) return [];
-  return [best.hash];
-}
-export function restoredFrom(r: { before: string; from?: string[] }, w: { hash: string; text: string }): boolean {
-  if (r.from?.length) return r.from.includes(w.hash);
-  const a = norm(r.before); const b = norm(entryBody(w.text));
-  return !!a && !!b && (a.includes(b) || b.includes(a));
+export function restoredFrom(r: { from?: string[] }, w: { hash: string }): 'yes' | 'no' | 'unknown' {
+  if (!r.from?.length) return 'unknown';
+  return r.from.includes(w.hash) ? 'yes' : 'no';
 }
 const fail = (code: string, detail: string): Verdict => ({ ok: false, code, detail: detail.slice(0, 500) });
 
@@ -269,10 +254,11 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
       if (c.topic !== r.topic) continue;
       const x = norm(c.before); const y = norm(r.before);
       if (!x.includes(y) && !y.includes(x)) continue;
-      // the owner taking out, after the restore, the very entry the restored text came from (as recorded when the
-      // pass removed it) is his own newer word against it; any other withdrawn entry refutes nothing here
+      // the owner taking out, after the restore, the entry the restored text came from is his own newer word against
+      // it. Provenance recorded with the change decides; when none was recorded, the withdrawal being the owner's
+      // later action decides (and the restore being later keeps the text, below): either way some answer passes
       const w = c.source_ref.startsWith('withdrawn:') ? withdrawn.get(c.source_ref.slice(10)) : undefined;
-      if (w && w.at && w.at >= r.restored_at && restoredFrom(r, w)) continue;
+      if (w && w.at && w.at >= r.restored_at && follow(w.to) === r.topic && restoredFrom(r, w) !== 'no') continue;
       const h = c.source_ref.startsWith('entry:') ? c.source_ref.slice(6) : null;
       const date = h && tailHashes.has(h) ? tailDate.get(h) : null;
       if (!date || date < r.restored_at.slice(0, 10)) return fail('repeat_restored', `${c.topic}: владелец вернул это ${r.restored_at.slice(0, 10)}, новой записи, которая это опровергает, нет`);
@@ -284,9 +270,9 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
     const s = follow(w.to);
     if (!live.has(s)) continue;
     if (deleted.has(s) || mergedFrom.has(s)) continue;
-    // the owner put back, after taking the entry out, the text that came from that entry (by the provenance recorded
-    // with the change): his later word keeps it. A merge, or text that came from other entries, does not count
-    if (w.at && input.restored_changes.some((r) => r.topic === s && r.kind !== 'merged' && r.restored_at >= w.at! && restoredFrom(r, w))) continue;
+    // the owner put back, after taking the entry out, the text that came from that entry: his later word keeps it.
+    // Recorded provenance decides (text from other entries does not count); none recorded: the later restore wins
+    if (w.at && input.restored_changes.some((r) => r.topic === s && r.kind !== 'merged' && r.restored_at >= w.at! && restoredFrom(r, w) !== 'no')) continue;
     if (!a.changes.some((c) => c.source_ref === `withdrawn:${w.hash}`)) return fail('withdrawn_ignored', `${s}: не убрано то, что пришло из снятой записи «${w.text.slice(0, 80)}»`);
   }
   // ---- disputes and the owner's answers
