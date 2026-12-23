@@ -304,6 +304,23 @@ const MIGRATIONS: string[] = [
   CREATE INDEX guard_checks_at ON guard_checks(at);
   CREATE INDEX guard_checks_class ON guard_checks(class, at);
   `,
+  // the service model's second opinion on the parts the parser could not classify. The cache keeps only the model's
+  // valid answers, keyed by the sha256 of the exact (masked) text sent and the versions of the parser, the classes and
+  // the prompt: the text itself is never stored. Stale versions and rows older than 30 days are deleted at startup.
+  // A model row of guard_checks is a separate row (source 'model') whose check_id is the id of the parser row it reviews.
+  `
+  CREATE TABLE guard_model_cache (
+    text_hash TEXT NOT NULL,
+    parser_version TEXT NOT NULL,
+    classes_version INTEGER NOT NULL,
+    prompt_version TEXT NOT NULL,
+    class TEXT NOT NULL,
+    model TEXT NOT NULL,
+    at TEXT NOT NULL,
+    PRIMARY KEY (text_hash, parser_version, classes_version, prompt_version)) WITHOUT ROWID;
+  ALTER TABLE guard_checks ADD COLUMN check_id TEXT;
+  CREATE INDEX guard_checks_check ON guard_checks(check_id);
+  `,
 ];
 /** The migration that moved read results out of `messages`: the database is copied aside before it runs. */
 const CONSOLE_MIGRATION = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE read_bodies')) + 1;
@@ -443,6 +460,7 @@ export class Db {
     this.raw.exec('CREATE INDEX IF NOT EXISTS archive.idx_events_project ON events(project_id, id)');
     this.raw.exec('CREATE INDEX IF NOT EXISTS archive.idx_runs_agent ON agent_runs(agent_id, started_at)');
     this.raw.exec('CREATE INDEX IF NOT EXISTS archive.idx_guard_at ON guard_checks(at)');
+    this.raw.exec('CREATE INDEX IF NOT EXISTS archive.idx_guard_check ON guard_checks(check_id)');
   }
 
   /** The columns of a table, in order. */

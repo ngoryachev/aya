@@ -37,7 +37,14 @@ export interface GuardEnv {
   compare?: CompareClasses;
 }
 
-export interface Part { text: string; axes: Axes; class: ClassId; why: string }
+/**
+ * The service model's opinion on a part the parser left `unknown`. `class`: what it answered, null when there was no
+ * usable answer; `source`: a fresh answer, the cache, or why there is none (`skipped`: over the limit of texts asked
+ * about per command, not asked); `modelId`: the model that answered.
+ */
+export interface ModelOpinion { class: ClassId | null; source: 'model' | 'cache' | 'timeout' | 'error' | 'off-list' | 'skipped'; modelId: string | null }
+/** `model`: only on a part the parser left `unknown` and the service model was asked about (a model row of the log). */
+export interface Part { text: string; axes: Axes; class: ClassId; why: string; model?: ModelOpinion }
 export interface Verdict { class: ClassId; parts: Part[]; why: string | null }
 
 /** `/tmp` and the process's temporary directory, as given and with symlinks resolved. */

@@ -123,6 +123,9 @@ describe('working copies', () => {
     // the guard's shadow gets the turn's context: who, where, the protected branches with the project's base branch
     expect(d.guard).toMatchObject({ agentId: dev.id, role: 'developer', projectId: project.id, taskId: null, cwd: d.path, mode: 'current' });
     expect(d.guard!.protectedBranches).toEqual(['main', 'master', 'develop', 'feature/mvp']);
+    // the service model of the second opinion is built (not called) with the db-backed cache
+    expect(d.guard!.model?.model).toBe(process.env.AYA_SERVICE_MODEL || 'claude-haiku-5-5');
+    expect(d.guard!.modelCache).toBeTruthy();
 
     const bare = createProject(c.team, { name: 'Без кода', goal: 'цель', executor: 'fake', start: false });
     c.team.wake(c.team.pm(bare.id)!.id, 'owner_note', { text: 'привет' });
