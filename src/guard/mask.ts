@@ -67,18 +67,18 @@ function maskAuthorization(t: string): string {
         let k = end; while (t[k] === ' ' || t[k] === '\t') k++;
         const next = wordEnd(t, k); if (next > k) end = next;
       }
-      // what the flat scan cannot follow is masked generously, to the next quote or the end of the line: a quote earlier in
-      // the same token (`"$(echo "Authorization: …")"`, eval's `\"Authorization: …\"`) may quote the value after all, and a
-      // header at the start of a line is a heredoc's or a file's line
+      // The narrow cut is kept only where the flat scan is sure the header is plainly unquoted: no quote in its own token
+      // and nothing before it that opens another quoting context (`$(…)`, backticks, eval's escaped quotes, a heredoc).
+      // Anywhere else the plan's rule is the floor: the value is masked to the next quote or the end of the line.
       const at = from - 'authorization:'.length;
       let b = at; while (b > 0 && !/\s/.test(t[b - 1]!)) b--;
-      const lineStart = t.lastIndexOf('\n', at - 1);
-      const eol = t.indexOf('\n', from) < 0 ? t.length : t.indexOf('\n', from);
-      if (/['"]/.test(t.slice(b, at))) {
+      const sure = !/['"]/.test(t.slice(b, at)) && !/\$\(|`|\\["']|<</.test(t.slice(0, at));
+      if (!sure) {
+        const eol = t.indexOf('\n', from) < 0 ? t.length : t.indexOf('\n', from);
         const qi = t.slice(from, eol).search(/['"]/);
-        let stop = qi < 0 ? eol : from + qi; if (t[stop - 1] === '\\') stop--;
+        let stop = qi < 0 ? eol : from + qi; if (stop > from && t[stop - 1] === '\\') stop--;
         end = Math.max(end, stop);
-      } else if (lineStart >= 0 && !t.slice(lineStart + 1, at).trim().replace(/[\w-]+$/, '')) end = Math.max(end, eol);
+      }
       i = end; continue;
     }
     const c = t[i]!;

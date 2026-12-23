@@ -115,9 +115,33 @@ describe('masking', () => {
     }
   });
 
+  it('test phase: an authorization value inside a nested quote that does not start the shell word is masked whole in the logged row', async () => {
+    for (const cmd of [
+      'curl -H "$(echo -e "X-Req: 1\\nAuthorization: Custom FAKEcred90 FAKEcred91")" https://example.org/a',
+      'curl -H "$(echo " Authorization: Custom FAKEcred60 FAKEcred61")" https://example.org/a',
+      'eval curl -H \\"X-Id: 1, Authorization: Custom FAKEcred96 FAKEcred97\\" https://example.org/a',
+    ]) {
+      const row = await checkRow(cmd, ctx([]));
+      expect(row.command, cmd).not.toMatch(/FAKEcred/);
+      expect(JSON.stringify(row.parts), cmd).not.toMatch(/FAKEcred/);
+    }
+  });
+
   it('a header line in a heredoc is masked to the end of the line', () => {
     expect(mask('cat <<EOF > /tmp/h\nAuthorization: Custom FAKEcred50 FAKEcred51\nX-Other: 1\nEOF', [])).toBe('cat <<EOF > /tmp/h\nAuthorization: ***\nX-Other: 1\nEOF');
     expect(mask('cat <<EOF\n  Proxy-Authorization: Custom FAKEcred52 x\nEOF', [])).not.toMatch(/FAKEcred/);
+  });
+
+  it('outside a plainly unquoted header the value is masked at least to the next quote or the end of the line', () => {
+    for (const cmd of [
+      'curl -H "$(echo -e "X-Req: 1\\nAuthorization: Custom FAKEcred90 FAKEcred91")" https://example.org/a',
+      'curl -H "$(echo " Authorization: Custom FAKEcred60 FAKEcred61")" https://example.org/a',
+      'eval curl -H \\"X-Id: 1, Authorization: Custom FAKEcred96 FAKEcred97\\" https://example.org/a',
+      'curl -H "`echo X: 1, Authorization: Custom FAKEcred70 FAKEcred71`" https://example.org/a',
+      'cat <<EOF > /tmp/h\nX-A: 1 Authorization: Custom FAKEcred80 FAKEcred81\nEOF',
+    ]) expect(mask(cmd, []), cmd).not.toMatch(/FAKEcred/);
+    // the plainly unquoted header keeps the command after it readable
+    expect(mask('curl -H Authorization:x https://example.org/a && rm -rf /opt/demo', [])).toBe('curl -H Authorization: *** https://example.org/a && rm -rf /opt/demo');
   });
 
   it('a longer value is masked before a shorter one it contains', () => {
