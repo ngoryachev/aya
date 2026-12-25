@@ -78,9 +78,17 @@ describe('memory pass answer: checks in code', () => {
     expect(code(mut((a) => { a.topics.push({ slug: 'old', title: 'Старое', summary: 's', place: 'index', text: 'x' }); }))).toBe('redirect_slug');
   });
 
-  it('topic_lost: a topic is neither kept nor merged, or both', () => {
-    expect(code(mut((a) => { a.topics = [a.topics[0]]; }))).toBe('topic_lost');
+  it('topic_lost: a topic both kept and merged', () => {
     expect(code(mut((a) => { a.merges = [{ from: ['ids'], to: 'deploy', reason: 'дубль' }]; }))).toBe('topic_lost');
+  });
+
+  it('a topic left out of the answer, merged nowhere and not removed, is kept as it was', () => {
+    // a pass that looked only at the changed topics names only those
+    const v = validate(mut((a) => { a.topics = [a.topics[0]]; }), ctxOf());
+    expect(v.ok).toBe(true); if (!v.ok) return;
+    const ids = v.result.topics.find((t) => t.slug === 'ids');
+    expect(ids?.text).toBe('UUID v7.');
+    expect(v.result.deleted).toEqual([]);
   });
 
   it('pin: a pinned topic keeps its place, and is not merged, merged into, or dropped', () => {

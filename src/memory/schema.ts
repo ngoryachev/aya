@@ -184,16 +184,18 @@ export function validate(raw: unknown, ctx: ValidateCtx): Verdict {
     let rest = norm(t.text); for (const x of cuts) rest = rest.split(x).join('');
     if (!rest.replace(/[\s.,;:!?«»"'()—–-]/g, '')) deleted.add(slug);
   }
+  // a topic left out of the answer, merged nowhere and not removed is kept as it was: a pass that looked only at the
+  // changed topics names only those, and leaving a topic out is never how it is dropped
   for (const [s] of live) {
-    const inTopics = given.has(s); const inMerge = mergedFrom.has(s);
-    if (inTopics && inMerge) return fail('topic_lost', `${s}: и в topics, и в слиянии`);
-    if (!inTopics && !inMerge && !deleted.has(s)) return fail('topic_lost', s);
+    if (given.has(s) && mergedFrom.has(s)) return fail('topic_lost', `${s}: и в topics, и в слиянии`);
+    // a change to a topic that stays needs the topic's new text: left out, the change would not be in it
+    if (!given.has(s) && !mergedFrom.has(s) && !deleted.has(s) && a.changes.some((c) => c.topic === s)) return fail('topic_lost', `${s}: изменение есть, нового текста темы нет`);
   }
   // ---- the resulting set
   const out = new Map<string, MemoryTopic>();
   for (const [s, cur] of live) {
     if (mergedFrom.has(s) || deleted.has(s)) continue;
-    const g = given.get(s)!;
+    const g = given.get(s) ?? { slug: s };
     const changed = (g.title !== undefined && g.title !== cur.title) || (g.summary !== undefined && g.summary !== cur.summary) || (g.place !== undefined && g.place !== cur.place) || (g.text !== undefined && g.text !== cur.text);
     out.set(s, { ...cur, title: g.title ?? cur.title, summary: g.summary ?? cur.summary, place: g.place ?? cur.place, text: g.text ?? cur.text, updatedAt: changed ? ctx.now : cur.updatedAt });
   }
