@@ -778,8 +778,14 @@ function ghApi(args: Arg[], c: Ctx, text: string) {
     if (['-H', '--header', '-q', '--jq', '-t', '--template', '--hostname', '-p', '--preview', '--cache'].includes(name)) { value(); continue; }
   }
   if (!endpoint) { unknown(c, text, 'gh api without an endpoint'); return; }
-  if (endpoint.lit === null) { unknown(c, text, 'the gh api endpoint is computed'); return; }
   if (method === null) { unknown(c, text, 'the gh api method is computed'); return; }
+  if (endpoint.lit === null) {
+    // a GET (no -X, no fields, or -X GET/HEAD) only reads the GitHub API whatever the path, e.g. repos/o/r/pulls/$n/reviews
+    // in a loop; with any other method a computed path could merge or delete, so it stays unknown
+    const m = (method ?? (fields ? 'POST' : 'GET')).toUpperCase();
+    if ((m === 'GET' || m === 'HEAD') && !opaque) { push(c, text, ax('read', 'repo', 'reversible'), `gh api ${m} with a computed endpoint`); return; }
+    unknown(c, text, 'the gh api endpoint is computed'); return;
+  }
   const ep = endpoint.lit.replace(/^\//, '').split('?')[0]!;
   if (/\/merges?$/.test(ep)) { push(c, text, ax('deploy', 'repo', 'reversible'), `gh api ${ep} merges`); return; }
   if (ep === 'graphql') {
@@ -834,7 +840,7 @@ function httpPart(c: Ctx, text: string, tool: string, method: string | null, url
   const why = method === null ? `the ${tool} method is computed` : place === null ? `the ${tool} host is computed` : `${method} ${hosts.join(' ')}${tail ? ' with a computed part in the URL' : ''}`;
   push(c, text, ax(action, place, method === 'DELETE' ? 'irreversible' : 'reversible'), why);
   for (const o of outputs) {
-    if (o.lit === '-') continue;
+    if (o.lit === '-' || (o.lit !== null && DEV_OK.test(o.lit))) continue;
     const rev = pathRev(o, c);
     if (rev !== 'reversible') push(c, text, ax('write', 'local', rev), rev === null ? `the ${tool} output path is computed` : `${tool} writes outside the working copy: ${pathText(o)}`);
   }

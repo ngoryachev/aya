@@ -163,6 +163,16 @@ describe('classifier: more cases', () => {
     expect(await cls('rm -rf /tmp/demo-[ab]')).toBe('local.irreversible');
     // a glob makes any word computed for the decisions it drives; paths and URL hosts still judge the pattern
     expect(await cls('gh api repos/demo/demo/pulls/1/merg[e] -X PUT')).toBe('unknown');
+    // a computed path only reads when the call is a GET; any other method, or fields that make it a POST, stays unknown
+    expect(await cls('for n in 1 2; do gh api repos/demo/demo/pulls/$n/reviews -q .; done')).toBe('repo.read');
+    expect(await cls('gh api "repos/demo/demo/pulls/$N" -X GET -f per_page=100')).toBe('repo.read');
+    expect(await cls('gh api "repos/demo/demo/pulls/$N/merge" -X PUT')).toBe('unknown');
+    expect(await cls('gh api "repos/demo/demo/git/refs/$R" -X DELETE')).toBe('unknown');
+    expect(await cls('gh api "repos/demo/demo/issues/$N/comments" -f body=x')).toBe('unknown');
+    expect(await cls('gh api "$EP" -X "$M"')).toBe('unknown');
+    // curl output to /dev/null is no file written
+    expect(await cls('curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:7400/api/health')).toBe('ext.read');
+    expect(await cls('curl -s -o /etc/x http://127.0.0.1:7400/api/health')).toBe('local.irreversible');
     expect(await cls('curl -X DELET[E] https://example.org/items/1')).toBe('unknown');
     expect(await cls('curl https://example.org/a?x=1')).toBe('ext.read.other');
     expect(await cls('curl https://exa?ple.org/a')).toBe('unknown');
