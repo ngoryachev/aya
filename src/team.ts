@@ -329,14 +329,19 @@ export class Team {
     const t = this.task(taskId);
     for (const id of this.dependents(t.id)) {
       const d = this.task(id);
-      if (this.isReady(d) && d.assigneeId && !d.executorRef) this.wake(d.assigneeId, 'task_assigned', { taskId: d.id }, `task:${d.id}`);
+      if (this.isReady(d) && d.assigneeId && !d.executorRef && !d.pausedReason) this.wake(d.assigneeId, 'task_assigned', { taskId: d.id }, `task:${d.id}`);
     }
     this.notifyUnassigned(t.projectId);
   }
 
+  /** Ready tasks nobody works on that the lead is to assign; one the owner paused waits for him, not for the lead. */
+  toAssign(projectId: string): Task[] {
+    return this.tasks(projectId).filter((t) => !t.assigneeId && !t.takenOver && !t.pausedReason && this.isReady(t));
+  }
+
   private notifyUnassigned(projectId: string) {
     const lead = this.lead(projectId);
-    if (lead && this.tasks(projectId).some((t) => !t.assigneeId && !t.takenOver && this.isReady(t))) this.wake(lead.id, 'tasks_to_assign', {}, 'assign');
+    if (lead && this.toAssign(projectId).length) this.wake(lead.id, 'tasks_to_assign', {}, 'assign');
   }
 
   assignTask(taskId: string, agentId: string, by: Actor): Task {
