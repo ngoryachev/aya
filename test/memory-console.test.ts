@@ -2,11 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { createHttpApp, ensureToken } from '../src/http.js';
 import { changeItems } from '../src/changes.js';
 import { plainAnswer } from './fakes.js';
-import { goLive, memTeam, NONE } from './memory-fixture.js';
+import { at, goLive, memTeam, NONE } from './memory-fixture.js';
 
 // every record here is invented
-function setup() {
-  const m = memTeam();
+function setup(o: { clock?: number } = {}) {
+  const m = memTeam(o);
   const app = createHttpApp(m.team, m.runtime);
   const token = ensureToken(m.team);
   const call = async (method: string, path: string, body?: unknown) => {
@@ -47,7 +47,8 @@ describe('memory in the console', () => {
   });
 
   it('pin, version restore, change restore, dispute answer, rule conflict', async () => {
-    const m = setup();
+    // the owner's restore is stamped by the real clock: the passes must come before it at any hour the test runs
+    const m = setup({ clock: Math.min(at(5), Date.now() - 60 * 60_000) });
     m.note('Владелец: релизы по средам.'); m.note('Выкладка по пятницам.');
     await goLive(m, 'project', m.p.id, (input) => ({
       topics: [{ slug: 'deploy', title: 'Выкладка', summary: 's', place: 'body', text: 'Выкладка по пятницам.' }],
