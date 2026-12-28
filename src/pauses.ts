@@ -138,6 +138,8 @@ export class Pauses {
       if (named) this.writeExtension(this.get(own.id), named, by);
       return this.team.task(t.id);
     }
+    // the same reason the task's ticket is paused for, with no date: it is paused already, as before nothing changes
+    if (!named && t.externalKey?.trim() && this.ticketActive(t.projectId, t.externalKey)?.reason === next) return this.team.task(t.id);
     const when = named ? { on: named, source: 'owner' as const } : given ?? { on: addDays(today, DEFAULT_REVIEW_DAYS), source: 'default' as const };
     const p: Pause = { id: newId('ps'), projectId: t.projectId, taskId: t.id, trackerKey: null, reason: next, pausedBy: byOf(by), pausedAt: now(), reviewOn: when.on, reviewSource: when.source, status: 'active', liftedAt: null, liftedBy: null, lastRemindedOn: null };
     this.team.db.insert('pauses', p);
@@ -158,7 +160,7 @@ export class Pauses {
    * The pause of a tracker ticket in a project: every task of the project with that key is paused with it. A second
    * pause of the same ticket changes the active one in place. `created`: whether a new pause was made.
    */
-  setTicket(projectId: string, key: string, reason: string, by: Actor, reviewOn?: string | null, given?: { on: string; source: PauseSource }): { pause: Pause; created: boolean } {
+  setTicket(projectId: string, key: string, reason: string, by: Actor, reviewOn?: string | null, given?: { on: string; source: PauseSource }): { pause: Pause; created: boolean; changed: boolean } {
     const project = this.team.project(projectId); const k = normKey(key); const why = reason.trim();
     if (!TICKET_KEY.test(k)) throw new TeamError(`«${key.trim()}» не похоже на ключ тикета (например DEMO-1)`);
     if (!why) throw new TeamError('нужна причина паузы');
@@ -166,23 +168,26 @@ export class Pauses {
     const before = this.ticketActive(project.id, k);
     const tasks = this.ticketTasks(project.id, k);
     if (before) {
+      let changed = false;
       if (before.reason !== why) {
+        changed = true;
         this.team.db.update('pauses', before.id, { reason: why });
         const after = this.get(before.id);
         this.team.emit({ type: 'ticket.paused', projectId: project.id, actor: by, summary: `Тикет ${k} на паузе: ${why.slice(0, 200)}`, payload: { pauseId: before.id, trackerKey: k, reason: why, reviewOn: after.reviewOn, reviewSource: after.reviewSource } });
       }
-      if (named) this.writeExtension(this.get(before.id), named, by);
-      return { pause: this.get(before.id), created: false };
+      if (named && this.writeExtension(this.get(before.id), named, by)) changed = true;
+      return { pause: this.get(before.id), created: false, changed };
     }
     const when = named ? { on: named, source: 'owner' as const } : given ?? { on: addDays(today, DEFAULT_REVIEW_DAYS), source: 'default' as const };
     const p: Pause = { id: newId('ps'), projectId: project.id, taskId: null, trackerKey: k, reason: why, pausedBy: byOf(by), pausedAt: now(), reviewOn: when.on, reviewSource: when.source, status: 'active', liftedAt: null, liftedBy: null, lastRemindedOn: null };
     this.team.db.insert('pauses', p);
     this.team.emit({ type: 'ticket.paused', projectId: project.id, actor: by, summary: `Тикет ${k} на паузе: ${why.slice(0, 200)}${tasks.length ? ` (задач с этим ключом: ${tasks.length})` : ''}`, payload: { pauseId: p.id, trackerKey: k, reason: why, reviewOn: p.reviewOn, reviewSource: p.reviewSource } });
-    return { pause: p, created: true };
+    return { pause: p, created: true, changed: true };
   }
 
   /** The same as setTicket, asking the tracker for the sprint's end when no date is named. */
-  async pauseTicket(projectId: string, key: string, reason: string, by: Actor, reviewOn?: string | null): Promise<{ pause: Pause; created: boolean }> {
+  async pauseTicket(projectId: string, key: string, reason: string, by: Actor, reviewOn?: string | null): Promise<{ pause: Pause; created: boolean; changed: boolean }> {
+    this.team.project(projectId);   // an unknown project is told at once, not after the tracker
     const k = normKey(key);
     let given: { on: string; source: PauseSource } | undefined;
     if (TICKET_KEY.test(k) && reason.trim() && !reviewOn?.trim() && !this.ticketActive(projectId, k)) given = await this.defaultReviewOn(k);
@@ -382,10 +387,4 @@ export class PauseReview {
     this.timer.unref();
   }
   stop() { if (this.timer) clearInterval(this.timer); this.timer = null; }
-}
-
-/** The pauses listed in a project's review message of `today`, in its order (lifted ones keep their number). */
-export function listedToday(team: Team, projectId: string, today = localDay()): Pause[] {
-  const listed = team.db.all<Pause>('pauses', 'project_id = ? AND last_reminded_on = ?', projectId, today).sort(reviewOrder);
-  return listed.length ? listed : team.pauses.due(projectId, today);
 }

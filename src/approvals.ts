@@ -5,7 +5,7 @@ import { attachmentLabel } from './gateway.js';
 import type { DecideCtx } from './guard/decide.js';
 import type { CardAction } from './guard/cards.js';
 import { grantKindsFor } from './guard/grants.js';
-import { addDays, listedToday, localDay, MAX_BUTTON_ITEMS } from './pauses.js';
+import { addDays, localDay, MAX_BUTTON_ITEMS } from './pauses.js';
 
 /**
  * How the guard asks the owner about an action at level 1 (the single decision point's `ask_owner`). Today: a gateway
@@ -39,9 +39,12 @@ const CLASSIFY = /^d([=os]):(d_[a-z0-9]+)$/;
 const CHOOSE = /^d([ck]):(d_[a-z0-9]+):([A-Za-z0-9_-]{1,12})$/;
 /** A press on a guard card: once (o), for this task (t), reject (r), allow always asked (a) and confirmed (A), explain (e). */
 const GUARD = /^g([otraAe]):(gk_[a-z0-9]+)$/;
-/** A press on a pause of the review message: lift it (pl), or extend its review by N days from today (px). */
-const PAUSE_LIFT = /^pl:(ps_[a-z0-9]+)$/;
-const PAUSE_EXTEND = /^px:(ps_[a-z0-9]+):(\d{1,3})$/;
+/**
+ * A press on a pause of the review message: lift it (pl), or extend its review by N days from today (px). The day of
+ * the message (YYYYMMDD) comes with it: the buttons left after the press are those of that message, numbered as in it.
+ */
+const PAUSE_LIFT = /^pl:(ps_[a-z0-9]+):(\d{8})$/;
+const PAUSE_EXTEND = /^px:(ps_[a-z0-9]+):(\d{1,3}):(\d{8})$/;
 /** What of an option's label fits a button. */
 const LABEL = 48;
 /** What of a draft fits a card: a Telegram message is at most 4096 characters. */
@@ -163,36 +166,49 @@ async function classifyPress(team: Team, how: '=' | 'o' | 's', id: string, chose
 export interface Outcome { note: string; line: string | null; card?: Card; buttons?: Button[][] }
 
 /**
- * The buttons of a project's review message of pauses: a row per item still due, numbered as in the message (the
- * pauses it listed today keep their number after an answer). At most MAX_BUTTON_ITEMS items; the rest in the console.
+ * The buttons of a review message of pauses: a row per item of that message (its `pauseIds`, in its order) still
+ * active and due, numbered as in the message. At most MAX_BUTTON_ITEMS items; the rest are answered in the console.
  */
-export function pauseButtons(team: Team, projectId: string, today = localDay()): Button[][] {
-  return listedToday(team, projectId, today).slice(0, MAX_BUTTON_ITEMS).flatMap((p, i) => {
-    if (p.status !== 'active' || p.reviewOn > today) return [];
+export function pauseButtons(team: Team, pauseIds: string[], day: string, today = localDay()): Button[][] {
+  const d = day.replace(/-/g, '');
+  return pauseIds.slice(0, MAX_BUTTON_ITEMS).flatMap((id, i) => {
+    const p = team.db.get<{ status: string; reviewOn: string }>('pauses', id);
+    if (!p || p.status !== 'active' || p.reviewOn > today) return [];
     const n = i + 1;
-    return [[{ text: `▶ Снять №${n}`, data: `pl:${p.id}` }, { text: `+7 дн. №${n}`, data: `px:${p.id}:7` }, { text: `+30 дн. №${n}`, data: `px:${p.id}:30` }]];
+    return [[{ text: `▶ Снять №${n}`, data: `pl:${id}:${d}` }, { text: `+7 дн. №${n}`, data: `px:${id}:7:${d}` }, { text: `+30 дн. №${n}`, data: `px:${id}:30:${d}` }]];
   });
 }
 
-async function pausePress(team: Team, id: string, days: number | null): Promise<Outcome> {
+/** The pauses a project's review message of a day listed, in its order; null when that message is not found. */
+function reviewListed(team: Team, projectId: string, day: string): string[] | null {
+  const w = "type = 'pause.review_due' AND project_id = ? AND json_extract(payload, '$.day') = ?";
+  const r = team.db.query<{ payload: string }>(`SELECT payload FROM (SELECT id, payload FROM main.events WHERE ${w} UNION ALL SELECT id, payload FROM archive.events WHERE ${w}) ORDER BY id DESC LIMIT 1`, projectId, day, projectId, day)[0];
+  if (!r) return null;
+  try { const ids = (JSON.parse(r.payload) as { pauseIds?: unknown }).pauseIds; return Array.isArray(ids) ? ids.map(String) : null; } catch { return null; }
+}
+
+async function pausePress(team: Team, id: string, days: number | null, cardDay: string): Promise<Outcome> {
   const p = team.pauses.get(id);
   const what = p.taskId ? `«${team.db.get<{ title: string }>('tasks', p.taskId)?.title ?? p.taskId}»` : `тикет ${p.trackerKey}`;
   const today = localDay();
+  const day = `${cardDay.slice(0, 4)}-${cardDay.slice(4, 6)}-${cardDay.slice(6, 8)}`;
+  // the buttons left are those of the message pressed, never another day's list
+  const left = () => { const ids = reviewListed(team, p.projectId, day); return ids ? pauseButtons(team, ids, day, today) : undefined; };
   if (days === null) {
     team.pauses.lift(p.id, OWNER);
     team.tellPm(p.projectId, 'owner_change', { what: `${p.taskId ? `задачу ${p.taskId}` : `тикет ${p.trackerKey}`}: пауза снята` }, `pause:${p.id}`);
-    return { note: 'Пауза снята', line: `▶ Пауза снята: ${what}`, buttons: pauseButtons(team, p.projectId, today) };
+    return { note: 'Пауза снята', line: `▶ Пауза снята: ${what}`, buttons: left() };
   }
   if (days < 1 || days > 365) return { note: 'Не понял кнопку', line: null };
   const after = team.pauses.extend(p.id, addDays(today, days), OWNER);
-  return { note: `Пересмотр ${after.reviewOn}`, line: `⏩ ${what}: пауза продлена, пересмотр ${after.reviewOn}`, buttons: pauseButtons(team, p.projectId, today) };
+  return { note: `Пересмотр ${after.reviewOn}`, line: `⏩ ${what}: пауза продлена, пересмотр ${after.reviewOn}`, buttons: left() };
 }
 
 /** Carries out a press on a card, or a rejection the owner wrote in reply to one. Never throws. */
 export async function act(team: Team, data: string, reason?: string): Promise<Outcome> {
   const pl = PAUSE_LIFT.exec(data); const px = PAUSE_EXTEND.exec(data);
   if (pl || px) {
-    try { return await pausePress(team, (pl ?? px)![1]!, px ? Number(px[2]) : null); } catch (e) {
+    try { return pl ? await pausePress(team, pl[1]!, null, pl[2]!) : await pausePress(team, px![1]!, Number(px![2]), px![3]!); } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       if (e instanceof TeamError && (e.status === 409 || e.status === 404)) return { note: msg, line: `Уже не ждёт: ${msg}` };
       return { note: `Не вышло: ${msg}`.slice(0, 190), line: null };

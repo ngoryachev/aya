@@ -23,6 +23,7 @@ import { eventsWithArchive } from './archive.js';
 import { COOKIE_DAYS, checkPass, ensureToken } from './login-pass.js';
 import { CLASSES } from './guard/axes.js';
 import { memorySettings, setMemorySettings } from './memory/settings.js';
+import { localDay } from './pauses.js';
 import type { MemoryScope } from './types.js';
 
 /** A day as the console sends it; whether it is a real one, and not past, is checked by Pauses. */
@@ -176,8 +177,8 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
    * A read of the console with an ETag made of the process's epoch and the writes to the tables it is built from:
    * nothing written there since the client's copy, and it gets 304 without the answer being built.
    */
-  const read = (deps: readonly string[], build: (c: Context) => unknown) => (c: Context) => {
-    const etag = `W/"${db.epoch}.${db.rev(deps)}"`;
+  const read = (deps: readonly string[], build: (c: Context) => unknown, extra?: () => string) => (c: Context) => {
+    const etag = `W/"${db.epoch}.${db.rev(deps)}${extra ? `.${extra()}` : ''}"`;
     const headers = { ETag: etag, 'Cache-Control': 'no-cache' };
     if (matches(c.req.header('if-none-match'), etag)) return c.body(null, 304, headers);
     return c.json(build(c), 200, headers);
@@ -221,7 +222,8 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
   app.get('/api/memory/:scope/:id/changes', read(DEPS.memoryState, (c) => ({ changes: team.memory.changes(memScope(c), c.req.param('id')!) })));
   app.get('/api/guard', read(DEPS.guard, (c) => api.guardChecks(q(c, 'project'), q(c, 'class'), q(c, 'agent'), q(c, 'cursor'), q(c, 'limit'), { review: q(c, 'review') === '1', sample: q(c, 'sample') === '1' })));
   app.get('/api/guard/table', read(DEPS.guardTable, (c) => api.guardTable(q(c, 'project'))));
-  app.get('/api/pauses', read(DEPS.pauses, (c) => api.pauses(q(c, 'project'), q(c, 'status'))));
+  // `due` and `today` change at midnight with nothing written: the day is part of the ETag
+  app.get('/api/pauses', read(DEPS.pauses, (c) => api.pauses(q(c, 'project'), q(c, 'status')), () => localDay()));
   app.get('/api/guard/cards', read(DEPS.guardCards, (c) => api.guardCards(q(c, 'project'), q(c, 'status'))));
 
   // ------------------------------------------------------------------ everything the UI shows, in one read
@@ -442,7 +444,7 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
   app.post('/api/pauses', async (c) => {
     const b = z.object({ projectId: z.string().min(1), trackerKey: z.string().min(1).max(50), reason: z.string().trim().min(1).max(2000), reviewOn: reviewDay.nullable().optional() }).parse(await c.req.json());
     const r = await team.pauses.pauseTicket(b.projectId, b.trackerKey, b.reason, OWNER, b.reviewOn ?? null);
-    team.tellPm(r.pause.projectId, 'owner_change', { what: `тикет ${r.pause.trackerKey} на паузе: ${b.reason}` }, `pause:${r.pause.id}`);
+    if (r.changed) team.tellPm(r.pause.projectId, 'owner_change', { what: `тикет ${r.pause.trackerKey} на паузе: ${b.reason}` }, `pause:${r.pause.id}`);
     return c.json(team.pauses.view(r.pause), r.created ? 201 : 200);
   });
   // the time of the daily review of pauses, as the guard's digest: null returns it to 10:00

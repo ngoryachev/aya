@@ -373,6 +373,8 @@ describe('pauses: delivery to the owner', () => {
     return { ...s, a, b, pa, pb };
   };
   const wait = () => new Promise((r) => setTimeout(r, 30));
+  /** The day of today's message, as the buttons carry it. */
+  const D = () => today().replace(/-/g, '');
 
   it('a chat whose bot reads presses gets the text with lift / +7 / +30 buttons per item; another chat the text alone', async () => {
     const { team, pa, pb } = deliverySetup();
@@ -384,8 +386,8 @@ describe('pauses: delivery to the owner', () => {
     expect(withButtons[0]!.text).toContain('Паузы на пересмотр: 2');
     expect(withButtons[0]!.text).toMatch(/http:\/\/aya\.test\/\?p=.*#tasks/);
     expect(withButtons[0]!.buttons).toEqual([
-      [{ text: '▶ Снять №1', data: `pl:${pa.id}` }, { text: '+7 дн. №1', data: `px:${pa.id}:7` }, { text: '+30 дн. №1', data: `px:${pa.id}:30` }],
-      [{ text: '▶ Снять №2', data: `pl:${pb.id}` }, { text: '+7 дн. №2', data: `px:${pb.id}:7` }, { text: '+30 дн. №2', data: `px:${pb.id}:30` }],
+      [{ text: '▶ Снять №1', data: `pl:${pa.id}:${D()}` }, { text: '+7 дн. №1', data: `px:${pa.id}:7:${D()}` }, { text: '+30 дн. №1', data: `px:${pa.id}:30:${D()}` }],
+      [{ text: '▶ Снять №2', data: `pl:${pb.id}:${D()}` }, { text: '+7 дн. №2', data: `px:${pb.id}:7:${D()}` }, { text: '+30 дн. №2', data: `px:${pb.id}:30:${D()}` }],
     ]);
     for (const row of withButtons[0]!.buttons!) for (const b of row) expect(Buffer.byteLength(b.data)).toBeLessThanOrEqual(64);
     expect(plain).toHaveLength(1);
@@ -397,17 +399,32 @@ describe('pauses: delivery to the owner', () => {
   it('a press lifts or extends and keeps the buttons of the items still due; a press on a settled pause is "already not waiting"', async () => {
     const { team, pa, pb, a } = deliverySetup();
     await team.pauseReview.tick(at(0, 10, 1));
-    const r1 = await act(team, `pl:${pa.id}`);
+    const r1 = await act(team, `pl:${pa.id}:${D()}`);
     expect(r1.line).toBe('▶ Пауза снята: «Первая»');
     expect(team.task(a.id).pausedReason).toBeNull();
-    expect(r1.buttons).toEqual([[{ text: '▶ Снять №2', data: `pl:${pb.id}` }, { text: '+7 дн. №2', data: `px:${pb.id}:7` }, { text: '+30 дн. №2', data: `px:${pb.id}:30` }]]);
-    const r2 = await act(team, `px:${pb.id}:7`);
+    expect(r1.buttons).toEqual([[{ text: '▶ Снять №2', data: `pl:${pb.id}:${D()}` }, { text: '+7 дн. №2', data: `px:${pb.id}:7:${D()}` }, { text: '+30 дн. №2', data: `px:${pb.id}:30:${D()}` }]]);
+    const r2 = await act(team, `px:${pb.id}:7:${D()}`);
     expect(team.pauses.get(pb.id).reviewOn).toBe(addDays(today(), 7));
     expect(r2.line).toBe(`⏩ «Вторая»: пауза продлена, пересмотр ${addDays(today(), 7)}`);
     expect(r2.buttons).toEqual([]);
-    expect((await act(team, `pl:${pa.id}`)).line).toMatch(/^Уже не ждёт/);
-    expect((await act(team, `px:${pa.id}:30`)).line).toMatch(/^Уже не ждёт/);
-    expect((await act(team, 'pl:ps_nosuchpause')).line).toMatch(/^Уже не ждёт/);
+    expect((await act(team, `pl:${pa.id}:${D()}`)).line).toMatch(/^Уже не ждёт/);
+    expect((await act(team, `px:${pa.id}:30:${D()}`)).line).toMatch(/^Уже не ждёт/);
+    expect((await act(team, `pl:ps_nosuchpause:${D()}`)).line).toMatch(/^Уже не ждёт/);
+  });
+
+  it('a press on an older card keeps that card\'s buttons and numbers, never another day\'s list', async () => {
+    const { team, pa, pb, mk } = deliverySetup();
+    // yesterday's card listed A (№1) and B (№2); today a third pause C came due, and today's message has not gone yet
+    const yesterday = addDays(today(), -1); const y = yesterday.replace(/-/g, '');
+    team.db.run('UPDATE pauses SET last_reminded_on = ? WHERE id IN (?, ?)', yesterday, pa.id, pb.id);
+    team.emit({ type: 'pause.review_due', projectId: pa.projectId, actor: OWNER, summary: 'Паузы на пересмотр: 2', payload: { day: yesterday, pauseIds: [pa.id, pb.id], text: '…' } });
+    const c = mk('Третья'); team.setPause(c.id, 'три', OWNER, today());
+    const r = await act(team, `pl:${pa.id}:${y}`);
+    expect(r.line).toBe('▶ Пауза снята: «Первая»');
+    expect(r.buttons).toEqual([[{ text: '▶ Снять №2', data: `pl:${pb.id}:${y}` }, { text: '+7 дн. №2', data: `px:${pb.id}:7:${y}` }, { text: '+30 дн. №2', data: `px:${pb.id}:30:${y}` }]]);
+    // a card whose message is not found keeps no buttons
+    expect((await act(team, `px:${pb.id}:7:20200101`)).buttons).toBeUndefined();
+    expect(team.pauses.get(pb.id).reviewOn).toBe(addDays(today(), 7));
   });
 
   it('the bot edits the card with the outcome and the buttons that are left', async () => {
@@ -416,10 +433,10 @@ describe('pauses: delivery to the owner', () => {
     const edited: { text: string; buttons?: Button[][] }[] = [];
     const api = { answer: async () => {}, edit: async (_t: string, _c: string, _m: number, text: string, buttons?: Button[][]) => { edited.push({ text, buttons }); } } as unknown as BotApi;
     const target = { send: async () => {} };
-    expect(await ownerAction(team, api, 'tok', '1', target, { updateId: 1, chatId: '1', text: null, press: { id: 'cb', data: `pl:${pa.id}`, messageId: 7, text: 'Паузы на пересмотр: 2' } })).toBe(true);
+    expect(await ownerAction(team, api, 'tok', '1', target, { updateId: 1, chatId: '1', text: null, press: { id: 'cb', data: `pl:${pa.id}:${D()}`, messageId: 7, text: 'Паузы на пересмотр: 2' } })).toBe(true);
     expect(edited[0]!.text).toBe('Паузы на пересмотр: 2\n\n▶ Пауза снята: «Первая»');
-    expect(edited[0]!.buttons).toEqual([[{ text: '▶ Снять №2', data: `pl:${pb.id}` }, { text: '+7 дн. №2', data: `px:${pb.id}:7` }, { text: '+30 дн. №2', data: `px:${pb.id}:30` }]]);
-    await ownerAction(team, api, 'tok', '1', target, { updateId: 2, chatId: '1', text: null, press: { id: 'cb', data: `pl:${pb.id}`, messageId: 7, text: edited[0]!.text } });
+    expect(edited[0]!.buttons).toEqual([[{ text: '▶ Снять №2', data: `pl:${pb.id}:${D()}` }, { text: '+7 дн. №2', data: `px:${pb.id}:7:${D()}` }, { text: '+30 дн. №2', data: `px:${pb.id}:30:${D()}` }]]);
+    await ownerAction(team, api, 'tok', '1', target, { updateId: 2, chatId: '1', text: null, press: { id: 'cb', data: `pl:${pb.id}:${D()}`, messageId: 7, text: edited[0]!.text } });
     expect(edited[1]!.buttons).toBeUndefined();
   });
 });

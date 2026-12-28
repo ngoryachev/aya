@@ -96,10 +96,10 @@ export class OwnerNotifier {
     if (e.type === 'pause.review_due') {
       // the daily review of the owner's pauses: one message of a project, whole, with a button row per item where the
       // bot reads presses; any other date is set in the console
-      const p = e.payload as { text?: unknown; day?: unknown };
+      const p = e.payload as { text?: unknown; day?: unknown; pauseIds?: unknown };
       const text = typeof p.text === 'string' ? p.text : e.summary;
       let buttons: Button[][] = [];
-      if (this.opts.actions && e.projectId) { try { buttons = pauseButtons(this.team, e.projectId, typeof p.day === 'string' ? p.day : undefined); } catch { /* a notification must never break the change */ } }
+      if (this.opts.actions && e.projectId) { try { if (typeof p.day === 'string' && Array.isArray(p.pauseIds)) buttons = pauseButtons(this.team, p.pauseIds.map(String), p.day); } catch { /* a notification must never break the change */ } }
       let link = '';
       try { link = `\nСнять или продлить до любой даты: ${consoleLink(this.team, this.publicUrl, 'tasks', e.projectId)}`; } catch { /* no link */ }
       void this.sendWhole(`${text}${link}`, buttons.length ? buttons : undefined);
