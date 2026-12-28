@@ -23,7 +23,11 @@ import { eventsWithArchive } from './archive.js';
 import { COOKIE_DAYS, checkPass, ensureToken } from './login-pass.js';
 import { CLASSES } from './guard/axes.js';
 import { memorySettings, setMemorySettings } from './memory/settings.js';
+import { localDay } from './pauses.js';
 import type { MemoryScope } from './types.js';
+
+/** A day as the console sends it; whether it is a real one, and not past, is checked by Pauses. */
+const reviewDay = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'дата: ГГГГ-ММ-ДД');
 
 const UI_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'ui');
 const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
@@ -173,8 +177,8 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
    * A read of the console with an ETag made of the process's epoch and the writes to the tables it is built from:
    * nothing written there since the client's copy, and it gets 304 without the answer being built.
    */
-  const read = (deps: readonly string[], build: (c: Context) => unknown) => (c: Context) => {
-    const etag = `W/"${db.epoch}.${db.rev(deps)}"`;
+  const read = (deps: readonly string[], build: (c: Context) => unknown, extra?: () => string) => (c: Context) => {
+    const etag = `W/"${db.epoch}.${db.rev(deps)}${extra ? `.${extra()}` : ''}"`;
     const headers = { ETag: etag, 'Cache-Control': 'no-cache' };
     if (matches(c.req.header('if-none-match'), etag)) return c.body(null, 304, headers);
     return c.json(build(c), 200, headers);
@@ -218,6 +222,8 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
   app.get('/api/memory/:scope/:id/changes', read(DEPS.memoryState, (c) => ({ changes: team.memory.changes(memScope(c), c.req.param('id')!) })));
   app.get('/api/guard', read(DEPS.guard, (c) => api.guardChecks(q(c, 'project'), q(c, 'class'), q(c, 'agent'), q(c, 'cursor'), q(c, 'limit'), { review: q(c, 'review') === '1', sample: q(c, 'sample') === '1' })));
   app.get('/api/guard/table', read(DEPS.guardTable, (c) => api.guardTable(q(c, 'project'))));
+  // `due` and `today` change at midnight with nothing written: the day is part of the ETag
+  app.get('/api/pauses', read(DEPS.pauses, (c) => api.pauses(q(c, 'project'), q(c, 'status')), () => localDay()));
   app.get('/api/guard/cards', read(DEPS.guardCards, (c) => api.guardCards(q(c, 'project'), q(c, 'status'))));
 
   // ------------------------------------------------------------------ everything the UI shows, in one read
@@ -417,17 +423,40 @@ export function createHttpApp(team: Team, runtime: Runtime, opts: HttpOptions = 
     return c.json(team.createTask(b, OWNER), 201);
   });
   app.patch('/api/tasks/:id', async (c) => {
-    const b = z.object({ status: z.enum(TASK_STATUSES).optional(), note: z.string().optional(), assigneeId: z.string().nullable().optional(), takeOver: z.boolean().optional(), priority: z.number().int().optional(), title: z.string().optional(), description: z.string().optional(), goalId: z.string().nullable().optional(), pausedReason: z.string().nullable().optional() }).parse(await c.req.json());
+    const b = z.object({ status: z.enum(TASK_STATUSES).optional(), note: z.string().optional(), assigneeId: z.string().nullable().optional(), takeOver: z.boolean().optional(), priority: z.number().int().optional(), title: z.string().optional(), description: z.string().optional(), goalId: z.string().nullable().optional(), pausedReason: z.string().nullable().optional(), pauseReviewOn: reviewDay.nullable().optional() }).parse(await c.req.json());
     const t = team.task(c.req.param('id'));
     if (b.takeOver) team.takeOver(t.id);
     if (b.priority !== undefined || b.title !== undefined || b.description !== undefined || b.goalId !== undefined) team.updateTask(t.id, { priority: b.priority, title: b.title, description: b.description, ...(b.goalId !== undefined ? { goalId: b.goalId || null } : {}) }, OWNER);
-    if (b.pausedReason !== undefined) team.setPause(t.id, b.pausedReason, OWNER);
+    // with a reason: the pause and its review date (none: +7 days, or the end of the ticket's active sprint when earlier);
+    // a date alone moves the review of the task's own pause
+    if (b.pausedReason !== undefined) await team.pauses.pauseTask(t.id, b.pausedReason, OWNER, b.pauseReviewOn ?? null);
+    else if (b.pauseReviewOn) team.pauses.extendTask(t.id, b.pauseReviewOn, OWNER);
     if (b.assigneeId) team.assignTask(t.id, b.assigneeId, OWNER);
     if (b.status === 'obsolete') team.markObsolete(t.id, b.note ?? 'решение владельца', OWNER);
     else if (b.status) team.setTaskStatus(t.id, b.status, OWNER, b.note);
-    const what = [b.takeOver ? 'забрал себе' : '', b.status ? `статус: ${b.status}` : '', b.assigneeId ? 'исполнитель' : '', b.priority !== undefined ? 'приоритет' : '', b.title !== undefined || b.description !== undefined ? 'постановка' : '', b.goalId !== undefined ? (b.goalId ? `цель: ${team.goals.get(b.goalId).title}` : 'отвязал от цели') : '', b.pausedReason !== undefined ? (b.pausedReason?.trim() ? `пауза: ${b.pausedReason.trim()}` : 'снял паузу') : ''].filter(Boolean);
+    const what = [b.takeOver ? 'забрал себе' : '', b.status ? `статус: ${b.status}` : '', b.assigneeId ? 'исполнитель' : '', b.priority !== undefined ? 'приоритет' : '', b.title !== undefined || b.description !== undefined ? 'постановка' : '', b.goalId !== undefined ? (b.goalId ? `цель: ${team.goals.get(b.goalId).title}` : 'отвязал от цели') : '', b.pausedReason !== undefined ? (b.pausedReason?.trim() ? `пауза: ${b.pausedReason.trim()}` : 'снял паузу') : b.pauseReviewOn ? `пересмотр паузы: ${b.pauseReviewOn}` : ''].filter(Boolean);
     if (what.length) team.tellPm(t.projectId, 'owner_change', { what: `задачу ${t.id} «${t.title}» (${what.join(', ')})` }, `own:${t.id}`);
     return c.json(team.task(t.id));
+  });
+
+  // ------------------------------------------------------------------ pauses
+  // a pause of a tracker ticket in a project; the same ticket again changes the active pause in place
+  app.post('/api/pauses', async (c) => {
+    const b = z.object({ projectId: z.string().min(1), trackerKey: z.string().min(1).max(50), reason: z.string().trim().min(1).max(2000), reviewOn: reviewDay.nullable().optional() }).parse(await c.req.json());
+    const r = await team.pauses.pauseTicket(b.projectId, b.trackerKey, b.reason, OWNER, b.reviewOn ?? null);
+    if (r.changed) team.tellPm(r.pause.projectId, 'owner_change', { what: `тикет ${r.pause.trackerKey} на паузе: ${b.reason}` }, `pause:${r.pause.id}`);
+    return c.json(team.pauses.view(r.pause), r.created ? 201 : 200);
+  });
+  // the time of the daily review of pauses, as the guard's digest: null returns it to 10:00
+  app.post('/api/pauses/review-at', async (c) => { const b = z.object({ at: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'время: ЧЧ:ММ').nullable() }).parse(await c.req.json()); team.pauseReview.setAt(b.at); return c.json({ ok: true, at: team.pauseReview.at() }); });
+  app.post('/api/pauses/:id/lift', (c) => {
+    const p = team.pauses.lift(c.req.param('id'), OWNER);
+    team.tellPm(p.projectId, 'owner_change', { what: `${p.taskId ? `задачу ${p.taskId}` : `тикет ${p.trackerKey}`}: пауза снята` }, `pause:${p.id}`);
+    return c.json(team.pauses.view(p));
+  });
+  app.post('/api/pauses/:id/extend', async (c) => {
+    const b = z.object({ reviewOn: reviewDay }).parse(await c.req.json());
+    return c.json(team.pauses.view(team.pauses.extend(c.req.param('id'), b.reviewOn, OWNER)));
   });
 
   // ------------------------------------------------------------------ goals

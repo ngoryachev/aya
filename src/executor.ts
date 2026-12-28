@@ -487,6 +487,7 @@ export class ExecutorSync {
 
   /** Hand a task to the executor. Only after the intake check has passed. */
   async start(taskId: string, agentId: string, prompt: string, pipeline?: string | null, repoName?: string | null, opts: { workBase?: string | null; restart?: boolean } = {}): Promise<Task> {
+    // team.task() lays the owner's pause over the row (its own or its ticket's): a raw db.get<Task> would carry none
     const { team } = this; let t = team.task(taskId); const p = team.project(t.projectId);
     if (t.pausedReason) throw new TeamError(`задача на паузе у владельца: ${t.pausedReason}. Не запускай её, пока владелец не снимет паузу`);
     if (opts.workBase?.trim() && opts.workBase.trim() !== t.workBase) { team.updateTask(t.id, { workBase: opts.workBase.trim() }, { kind: 'agent', id: agentId }); t = team.task(t.id); }
@@ -540,6 +541,7 @@ export class ExecutorSync {
    * its own to land: the pull request and its branch are the author's.
    */
   async review(taskId: string, agentId: string, input: { prNumber: number; reviewMode?: 'conceptual' | 'line'; publish?: boolean; repoName?: string | null; restart?: boolean }): Promise<Task> {
+    // team.task() lays the owner's pause over the row (its own or its ticket's): a raw db.get<Task> would carry none
     const { team } = this; let t = team.task(taskId); const p = team.project(t.projectId);
     if (t.pausedReason) throw new TeamError(`задача на паузе у владельца: ${t.pausedReason}. Не запускай её, пока владелец не снимет паузу`);
     const restarted = input.restart ? await this.dropRun(t, agentId) : false;

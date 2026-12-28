@@ -460,6 +460,42 @@ const MIGRATIONS: string[] = [
     scope UNINDEXED, owner_id UNINDEXED, kind UNINDEXED, ref UNINDEXED, title, summary, text,
     tokenize = 'unicode61 remove_diacritics 2');
   `,
+  // the owner's pause as its own entity: a target (a task, or a tracker ticket of a project), a reason, since when, a
+  // review date (server-local day) and a status; at most one active pause per target. Extensions are kept apart.
+  // Existing pauses move here with review_on = the day of the migration, so they come up for review on the first day;
+  // since when and by whom come from the task's last task.paused event (the archive is not attached during the
+  // migration: for events already moved there, the task's updated_at and the owner). tasks.paused_reason stays,
+  // written as a mirror of the task's own active pause for a rollback, and is never read.
+  `
+  CREATE TABLE pauses (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    task_id TEXT,
+    tracker_key TEXT,
+    reason TEXT NOT NULL,
+    paused_by TEXT NOT NULL,
+    paused_at TEXT NOT NULL,
+    review_on TEXT NOT NULL,
+    review_source TEXT NOT NULL CHECK (review_source IN ('owner','default','sprint','migration')),
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','lifted')),
+    lifted_at TEXT, lifted_by TEXT,
+    last_reminded_on TEXT,
+    CHECK ((task_id IS NULL) <> (tracker_key IS NULL)));
+  CREATE UNIQUE INDEX pauses_active_task ON pauses(task_id) WHERE status = 'active' AND task_id IS NOT NULL;
+  CREATE UNIQUE INDEX pauses_active_ticket ON pauses(project_id, tracker_key) WHERE status = 'active' AND tracker_key IS NOT NULL;
+  CREATE INDEX pauses_project ON pauses(project_id, status, review_on);
+  CREATE TABLE pause_extensions (
+    id TEXT PRIMARY KEY, pause_id TEXT NOT NULL, from_on TEXT NOT NULL, to_on TEXT NOT NULL,
+    extended_by TEXT NOT NULL, at TEXT NOT NULL);
+  CREATE INDEX pause_extensions_pause ON pause_extensions(pause_id, at);
+  INSERT INTO pauses (id, project_id, task_id, tracker_key, reason, paused_by, paused_at, review_on, review_source, status)
+    SELECT 'ps_' || lower(hex(randomblob(5))), t.project_id, t.id, NULL, trim(t.paused_reason),
+      COALESCE((SELECT CASE WHEN e.actor_kind = 'agent' AND e.actor_id IS NOT NULL THEN 'agent:' || e.actor_id ELSE 'owner' END
+                FROM main.events e WHERE e.task_id = t.id AND e.type = 'task.paused' ORDER BY e.id DESC LIMIT 1), 'owner'),
+      COALESCE((SELECT e.ts FROM main.events e WHERE e.task_id = t.id AND e.type = 'task.paused' ORDER BY e.id DESC LIMIT 1), t.updated_at),
+      date('now', 'localtime'), 'migration', 'active'
+    FROM tasks t WHERE t.paused_reason IS NOT NULL AND trim(t.paused_reason) <> '';
+  `,
 ];
 /** The migration that moved read results out of `messages`: the database is copied aside before it runs. */
 const CONSOLE_MIGRATION = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE read_bodies')) + 1;
@@ -482,6 +518,12 @@ const BOOL_COLS: Record<string, string[]> = {
   messages: ['edited', 'truncated'], style_lessons: ['active'], approval_rules: ['require_approval'], schedules: ['enabled'],
   guard_classes: ['allow_always'], guard_checks: ['sample'],
 };
+
+/**
+ * Columns written but never read back: `tasks.paused_reason` is a mirror of the task's own active pause, kept only
+ * for a rollback. The pause is read from `pauses` (team.task(), Pauses.overlay); a raw row carries none.
+ */
+const WRITE_ONLY_COLS: Record<string, string[]> = { tasks: ['paused_reason'] };
 
 const snake = (s: string) => s.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
 const camel = (s: string) => s.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
@@ -644,7 +686,9 @@ export class Db {
   private dec<T>(table: string, row: Row | undefined): T | undefined {
     if (!row) return undefined;
     const out: Row = {};
+    const hidden = WRITE_ONLY_COLS[table];
     for (const [k, v] of Object.entries(row)) {
+      if (hidden?.includes(k)) continue;
       let val: unknown = v;
       if (v !== null && JSON_COLS[table]?.includes(k)) { try { val = JSON.parse(v as string); } catch { val = null; } }
       else if (BOOL_COLS[table]?.includes(k)) val = v === null ? null : v === 1;

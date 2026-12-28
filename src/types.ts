@@ -146,7 +146,11 @@ export interface Task {
   merged: boolean;
   /** The goal the task works towards; a subtask without one belongs to its parent's goal. */
   goalId: string | null;
-  /** The owner's pause, with its reason: neither a status nor a blocker. Nobody nudges or starts the task while it is set. */
+  /**
+   * The owner's pause, with its reason: neither a status nor a blocker. Nobody nudges or starts the task while it is set.
+   * Derived from `pauses` (the task's own active pause, else the active pause of its tracker ticket) by team.task() and
+   * team.tasks(); a raw row of `tasks` does not carry it.
+   */
   pausedReason: string | null;
   /** What the executor does on this task: 'review' is a review of somebody else's pull request, with no work of the team's own; null is ordinary work. */
   executorKind: 'review' | null;
@@ -182,7 +186,7 @@ export interface GoalLayout { tracks: { title?: string; items: GoalLayoutItem[] 
 
 /** A task in the widget: computed on read from its status, the merge and the owner's pause. */
 export type WidgetState = 'not_started' | 'in_progress' | 'check' | 'accepted' | 'paused' | 'blocked';
-export interface WidgetTask { kind: 'task'; taskId: string; label: string; title: string; description: string; state: WidgetState; assignee: string | null; paused: string | null; href: string }
+export interface WidgetTask { kind: 'task'; taskId: string; label: string; title: string; description: string; state: WidgetState; assignee: string | null; paused: string | null; pause: { id: string; since: string; reviewOn: string } | null; href: string }
 /** What holds the work, placed right before the task it holds. `owner`: it waits on the owner. */
 export interface WidgetBlocker {
   kind: 'blocker'; type: 'decision' | 'approval' | 'reply' | 'blocked' | 'gap' | 'external';
@@ -328,6 +332,30 @@ export interface TrackerIssue {
   comments: { at: string; author: string; text: string }[]; createdAt: string; updatedAt: string;
   /** Who moved the issue between statuses and when, the oldest first. Absent when the tracker does not keep it. */
   statusHistory?: { at: string; author: string; from: string; to: string }[];
+}
+
+/** Where a pause's review date came from: the owner named it, +7 days, the end of the ticket's sprint, the migration day. */
+export type PauseSource = 'owner' | 'default' | 'sprint' | 'migration';
+/**
+ * The owner's pause of a task or of a tracker ticket of a project, with a review date (server-local `YYYY-MM-DD`).
+ * At most one active pause per target. `pausedBy`: 'owner' | 'agent:<id>' | 'system'.
+ */
+export interface Pause {
+  id: string; projectId: string; taskId: string | null; trackerKey: string | null; reason: string;
+  pausedBy: string; pausedAt: string; reviewOn: string; reviewSource: PauseSource; status: 'active' | 'lifted';
+  liftedAt: string | null; liftedBy: string | null; lastRemindedOn: string | null;
+}
+/** A pause's review date moved: from, to, by whom, when. */
+export interface PauseExtension { id: string; pauseId: string; fromOn: string; toOn: string; extendedBy: string; at: string }
+/** A pause as the console and the tools show it. */
+export interface PauseView {
+  id: string; projectId: string;
+  target: { kind: 'task'; taskId: string; title: string; externalKey: string | null } | { kind: 'ticket'; key: string; taskIds: string[] };
+  reason: string; pausedBy: string; pausedAt: string; reviewOn: string; reviewSource: PauseSource; status: 'active' | 'lifted';
+  liftedAt: string | null; liftedBy: string | null; lastRemindedOn: string | null;
+  /** Active, and its review date has come. */
+  due: boolean;
+  extensions: { fromOn: string; toOn: string; by: string; at: string }[];
 }
 
 /** An assignment an agent gets by the clock: every N minutes, or at a time of day on the given days of the week (1 Monday … 7 Sunday). */

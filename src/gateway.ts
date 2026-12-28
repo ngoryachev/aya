@@ -94,6 +94,11 @@ export interface Tracker {
   requirements?(project: string, type: string): Promise<{ required: string[]; components: string[] }>;
   /** Everything a JQL query finds, closed issues too: what a watcher compares between two looks. More than `max`: an error, not a cut list. */
   search?(jql: string, max?: number): Promise<TrackerHit[]>;
+  /**
+   * When the issue's active sprint ends (ISO timestamp, the earliest if it is in several), or null: no sprint field,
+   * no active sprint. A tracker without sprints has no such method.
+   */
+  activeSprintEnd?(key: string): Promise<string | null>;
 }
 /** An issue as a search shows it to a watcher. */
 export interface TrackerHit { key: string; title: string; status: string; updatedAt: string; comments: number }

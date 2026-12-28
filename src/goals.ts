@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { newId, now } from './db.js';
 import { SYSTEM, TeamError, type Actor, type Team } from './team.js';
 import type { TeamEvent,
-  Agent, Decision, Gap, Goal, GoalCounts, GoalLayout, GoalLayoutItem, GoalStatus, GoalWidget, Message, Package, Persona, Schedule, Task,
+  Agent, Decision, Gap, Goal, GoalCounts, GoalLayout, GoalLayoutItem, GoalStatus, GoalWidget, Message, Package, Pause, Persona, Schedule, Task,
   WidgetAssembly, WidgetBlocker, WidgetItem, WidgetState, WidgetTask,
 } from './types.js';
 
@@ -53,6 +53,8 @@ interface Scope {
   /** Tasks gathered into a package that has not gone to the testers yet. */
   packaged: Set<string>;
   names: Map<string, string>; aliases: Map<string, string>;
+  /** The owner's pause that covers each paused task. */
+  pauses: Map<string, Pause>;
 }
 
 /**
@@ -147,11 +149,13 @@ export class Goals {
   private scope(projectId: string): Scope {
     const { db } = this.team;
     // in the order they were made: tasks made within one millisecond keep it
-    const tasks = new Map(db.all<Task>('tasks', 'project_id = ? ORDER BY rowid', projectId).map((t) => [t.id, t]));
+    // a raw row carries no pause: it is laid over from one read of the project's pauses
+    const pauses = this.team.pauses.activeByTask(projectId);
+    const tasks = new Map(db.all<Task>('tasks', 'project_id = ? ORDER BY rowid', projectId).map((t) => [t.id, this.team.pauses.overlay(t, pauses.get(t.id))]));
     const deps = new Map<string, string[]>();
     for (const r of db.query<{ task_id: string; depends_on: string }>('SELECT d.task_id, d.depends_on FROM task_deps d JOIN tasks t ON t.id = d.task_id LEFT JOIN tasks dt ON dt.id = d.depends_on WHERE t.project_id = ? ORDER BY dt.rowid', projectId)) deps.set(r.task_id, [...deps.get(r.task_id) ?? [], r.depends_on]);
     return {
-      tasks, deps,
+      tasks, deps, pauses,
       decisions: new Map(db.all<Decision>('decisions', 'project_id = ? ORDER BY created_at', projectId).map((d) => [d.id, d])),
       pending: db.all<Message>('messages', "project_id = ? AND status = 'pending_approval' ORDER BY created_at", projectId),
       // a question or a decision package that went out and has had no answer in its thread since
@@ -300,7 +304,7 @@ export class Goals {
     for (const b of this.blockers(s, ids, [...labels.keys()], full)) { const r = refOf(b); if (r && pins.has(r)) continue; before.set(b.holds!, [...before.get(b.holds!) ?? [], b]); }
     const task = (id: string, label: string): WidgetTask => {
       const t = s.tasks.get(id)!;
-      return { kind: 'task', taskId: id, label, title: t.title, description: t.description.length > 600 ? `${t.description.slice(0, 600)}…` : t.description, state: widgetState(t), assignee: t.assigneeId ? s.aliases.get(t.assigneeId) ?? null : null, paused: t.pausedReason, href: `#task/${id}` };
+      return { kind: 'task', taskId: id, label, title: t.title, description: t.description.length > 600 ? `${t.description.slice(0, 600)}…` : t.description, state: widgetState(t), assignee: t.assigneeId ? s.aliases.get(t.assigneeId) ?? null : null, paused: t.pausedReason, pause: (() => { const p = s.pauses.get(id); return p ? { id: p.id, since: p.pausedAt, reviewOn: p.reviewOn } : null; })(), href: `#task/${id}` };
     };
     const tracks = layout.tracks.map((tr) => {
       const items: WidgetItem[] = [];

@@ -14,6 +14,7 @@ import { Changes, type ChangeItem } from '../src/changes.js';
 import { act as tgAct } from '../src/approvals.js';
 import { ProjectBots, type BotApi, type BotUpdate } from '../src/bots.js';
 import type { Agent } from '../src/types.js';
+import { localDay } from '../src/pauses.js';
 
 /** What a case must produce: a kind, and the id and project when they are known in advance. */
 type Want = { kind: ChangeItem['kind']; id?: string | null; projectId?: string | null };
@@ -113,6 +114,11 @@ describe('changed', () => {
     const memChange = team.memory.changes('agent', dasha.id).find((x) => x.kind === 'removed')!;
     const memConflict = team.memory.rules('agent', dasha.id, ['proposed']).find((r) => r.replaces)!;
     const memWant = [{ kind: 'meta' as const, id: 'memory', projectId: P }];
+    // the owner's pauses: one to lift, one to extend (invented)
+    const pzLift = team.createTask({ projectId: P, title: 'Снять паузу' }, OWNER); team.setPause(pzLift.id, 'подождать', OWNER);
+    const pzExtend = team.createTask({ projectId: P, title: 'Продлить паузу' }, OWNER); team.setPause(pzExtend.id, 'подождать', OWNER);
+    const pauseOf = (taskId: string) => team.pauses.forTask(team.task(taskId))!;
+    const later = localDay(new Date(Date.now() + 20 * 86_400_000));
 
     const cases: { route: string; run: () => Promise<{ status: number }>; want: Want[] | 'none'; note?: string }[] = [
       { route: 'POST /api/assignments/:id/pin', run: () => call('POST', `/assignments/${assignment.id}/pin`, { pinned: true }), want: [{ kind: 'assignment', id: null }] },
@@ -171,6 +177,10 @@ describe('changed', () => {
       { route: 'POST /api/schedules', run: () => call('POST', '/schedules', { agentId: pm.id, title: 'Вечер', text: 'итоги дня', at: '19:00' }), want: [{ kind: 'meta', projectId: P }] },
       { route: 'PATCH /api/schedules/:id', run: () => call('PATCH', `/schedules/${schedule.id}`, { enabled: false }), want: [{ kind: 'meta', id: schedule.id, projectId: P }] },
       { route: 'DELETE /api/schedules/:id', run: () => call('DELETE', `/schedules/${schedule.id}`), want: [{ kind: 'meta', id: schedule.id }] },
+      { route: 'POST /api/pauses', run: () => call('POST', '/pauses', { projectId: P, trackerKey: 'demo-5', reason: 'ждём ответа заказчика', reviewOn: later }), want: [{ kind: 'meta', id: 'pauses', projectId: P }] },
+      { route: 'POST /api/pauses/review-at', run: () => call('POST', '/pauses/review-at', { at: '09:30' }), want: [{ kind: 'meta', id: 'pause.review_at' }] },
+      { route: 'POST /api/pauses/:id/lift', run: () => call('POST', `/pauses/${pauseOf(pzLift.id).id}/lift`, {}), want: [{ kind: 'meta', id: 'pauses', projectId: P }, { kind: 'task', id: pzLift.id, projectId: P }] },
+      { route: 'POST /api/pauses/:id/extend', run: () => call('POST', `/pauses/${pauseOf(pzExtend.id).id}/extend`, { reviewOn: later }), want: [{ kind: 'meta', id: 'pauses', projectId: P }, { kind: 'task', id: pzExtend.id, projectId: P }] },
       { route: 'POST /api/sync', run: () => call('POST', '/sync', {}), want: 'none', note: 'nothing at the executor changed' },
       { route: 'PUT /api/memory/settings', run: () => call('PUT', '/memory/settings', { maxUsdDay: 40 }), want: [{ kind: 'meta', id: 'memory.max_usd_day', projectId: null }] },
       { route: 'POST /api/memory/:scope/:id/compress', run: () => { db.quiet(() => db.run("UPDATE agents SET status = 'idle'")); memModel.answers.push((input: PassInput) => ({ output: { ...memNone, topics: [{ slug: 'notes', title: 'Заметки', summary: 's', place: 'body', text: 'Заметки.' }], consumed: input.tail.map((e) => ({ hash: e.hash, to: 'notes' })) } })); return call('POST', `/memory/project/${P}/compress`, {}); }, want: memWant },
@@ -267,6 +277,10 @@ describe('changed', () => {
       { tool: 'memory_search', run: as(pm, 'memory_search', { query: 'общее' }), want: 'none', note: 'the search index is written quietly: nothing the console shows' },
       { tool: 'tracker_list', run: as(pm, 'tracker_list', {}), want: 'none' },
       { tool: 'tracker_get', run: as(pm, 'tracker_get', { key: 'DEMO-1' }), want: 'none' },
+      { tool: 'pause_list', run: as(pm, 'pause_list', {}), want: 'none' },
+      { tool: 'ticket_pause', run: async () => { created.pause = await as(pm, 'ticket_pause', { key: 'DEMO-8', reason: 'владелец сказал подождать' })(); }, want: [{ kind: 'meta', id: 'pauses', projectId: P }] },
+      { tool: 'pause_extend', run: () => as(lead, 'pause_extend', { pause_id: created.pause.id, review_on: localDay(new Date(Date.now() + 10 * 86_400_000)) })(), want: [{ kind: 'meta', id: 'pauses', projectId: P }] },
+      { tool: 'pause_lift', run: () => as(pm, 'pause_lift', { pause_id: created.pause.id })(), want: [{ kind: 'meta', id: 'pauses', projectId: P }] },
       { tool: 'tracker_create', run: as(pm, 'tracker_create', { project: 'DEMO', title: 'Новая задача', description: 'Что сделать' }), want: [{ kind: 'message', projectId: P }], note: 'a new issue waits for the owner like a comment' },
       { tool: 'tracker_update', run: async () => { await as(pm, 'tracker_update', { key: 'DEMO-1', comment: 'взяли в работу' })(); await as(pm, 'tracker_update', { key: 'DEMO-1', attachment: file })(); }, want: [{ kind: 'message', projectId: P }], note: 'an attachment waits for the owner like a comment' },
       { tool: 'review_request', run: as(lead, 'review_request', { pr_url: 'https://github.com/acme/app/pull/9' }), want: [{ kind: 'message', projectId: P }] },

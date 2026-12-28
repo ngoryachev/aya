@@ -1,4 +1,5 @@
-import { CLASS_TITLES, TASK_STATUSES, type Agent, type AgentRun, type Decision, type Message, type Package, type Project, type Role, type Task, type Wakeup } from './types.js';
+import { CLASS_TITLES, TASK_STATUSES, type Agent, type AgentRun, type Decision, type Message, type Package, type Pause, type Project, type Role, type Task, type Wakeup } from './types.js';
+import { localDay } from './pauses.js';
 import { TeamError, type Team } from './team.js';
 import type { SqlValue } from './db.js';
 import { builtinPrompt } from './seed.js';
@@ -166,19 +167,21 @@ export function consoleApi(team: Team, runtime: Runtime) {
   }
 
   // ------------------------------------------------------------------ tasks
-  function taskView(t: Task, goalOf: Map<string, string | null>) { return { ...t, dependsOn: team.deps(t.id), ready: team.isReady(t), goal: goalOf.get(t.id) ?? null }; }
+  /** The pause that covers a task, as its card shows it: its own, or its ticket's. */
+  const pauseOf = (p: Pause | undefined) => (p ? { id: p.id, reason: p.reason, since: p.pausedAt, reviewOn: p.reviewOn, target: p.taskId ? 'task' as const : 'ticket' as const, ...(p.trackerKey ? { key: p.trackerKey } : {}) } : null);
+  function taskView(t: Task, goalOf: Map<string, string | null>, pause: Pause | undefined) { return { ...t, dependsOn: team.deps(t.id), ready: team.isReady(t), goal: goalOf.get(t.id) ?? null, pause: pauseOf(pause) }; }
   function tasks(q?: string | null) {
     const projectId = projectIdOf(q); if (!projectId) return { projectId: null, tasks: [] };
-    const all = team.tasks(projectId); const goalOf = team.goals.goalsOf(all);
+    const all = team.tasks(projectId); const goalOf = team.goals.goalsOf(all); const pauses = team.pauses.activeByTask(projectId);
     // the checkpoints at the tech lead are named on the task's card
     const open = team.exec.checkpoints(projectId).filter((c) => c.status === 'open' || c.status === 'proposed').map((c) => ({ id: c.id, taskId: c.taskId, title: c.title, status: c.status }));
     // the list carries no descriptions: they are long, and the card reads one from /api/tasks/:id when it is opened
-    return { projectId, tasks: all.map((t) => { const { description, ...v } = taskView(t, goalOf); return { ...v, hasDescription: Boolean(description) }; }), checkpoints: open };
+    return { projectId, tasks: all.map((t) => { const { description, ...v } = taskView(t, goalOf, pauses.get(t.id)); return { ...v, hasDescription: Boolean(description) }; }), checkpoints: open };
   }
   function task(id: string) {
     const t = team.task(id); const goalOf = team.goals.goalsOf(team.tasks(t.projectId));
     const checkpoints = team.exec.checkpoints(t.projectId).filter((c) => c.taskId === t.id).map((cp) => (cp.status === 'open' || cp.status === 'proposed' ? cp : { ...cp, payload: null, response: null }));
-    return { ...taskView(t, goalOf), executorUrl: team.exec.pageUrl(t), checkpoints };
+    return { ...taskView(t, goalOf, team.pauses.forTask(t)), executorUrl: team.exec.pageUrl(t), checkpoints };
   }
 
   // ------------------------------------------------------------------ decisions
@@ -370,6 +373,16 @@ export function consoleApi(team: Team, runtime: Runtime) {
     return { projectId, mode: db.setting('guard') === 'table' ? 'table' : 'current', cards: projectId ? team.guardCards.list(projectId, status === 'all' ? 'all' : 'open') : [] };
   }
 
-  return { projectIdOf, assignmentsOf, exportAll, agentsOf, metrics, meta, summary, tasks, task, decisions, decision, messages, message, thread, messageStats, inbox, assignments, assignment, projectMemory, globalMemory, agentMemory, roleText, lessons, autonomy, knowledge, world, packages, agents, guardChecks, guardTable, guardCards };
+  /**
+   * The owner's pauses of a project: active ones (the default), lifted ones, or all; those due for review first. With
+   * the day it is on the server and the time of the daily review.
+   */
+  function pauses(q?: string | null, status?: string | null) {
+    const projectId = projectIdOf(q); const today = localDay();
+    const s = status === 'lifted' || status === 'all' ? status : 'active';
+    return { projectId, today, reviewAt: team.pauseReview.at(), pauses: projectId ? team.pauses.list(projectId, s, today) : [] };
+  }
+
+  return { pauses, projectIdOf, assignmentsOf, exportAll, agentsOf, metrics, meta, summary, tasks, task, decisions, decision, messages, message, thread, messageStats, inbox, assignments, assignment, projectMemory, globalMemory, agentMemory, roleText, lessons, autonomy, knowledge, world, packages, agents, guardChecks, guardTable, guardCards };
 }
 export type ConsoleApi = ReturnType<typeof consoleApi>;

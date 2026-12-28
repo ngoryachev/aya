@@ -20,6 +20,7 @@ import type { DecideCtx, GrantLookup, GuardCall } from './guard/decide.js';
 import type { Hand } from './hand.js';
 import { approvalsAsk, type OwnerAsk } from './approvals.js';
 import { MemoryStore } from './memory/store.js';
+import { PAUSE_FREE_SQL, Pauses, PauseReview } from './pauses.js';
 import { splitJournal } from './memory/journal.js';
 
 export class TeamError extends Error { constructor(message: string, public status = 400) { super(message); } }
@@ -79,6 +80,9 @@ export class Team {
   ownerAsks: Partial<Record<GuardCall['kind'], OwnerAsk>>;
   /** The compressed state of project and agent memory; the journals themselves stay in `memory` of their rows. */
   readonly memory: MemoryStore;
+  /** The owner's pauses of tasks and tracker tickets, and their daily review. */
+  readonly pauses: Pauses;
+  readonly pauseReview: PauseReview;
   readonly auditRate: number;
   readonly random: () => number;
   private listeners = new Set<(e: TeamEvent) => void>();
@@ -88,6 +92,8 @@ export class Team {
     this.db = opts.db;
     this.auditRate = opts.auditRate ?? 0.2;
     this.random = opts.random ?? Math.random;
+    this.pauses = new Pauses(this);
+    this.pauseReview = new PauseReview(this);
     this.decisions = new Decisions(this);
     this.gateway = new Gateway(this);
     this.exec = new ExecutorSync(this, opts.executors ?? {});
@@ -131,7 +137,8 @@ export class Team {
   agent(id: string): Agent { const a = this.db.get<Agent>('agents', id); if (!a) throw new TeamError(`агент ${id} не найден`, 404); return a; }
   role(id: string): Role { const r = this.db.get<Role>('roles', id); if (!r) throw new TeamError(`роль ${id} не найдена`, 404); return r; }
   persona(id: string): Persona { const p = this.db.get<Persona>('personas', id); if (!p) throw new TeamError(`персона ${id} не найдена`, 404); return p; }
-  task(id: string): Task { const t = this.db.get<Task>('tasks', id); if (!t) throw new TeamError(`задача ${id} не найдена`, 404); return t; }
+  /** A task with the owner's pause that covers it (a raw row of `tasks` carries none). */
+  task(id: string): Task { const t = this.db.get<Task>('tasks', id); if (!t) throw new TeamError(`задача ${id} не найдена`, 404); return this.pauses.overlay(t); }
   agents(projectId: string): Agent[] { return this.db.all<Agent>('agents', 'project_id = ? ORDER BY created_at', projectId); }
   personas(): Persona[] { return this.db.all<Persona>('personas', '1=1 ORDER BY is_owner DESC, name'); }
 
@@ -230,7 +237,7 @@ export class Team {
   // ------------------------------------------------------------------ tasks
   deps(taskId: string): string[] { return this.db.query<{ depends_on: string }>('SELECT depends_on FROM task_deps WHERE task_id = ?', taskId).map((r) => r.depends_on); }
   dependents(taskId: string): string[] { return this.db.query<{ task_id: string }>('SELECT task_id FROM task_deps WHERE depends_on = ?', taskId).map((r) => r.task_id); }
-  tasks(projectId: string): Task[] { return this.db.all<Task>('tasks', 'project_id = ? ORDER BY priority DESC, created_at', projectId); }
+  tasks(projectId: string): Task[] { return this.pauses.overlayAll(projectId, this.db.all<Task>('tasks', 'project_id = ? ORDER BY priority DESC, created_at', projectId)); }
   /** The branches of a project where work is merged before people check it. */
   /** The project's branches merged into after the reviewer approved, as written: `repo:branch` or `branch`. */
   reviewedBranches(projectId: string): string[] {
@@ -368,15 +375,13 @@ export class Team {
   }
 
   /**
-   * The owner's pause of a task, with its reason; an empty reason lifts it. Not a status and not a blocker: the task
-   * keeps its status, nobody is reminded of it and it is not handed to the executor until the pause is lifted.
+   * The owner's pause of a task, with its reason; an empty reason lifts every pause that covers the task (its own and
+   * its ticket's). Not a status and not a blocker: the task keeps its status, nobody is reminded of it and it is not
+   * handed to the executor until the pause is lifted. Kept in `pauses` with a review date: the one given, else today + 7
+   * (synchronous: the tracker's sprint is asked for only by Pauses.pauseTask).
    */
-  setPause(taskId: string, reason: string | null, by: Actor): Task {
-    const t = this.task(taskId); const next = reason?.trim() || null;
-    if (next === t.pausedReason) return t;
-    this.db.update('tasks', t.id, { pausedReason: next, updatedAt: now() });
-    this.emit({ type: next ? 'task.paused' : 'task.resumed', projectId: t.projectId, actor: by, taskId: t.id, summary: next ? `«${t.title}» на паузе: ${next.slice(0, 200)}` : `«${t.title}»: пауза снята`, payload: { reason: next } });
-    return this.task(t.id);
+  setPause(taskId: string, reason: string | null, by: Actor, reviewOn?: string | null): Task {
+    return this.pauses.setTask(taskId, reason, by, reviewOn);
   }
 
   setTaskStatus(taskId: string, status: TaskStatus, by: Actor, note?: string): Task {
@@ -494,7 +499,7 @@ export class Team {
    */
   nudgeStalled(idleMs = 10 * 60_000, everyMs = 30 * 60_000, nowMs = Date.now()): Task[] {
     const out: Task[] = [];
-    for (const t of this.db.all<Task>('tasks', "assignee_id IS NOT NULL AND taken_over = 0 AND executor_ref IS NULL AND status = 'open' AND paused_reason IS NULL")) {
+    for (const t of this.db.all<Task>('tasks', `assignee_id IS NOT NULL AND taken_over = 0 AND executor_ref IS NULL AND status = 'open' AND ${PAUSE_FREE_SQL()}`)) {
       if (!this.isReady(t) || this.project(t.projectId).status !== 'active') continue;
       const a = this.db.get<Agent>('agents', t.assigneeId!); if (!a || a.status !== 'idle') continue;
       if (this.db.query<{ n: number }>("SELECT COUNT(*) n FROM wakeups WHERE agent_id = ? AND status IN ('queued','running')", a.id)[0]!.n) continue;

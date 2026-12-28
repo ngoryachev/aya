@@ -323,8 +323,9 @@ describe('storage', () => {
     const before = SCHEMA_STEPS.findIndex((m) => m.includes('CREATE TABLE guard_model_cache'));
     // part 3's class table comes after it: the merged migrations keep their order
     expect(SCHEMA_STEPS.findIndex((m) => m.includes('CREATE TABLE guard_classes'))).toBeGreaterThan(before);
-    // and compressed memory comes last of all
-    expect(SCHEMA_STEPS.findIndex((x) => x.includes('CREATE TABLE memory_sections'))).toBe(SCHEMA_STEPS.length - 1);
+    // then compressed memory, and the owner's pauses last of all
+    expect(SCHEMA_STEPS.findIndex((x) => x.includes('CREATE TABLE memory_sections'))).toBe(SCHEMA_STEPS.length - 2);
+    expect(SCHEMA_STEPS.findIndex((x) => x.includes('CREATE TABLE pauses'))).toBe(SCHEMA_STEPS.length - 1);
     SCHEMA_STEPS.slice(0, before).forEach((m, i) => { raw.exec(m); raw.prepare('INSERT INTO schema_version (v) VALUES (?)').run(i + 1); });
     raw.prepare("INSERT INTO guard_checks (id, at, command, class, mode, agent_id, role, project_id, parser_version, classes_version) VALUES ('gc_old', ?, 'npm test', 'local', 'current', 'a', 'r', 'p', 'v', 1)").run(new Date().toISOString());
     const ddl = (raw.prepare("SELECT sql FROM sqlite_master WHERE name = 'guard_checks'").get() as { sql: string }).sql;
@@ -340,18 +341,19 @@ describe('storage', () => {
     db.close();
   });
 
-  it('adds compressed memory as the last migration to a database of the previous version, keeping the journals', () => {
+  it('adds compressed memory to a database of the previous version, keeping the journals', () => {
     const dir = tmp(); const file = path.join(dir, 'aya.db');
     const raw = new DatabaseSync(file);
     raw.exec('PRAGMA journal_mode = WAL; CREATE TABLE schema_version (v INTEGER NOT NULL)');
     const step = SCHEMA_STEPS.findIndex((m) => m.includes('CREATE TABLE memory_sections'));
-    expect(step).toBe(SCHEMA_STEPS.length - 1);
+    // only the owner's pauses come after it
+    expect(step).toBe(SCHEMA_STEPS.length - 2);
     // the database as the step before it left it, whatever that step is
     SCHEMA_STEPS.slice(0, step).forEach((m, i) => { raw.exec(m); raw.prepare('INSERT INTO schema_version (v) VALUES (?)').run(i + 1); });
     raw.prepare("INSERT INTO projects (id, name, policy, memory, created_at) VALUES ('p1', 'Выдуманный', '{\"denyPatterns\":[],\"maxChars\":4000,\"allowCode\":true}', '- 2026-01-02: запись', ?)").run(new Date().toISOString());
     raw.close();
     const db = new Db(file);
-    expect(db.opened).toMatchObject({ migrated: 1 });
+    expect(db.opened).toMatchObject({ migrated: 2 });
     expect(db.query<{ memory: string }>("SELECT memory FROM projects WHERE id = 'p1'")[0]!.memory).toBe('- 2026-01-02: запись');
     for (const t of ['memory_sections', 'memory_topics', 'memory_rules', 'memory_versions', 'memory_changes', 'memory_fts']) expect(db.query('SELECT name FROM sqlite_master WHERE name = ?', t), t).toHaveLength(1);
     expect(db.columns('memory_sections')).toEqual(['scope', 'owner_id', 'live_version_id', 'rules_reviewed_at', 'compressed_at', 'attempted_at', 'last_full_check_at', 'fails', 'withdrawn']);
@@ -393,10 +395,11 @@ describe('storage', () => {
     const raw = new DatabaseSync(file);
     raw.exec('PRAGMA journal_mode = WAL; CREATE TABLE schema_version (v INTEGER NOT NULL)');
     const before = SCHEMA_STEPS.findIndex((m) => m.includes('ADD COLUMN request_id'));
-    // part 4's cards and grants come right after part 5's hand columns, and compressed memory (A3) last of all
+    // part 4's cards and grants come right after part 5's hand columns, then compressed memory (A3), then the owner's pauses
     expect(SCHEMA_STEPS[before + 1]).toContain('CREATE TABLE guard_cards');
     expect(SCHEMA_STEPS[before + 2]).toContain('CREATE TABLE memory_sections');
-    expect(before).toBe(SCHEMA_STEPS.length - 3);
+    expect(SCHEMA_STEPS[before + 3]).toContain('CREATE TABLE pauses');
+    expect(before).toBe(SCHEMA_STEPS.length - 4);
     SCHEMA_STEPS.slice(0, before).forEach((m, i) => { raw.exec(m); raw.prepare('INSERT INTO schema_version (v) VALUES (?)').run(i + 1); });
     raw.prepare("INSERT INTO guard_checks (id, at, command, class, mode, agent_id, role, project_id, parser_version, classes_version, level) VALUES ('gc_old', ?, 'npm test', 'local', 'current', 'a', 'r', 'p', 'v', 1, 3)").run(new Date().toISOString());
     const ddl = (raw.prepare("SELECT sql FROM sqlite_master WHERE name = 'guard_checks'").get() as { sql: string }).sql;

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { newId, now } from './db.js';
-import { CLASS_TITLES, DECISION_CLASSES, TASK_STATUSES, type Agent, type Message, type Decider, type Decision, type Package, type Task, type WidgetBlocker, type WidgetItem, type WidgetTask } from './types.js';
+import { CLASS_TITLES, DECISION_CLASSES, TASK_STATUSES, type Agent, type Message, type Decider, type Decision, type Package, type PauseView, type Task, type WidgetBlocker, type WidgetItem, type WidgetTask } from './types.js';
 import { TeamError, type Actor, type Team } from './team.js';
 import { layoutSchema } from './goals.js';
 import { readArtifact } from './artifact.js';
@@ -46,9 +46,30 @@ function taskView(team: Team, t: Task) {
     id: t.id, title: t.title, status: t.status, ready: team.isReady(t), assignee: t.assigneeId ? team.agent(t.assigneeId).alias : null, priority: t.priority,
     parent: t.parentId, depends_on: team.deps(t.id), external_key: t.externalKey, executor: t.executorRef ? { ref: t.executorRef, status: t.executorStatus } : null,
     pr_url: t.prUrl, repo: t.repo ?? undefined, base_branch: t.workBase ?? undefined, merged: t.merged || undefined, branch: t.branch ?? undefined, stacked_on: t.baseTaskId ?? undefined, base_moved: t.staleBase || undefined, intake: t.intake, package: t.packageId, taken_over_by_owner: t.takenOver || undefined,
-    goal: team.goals.goalOf(t) ?? undefined, paused: t.pausedReason ?? undefined,
+    goal: team.goals.goalOf(t) ?? undefined, ...pauseFields(team, t),
   };
 }
+
+/** The owner's pause that covers a task, as an agent sees it: the reason, its id and its review date. */
+function pauseFields(team: Team, t: Task) {
+  const p = t.pausedReason ? team.pauses.forTask(t) : undefined;
+  return { paused: t.pausedReason ?? undefined, pause_id: p?.id, pause_review_on: p?.reviewOn };
+}
+
+function pauseView(team: Team, v: PauseView) {
+  return {
+    id: v.id, target: v.target.kind === 'task' ? { task_id: v.target.taskId, title: v.target.title, external_key: v.target.externalKey ?? undefined } : { ticket: v.target.key, task_ids: v.target.taskIds },
+    reason: v.reason, by: team.pauses.byName(v.pausedBy), since: v.pausedAt, review_on: v.reviewOn, due: v.due || undefined, status: v.status,
+  };
+}
+/** A pause the agent may touch: one of its own project. */
+function ownPause(ctx: ToolCtx, id: string) {
+  const p = ctx.team.pauses.get(id);
+  if (p.projectId !== ctx.agent.projectId) throw new TeamError(`пауза ${id} не найдена`, 404);
+  return p;
+}
+const OWNER_WORD = 'Только по слову владельца: сам ничего на паузу не ставь, паузы не снимай и не продлевай.';
+const reviewDay = z.string().describe('Дата пересмотра паузы, ГГГГ-ММ-ДД (не раньше сегодня). Без неё: через 7 дней или к концу активного спринта тикета, что раньше');
 
 function decisionView(team: Team, d: Decision) {
   return {
@@ -95,12 +116,13 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'task_update', description: 'Изменить задачу: статус (open, in_progress, blocked), приоритет, описание. done — только для работы без кода (исследование, проект, переписка: у задачи нет запуска исполнителя, PR и ветки), с заметкой, чем она закончена; задачи с кодом закрывают слияние и приёмка. obsolete — через task_mark_obsolete.',
-    schema: { task_id: z.string(), status: z.enum(['open', 'in_progress', 'blocked', 'done']).optional(), note: z.string().optional().describe('Почему меняется статус'), priority: z.number().int().optional(), description: z.string().optional(), title: z.string().optional(), base_branch: z.string().optional().describe('Ветка, от которой делается работа и в которую она сливается, если это не ветка проекта'), goal_id: z.string().optional().describe('Привязать задачу к цели; пустая строка отвязывает'), paused_reason: z.string().optional().describe('Пауза владельца с причиной; пустая строка снимает. Только по слову владельца: сам задачу на паузу не ставь и паузу не снимай') },
-    handler: (ctx, a) => {
+    schema: { task_id: z.string(), status: z.enum(['open', 'in_progress', 'blocked', 'done']).optional(), note: z.string().optional().describe('Почему меняется статус'), priority: z.number().int().optional(), description: z.string().optional(), title: z.string().optional(), base_branch: z.string().optional().describe('Ветка, от которой делается работа и в которую она сливается, если это не ветка проекта'), goal_id: z.string().optional().describe('Привязать задачу к цели; пустая строка отвязывает'), paused_reason: z.string().optional().describe('Пауза владельца с причиной; пустая строка снимает (и паузу её тикета тоже). Только по слову владельца: сам задачу на паузу не ставь и паузу не снимай'), pause_review_on: reviewDay.optional().describe('Дата пересмотра паузы, ГГГГ-ММ-ДД, не раньше сегодня. С paused_reason: дата этой паузы; одна: переносит пересмотр уже стоящей паузы задачи. Только по слову владельца') },
+    handler: async (ctx, a) => {
       const { team } = ctx; const t = team.task(a.task_id);
       if (t.takenOver) throw new TeamError('задачу забрал владелец, не трогай её');
       if (a.priority !== undefined || a.description !== undefined || a.title !== undefined || a.base_branch !== undefined || a.goal_id !== undefined) team.updateTask(t.id, { priority: a.priority, description: a.description, title: a.title, ...(a.base_branch !== undefined ? { workBase: a.base_branch.trim() || null } : {}), ...(a.goal_id !== undefined ? { goalId: a.goal_id.trim() || null } : {}) }, actorOf(ctx));
-      if (a.paused_reason !== undefined) team.setPause(t.id, a.paused_reason, actorOf(ctx));
+      if (a.paused_reason !== undefined) await team.pauses.pauseTask(t.id, a.paused_reason, actorOf(ctx), a.pause_review_on ?? null);
+      else if (a.pause_review_on?.trim()) team.pauses.extendTask(t.id, a.pause_review_on, actorOf(ctx));
       if (a.status === 'done') {
         // work without code ends with its result, not with a merge: whoever leads it says so, and the feed keeps the word
         if (t.executorRef || t.prUrl || t.branch) throw new TeamError('у задачи есть код (запуск исполнителя, PR или ветка): её закрывают слияние и приёмка');
@@ -111,6 +133,26 @@ export const TOOLS: ToolDef[] = [
       if (a.status) team.setTaskStatus(t.id, a.status, actorOf(ctx), a.note);
       return taskView(team, team.task(t.id));
     },
+  },
+  {
+    name: 'pause_list', description: 'Паузы владельца в проекте, которые сейчас стоят: на задачах и на тикетах трекера. Задачу на паузе (и задачи тикета на паузе) не запускают и о ней не напоминают; due = срок пересмотра настал, решает владелец.',
+    schema: {},
+    handler: ({ team, agent }) => team.pauses.list(agent.projectId, 'active').map((v) => pauseView(team, v)),
+  },
+  {
+    name: 'ticket_pause', description: `Поставить на паузу тикет трекера в проекте: все задачи проекта с этим ключом встают на паузу. ${OWNER_WORD}`,
+    schema: { key: z.string().describe('Ключ тикета, например DEMO-1'), reason: z.string().min(1).describe('Причина паузы, как её сказал владелец'), review_on: reviewDay.optional() },
+    handler: async (ctx, a) => { const r = await ctx.team.pauses.pauseTicket(ctx.agent.projectId, a.key, a.reason, actorOf(ctx), a.review_on ?? null); return pauseView(ctx.team, ctx.team.pauses.view(r.pause)); },
+  },
+  {
+    name: 'pause_lift', description: `Снять паузу владельца (pause_id из pause_list или task_get). ${OWNER_WORD}`,
+    schema: { pause_id: z.string() },
+    handler: (ctx, a) => pauseView(ctx.team, ctx.team.pauses.view(ctx.team.pauses.lift(ownPause(ctx, a.pause_id).id, actorOf(ctx)))),
+  },
+  {
+    name: 'pause_extend', description: `Перенести пересмотр паузы владельца на дату. ${OWNER_WORD}`,
+    schema: { pause_id: z.string(), review_on: z.string().describe('Новая дата пересмотра, ГГГГ-ММ-ДД, не раньше сегодня') },
+    handler: (ctx, a) => pauseView(ctx.team, ctx.team.pauses.view(ctx.team.pauses.extend(ownPause(ctx, a.pause_id).id, a.review_on, actorOf(ctx)))),
   },
   {
     name: 'task_mark_obsolete', description: 'Задача стала ненужной. Ничего не удаляется. Если по задаче уже есть наработки или связь с трекером, это станет решением для владельца.',
@@ -772,11 +814,11 @@ async function outsideCall(team: Team, agent: Agent, a: { server: string; tool: 
   }
 }
 
-const COMMON = ['correspondence', 'artifact_read', 'slack_react', 'decision_withdraw', 'message_withdraw', 'message_settle', 'goal_list', 'goal_widget_get', 'escalate', 'escalation_close', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'watch_set', 'routine_watch', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'outside_call', 'agent_message', 'memory_append', 'memory_read', 'memory_search', 'tracker_get'];
+const COMMON = ['correspondence', 'artifact_read', 'slack_react', 'decision_withdraw', 'message_withdraw', 'message_settle', 'goal_list', 'goal_widget_get', 'escalate', 'escalation_close', 'owner_report', 'report_settle', 'remind_me', 'routine_set', 'watch_set', 'routine_watch', 'routine_list', 'routine_off', 'thread_reply', 'team_roster', 'task_list', 'task_get', 'precedent_search', 'decision_propose', 'decision_get', 'style_guide', 'message_send', 'outside_read', 'outside_call', 'agent_message', 'memory_append', 'memory_read', 'memory_search', 'tracker_get', 'pause_list'];
 /** Tool sets of the built-in roles. A role's `tools` column overrides this when it is not empty. */
 export const ROLE_TOOLS: Record<string, string[]> = {
-  pm: [...COMMON, 'goal_create', 'goal_layout_set', 'person_propose', 'task_create', 'task_update', 'task_mark_obsolete', 'tracker_list', 'tracker_update', 'tracker_create', 'package_create', 'package_mark_sent', 'package_result'],
-  techlead: [...COMMON, 'task_create', 'task_assign', 'task_update', 'checkpoint_get', 'checkpoint_answer', 'decision_decide', 'executor_status', 'executor_review', 'executor_say', 'executor_update', 'pr_land', 'task_land', 'task_accept', 'review_mark', 'review_request'],
+  pm: [...COMMON, 'goal_create', 'goal_layout_set', 'person_propose', 'task_create', 'task_update', 'task_mark_obsolete', 'ticket_pause', 'pause_lift', 'pause_extend', 'tracker_list', 'tracker_update', 'tracker_create', 'package_create', 'package_mark_sent', 'package_result'],
+  techlead: [...COMMON, 'task_create', 'task_assign', 'task_update', 'ticket_pause', 'pause_lift', 'pause_extend', 'checkpoint_get', 'checkpoint_answer', 'decision_decide', 'executor_status', 'executor_review', 'executor_say', 'executor_update', 'pr_land', 'task_land', 'task_accept', 'review_mark', 'review_request'],
   architect: [...COMMON, 'task_create', 'task_update', 'decision_decide'],
   tester: [...COMMON, 'task_update', 'task_accept'],
   developer: [...COMMON, 'task_create', 'task_update', 'task_intake', 'task_submit', 'executor_start', 'executor_review', 'executor_stop', 'executor_rework', 'executor_status', 'executor_say', 'task_close'],

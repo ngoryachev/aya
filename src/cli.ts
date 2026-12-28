@@ -87,6 +87,8 @@ async function main() {
   team.schedules.start();
   // the guard's daily digest for the PMs, at the time the owner set (guard.digest_at)
   team.guardDigest.start();
+  // the daily review of the owner's pauses, plain code: what is due goes to the owner's chat (pause.review_at)
+  team.pauseReview.start();
   // alarms: a sound on the owner's computer at a minute, played by an outside command (AYA_ALARM_COMMAND) that gets
   // {"op":"ring","sound","seconds","title","text"} on stdin; the sounds are files in AYA_SOUNDS_DIR (<home>/sounds)
   const alarmCmd = process.env.AYA_ALARM_COMMAND?.trim();
@@ -111,7 +113,7 @@ async function main() {
     console.log(`[aya] data: ${home}`);
     console.log(`[aya] open: http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${port}/?t=${ensureToken(team)}`);
   });
-  const stop = () => { team.hand?.close(); stopArchive(); team.memory.compressor?.stop(); runtime.stop(); team.exec.stopTicker(); team.schedules.stop(); team.knowledge.stop(); process.exit(0); };
+  const stop = () => { team.hand?.close(); stopArchive(); team.memory.compressor?.stop(); runtime.stop(); team.exec.stopTicker(); team.schedules.stop(); team.pauseReview.stop(); team.knowledge.stop(); process.exit(0); };
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
 }
 

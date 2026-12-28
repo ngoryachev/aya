@@ -92,4 +92,41 @@ describe('the Jira tracker', () => {
     expect(calls.find((c) => c.method === 'POST')!.body).toEqual({ transition: { id: '21' } });
     await expect(tracker.update('APP-4', { status: 'Нет такого' })).rejects.toThrow('Доступны: В работе');
   });
+
+  it('finds the end of an issue\'s active sprint through the sprint field, asked for once', async () => {
+    const fields = { json: [{ id: 'summary', schema: { type: 'string' } }, { id: 'customfield_10020', schema: { type: 'array', custom: 'com.pyxis.greenhopper.jira:gh-sprint' } }] };
+    const { tracker, calls } = fakeJira({
+      'GET /rest/api/3/field': () => fields,
+      'GET /rest/api/3/issue/DEMO-1': () => ({ json: { key: 'DEMO-1', fields: { customfield_10020: [
+        { id: 1, state: 'closed', endDate: '2026-12-01T10:00:00.000Z' },
+        { id: 3, state: 'active', endDate: '2027-01-09T10:00:00.000Z' },
+        { id: 2, state: 'active', endDate: '2027-01-05T10:00:00.000Z' },
+        { id: 4, state: 'future', endDate: '2027-01-02T10:00:00.000Z' },
+      ] } } }),
+      'GET /rest/api/3/issue/DEMO-2': () => ({ json: { key: 'DEMO-2', fields: { customfield_10020: [{ id: 1, state: 'closed', endDate: '2026-12-01T10:00:00.000Z' }] } } }),
+      'GET /rest/api/3/issue/DEMO-3': () => ({ json: { key: 'DEMO-3', fields: { customfield_10020: null } } }),
+    });
+    // the earliest end among the active sprints; closed and future ones do not count
+    expect(await tracker.activeSprintEnd('DEMO-1')).toBe('2027-01-05T10:00:00.000Z');
+    expect(await tracker.activeSprintEnd('DEMO-2')).toBeNull();
+    expect(await tracker.activeSprintEnd('DEMO-3')).toBeNull();
+    expect(await tracker.activeSprintEnd('DEMO-404')).toBeNull();
+    expect(calls.filter((c) => c.path === '/rest/api/3/field')).toHaveLength(1);
+    expect(calls.find((c) => c.path.startsWith('/rest/api/3/issue/DEMO-1'))!.path).toBe('/rest/api/3/issue/DEMO-1?fields=customfield_10020');
+    expect(await tracker.activeSprintEnd('../x')).toBeNull();
+  });
+
+  it('a Jira without a sprint field has no sprint: the issue is not asked for, and an error of the field list is not kept', async () => {
+    let fail = true;
+    const { tracker, calls } = fakeJira({
+      'GET /rest/api/3/field': () => (fail ? { status: 500, json: { errorMessages: ['boom'] } } : { json: [{ id: 'summary', schema: { type: 'string' } }] }),
+      'GET /rest/api/3/issue/DEMO-1': () => ({ json: { key: 'DEMO-1', fields: {} } }),
+    });
+    await expect(tracker.activeSprintEnd('DEMO-1')).rejects.toThrow('500');
+    fail = false;
+    expect(await tracker.activeSprintEnd('DEMO-1')).toBeNull();
+    expect(await tracker.activeSprintEnd('DEMO-1')).toBeNull();
+    expect(calls.filter((c) => c.path === '/rest/api/3/field')).toHaveLength(2);
+    expect(calls.filter((c) => c.path.startsWith('/rest/api/3/issue/'))).toHaveLength(0);
+  });
 });
