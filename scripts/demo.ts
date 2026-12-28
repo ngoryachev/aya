@@ -13,6 +13,7 @@ import { OWNER } from '../src/team.js';
 import { scheduleArchive } from '../src/archive.js';
 import { checkRow } from '../src/guard/hook.js';
 import { callHash } from '../src/guard/decide.js';
+import { addDays, localDay } from '../src/pauses.js';
 
 const c = makeTeam();
 const port = Number(process.argv[2] ?? 7460);
@@ -118,6 +119,10 @@ async function seedGoal(projectId: string) {
   team.setTaskStatus(receipts.id, 'blocked', asDasha, 'банк ещё не выдал тестовую кассу ОФД');
   team.reportGap(dima!.id, { taskId: monitor.id, what: 'Настроить алерты на ошибки оплаты', needed: 'доступ к проекту в Sentry и токен API' });
   team.setPause(mail.id, 'ждём выбора провайдера рассылок', OWNER);
+  // its review day came yesterday: it is in the list "на пересмотр"; a ticket of the tracker is paused too, with news since
+  team.db.update('pauses', team.pauses.forTask(team.task(mail.id))!.id, { reviewOn: addDays(localDay(), -1) });
+  team.pauses.setTicket(projectId, 'DEMO-7', 'ждём решения заказчика по объёму первой версии', OWNER);
+  await team.gateway.tracker.update('DEMO-7', { comment: 'Заказчик вернётся с ответом после праздников.', author: 'Анна Соколова' });
   // the PM's layout: tracks with short labels, 👥 somebody else's work before what it holds, the assembly before the goal
   const t = (x: { id: string }, label: string) => ({ kind: 'task' as const, taskId: x.id, label });
   team.goals.setLayout(goal.id, {

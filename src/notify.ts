@@ -4,7 +4,7 @@ import path from 'node:path';
 import YAML from 'yaml';
 import type { TeamEvent } from './types.js';
 import type { Team } from './team.js';
-import { approvalCard, chooseCard, classifyCard, guardCard, type Button } from './approvals.js';
+import { approvalCard, chooseCard, classifyCard, guardCard, pauseButtons, type Button } from './approvals.js';
 import { consoleLink } from './login-pass.js';
 
 /** Where the owner is told that something needs them; buttons go under the message where the chat has them. */
@@ -92,6 +92,18 @@ export class OwnerNotifier {
       let card = null;
       try { card = approvalCard(this.team, e, this.publicUrl); } catch { /* a notification must never break the change */ }
       if (card) { void this.sendWhole(card.text, card.buttons); return; }
+    }
+    if (e.type === 'pause.review_due') {
+      // the daily review of the owner's pauses: one message of a project, whole, with a button row per item where the
+      // bot reads presses; any other date is set in the console
+      const p = e.payload as { text?: unknown; day?: unknown };
+      const text = typeof p.text === 'string' ? p.text : e.summary;
+      let buttons: Button[][] = [];
+      if (this.opts.actions && e.projectId) { try { buttons = pauseButtons(this.team, e.projectId, typeof p.day === 'string' ? p.day : undefined); } catch { /* a notification must never break the change */ } }
+      let link = '';
+      try { link = `\nСнять или продлить до любой даты: ${consoleLink(this.team, this.publicUrl, 'tasks', e.projectId)}`; } catch { /* no link */ }
+      void this.sendWhole(`${text}${link}`, buttons.length ? buttons : undefined);
+      return;
     }
     if (e.type === 'guard.card_opened') {
       const p = e.payload as { cardId?: unknown; reused?: unknown };

@@ -1,10 +1,11 @@
-import { TeamError, type Team } from './team.js';
+import { OWNER, TeamError, type Team } from './team.js';
 import type { Decider, Message, TeamEvent } from './types.js';
 import { consoleLink } from './login-pass.js';
 import { attachmentLabel } from './gateway.js';
 import type { DecideCtx } from './guard/decide.js';
 import type { CardAction } from './guard/cards.js';
 import { grantKindsFor } from './guard/grants.js';
+import { addDays, listedToday, localDay, MAX_BUTTON_ITEMS } from './pauses.js';
 
 /**
  * How the guard asks the owner about an action at level 1 (the single decision point's `ask_owner`). Today: a gateway
@@ -38,6 +39,9 @@ const CLASSIFY = /^d([=os]):(d_[a-z0-9]+)$/;
 const CHOOSE = /^d([ck]):(d_[a-z0-9]+):([A-Za-z0-9_-]{1,12})$/;
 /** A press on a guard card: once (o), for this task (t), reject (r), allow always asked (a) and confirmed (A), explain (e). */
 const GUARD = /^g([otraAe]):(gk_[a-z0-9]+)$/;
+/** A press on a pause of the review message: lift it (pl), or extend its review by N days from today (px). */
+const PAUSE_LIFT = /^pl:(ps_[a-z0-9]+)$/;
+const PAUSE_EXTEND = /^px:(ps_[a-z0-9]+):(\d{1,3})$/;
 /** What of an option's label fits a button. */
 const LABEL = 48;
 /** What of a draft fits a card: a Telegram message is at most 4096 characters. */
@@ -156,10 +160,44 @@ async function classifyPress(team: Team, how: '=' | 'o' | 's', id: string, chose
  * What a press did: a short note for the owner and a line that settles the card, or null when the card stays open.
  * `card`: a message to send instead of the note (a confirmation to press, the model's opinion).
  */
-export interface Outcome { note: string; line: string | null; card?: Card }
+export interface Outcome { note: string; line: string | null; card?: Card; buttons?: Button[][] }
+
+/**
+ * The buttons of a project's review message of pauses: a row per item still due, numbered as in the message (the
+ * pauses it listed today keep their number after an answer). At most MAX_BUTTON_ITEMS items; the rest in the console.
+ */
+export function pauseButtons(team: Team, projectId: string, today = localDay()): Button[][] {
+  return listedToday(team, projectId, today).slice(0, MAX_BUTTON_ITEMS).flatMap((p, i) => {
+    if (p.status !== 'active' || p.reviewOn > today) return [];
+    const n = i + 1;
+    return [[{ text: `▶ Снять №${n}`, data: `pl:${p.id}` }, { text: `+7 дн. №${n}`, data: `px:${p.id}:7` }, { text: `+30 дн. №${n}`, data: `px:${p.id}:30` }]];
+  });
+}
+
+async function pausePress(team: Team, id: string, days: number | null): Promise<Outcome> {
+  const p = team.pauses.get(id);
+  const what = p.taskId ? `«${team.db.get<{ title: string }>('tasks', p.taskId)?.title ?? p.taskId}»` : `тикет ${p.trackerKey}`;
+  const today = localDay();
+  if (days === null) {
+    team.pauses.lift(p.id, OWNER);
+    team.tellPm(p.projectId, 'owner_change', { what: `${p.taskId ? `задачу ${p.taskId}` : `тикет ${p.trackerKey}`}: пауза снята` }, `pause:${p.id}`);
+    return { note: 'Пауза снята', line: `▶ Пауза снята: ${what}`, buttons: pauseButtons(team, p.projectId, today) };
+  }
+  if (days < 1 || days > 365) return { note: 'Не понял кнопку', line: null };
+  const after = team.pauses.extend(p.id, addDays(today, days), OWNER);
+  return { note: `Пересмотр ${after.reviewOn}`, line: `⏩ ${what}: пауза продлена, пересмотр ${after.reviewOn}`, buttons: pauseButtons(team, p.projectId, today) };
+}
 
 /** Carries out a press on a card, or a rejection the owner wrote in reply to one. Never throws. */
 export async function act(team: Team, data: string, reason?: string): Promise<Outcome> {
+  const pl = PAUSE_LIFT.exec(data); const px = PAUSE_EXTEND.exec(data);
+  if (pl || px) {
+    try { return await pausePress(team, (pl ?? px)![1]!, px ? Number(px[2]) : null); } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (e instanceof TeamError && (e.status === 409 || e.status === 404)) return { note: msg, line: `Уже не ждёт: ${msg}` };
+      return { note: `Не вышло: ${msg}`.slice(0, 190), line: null };
+    }
+  }
   const g = GUARD.exec(data);
   if (g) {
     try { return await guardPress(team, g[1] as GuardKey, g[2]!, reason); } catch (e) {

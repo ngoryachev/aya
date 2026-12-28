@@ -321,6 +321,8 @@ function ProjectPrivacy({ p }) {
 const STATE = { not_started: ['○', 'не начата'], in_progress: ['▶', 'в работе'], check: ['🔎', 'ждёт проверки'], accepted: ['✓', 'принята'], paused: ['⏸', 'на паузе'], blocked: ['⛔', 'заблокирована'] };
 const BLOCKER = { decision: ['🧭', 'решение ждёт тебя'], approval: ['✉️', 'сообщение ждёт одобрения'], reply: ['⏳', 'ждём ответа'], blocked: ['🚧', 'заблокировано'], gap: ['🧰', 'нечем сделать'], external: ['👥', 'чужая работа'] };
 const dueText = (d) => new Date(`${d}T00:00`).toLocaleDateString('ru', { day: 'numeric', month: 'long', year: 'numeric' });
+/** The day of a moment, as the owner reads it. */
+const dayText = (iso) => (iso ? new Date(iso).toLocaleDateString('ru', { day: 'numeric', month: 'long' }) : '');
 
 function GoalCard({ g }) {
   const c = g.counts || { accepted: 0, total: 0, blockers: 0, owner: 0 };
@@ -375,7 +377,7 @@ function GoalPage({ arg }) {
 function TaskLine({ t }) {
   const [open, setOpen] = useState(false);
   const [icon, name] = STATE[t.state];
-  const info = [t.title, `${name}${t.assignee ? ` · ${t.assignee}` : ''}`, t.paused ? `Пауза: ${t.paused}` : '', t.description].filter(Boolean).join('\n');
+  const info = [t.title, `${name}${t.assignee ? ` · ${t.assignee}` : ''}`, t.paused ? `Пауза: ${t.paused}${t.pause ? ` (с ${dayText(t.pause.since)}, пересмотр ${dueText(t.pause.reviewOn)})` : ''}` : '', t.description].filter(Boolean).join('\n');
   const line = html`<a class=${`gw-line gw-${t.state}`} href=${t.href} title=${info} onClick=${(e) => { if (!open) { e.preventDefault(); setOpen(true); } }}><span class="gw-icon" title=${name}>${icon}</span><span class="gw-label">${t.label}</span></a>`;
   if (!open) return line;
   return html`<div>${line}<div class="gw-pop small"><div class="pre">${info}</div><div class="row" style="margin-top:4px"><a href=${t.href}>Открыть задачу</a><button class="link" onClick=${() => setOpen(false)}>Скрыть</button></div></div></div>`;
@@ -615,12 +617,54 @@ function Tasks({ summary }) {
   const T = q.data.tasks; const byId = new Map(T.map((t) => [t.id, t]));
   const roots = T.filter((t) => !t.parentId || !byId.has(t.parentId));
   return html`<h1>Задачи</h1>
+    <${Pauses} titleOf=${(id) => byId.get(id)?.title ?? id} />
     ${roots.length ? roots.map((t) => html`<${TaskNode} key=${t.id} t=${t} all=${T} cps=${q.data.checkpoints} goals=${goals} />`) : html`<${Empty}>Задач пока нет.<//>`}
     <details onToggle=${(e) => setOpen(e.currentTarget.open)} data-form=${open ? 'open' : null}><summary>Добавить задачу самому</summary><div class="card">
       <${Field} label="Заголовок"><${TextInput} wide draft=${f.title} placeholder="Заголовок" /><//><${Field} label="Описание"><${TextArea} draft=${f.desc} placeholder="Описание" /><//>
       <div class="row" style="margin-top:10px"><${Act} cls="primary" path="/tasks" body=${() => ({ projectId: P, title: f.title.value, description: f.desc.value })} ok="Задача создана" then=${() => { f.title.reset(''); f.desc.reset(''); }}>Создать<//></div></div></details>
     <${Section} title="Цели" count=${goals.length}>${goals.map((g) => html`<div class="card row" key=${g.id}><a class="grow" href=${`#goal/${g.id}`}>🎯 ${g.title}</a>${g.dueDate ? html`<span class="muted small">срок: ${dueText(g.dueDate)}</span>` : null}<${Chip}>принято ${g.counts?.accepted ?? 0} из ${g.counts?.total ?? 0}<//><${GoalStatus} g=${g} /></div>`)}<${GoalForm} /><//>
     <${Section} title="Пакеты для тестировщиков" count=${packages.data?.packages.length}>${(packages.data?.packages ?? []).length ? packages.data.packages.map((p) => html`<div class="card" key=${p.id}><b>${p.title}</b> <${Chip} cls=${p.status === 'passed' ? 'ok' : p.status === 'failed' ? 'bad' : 'warn'}>${{ open: 'собирается', sent: 'у тестировщиков', passed: 'принят', failed: 'найдены дефекты' }[p.status]}<//><div class="small muted">${p.taskIds.map((id) => byId.get(id)?.title ?? id).join(' · ')}</div>${p.notes ? html`<div class="pre small">${p.notes}</div>` : null}</div>`) : html`<${Empty}>Нет.<//>`}<//>`;
+}
+
+// ------------------------------------------------------------------ the owner's pauses
+const PAUSE_BY = (by) => (by === 'owner' ? 'владелец' : by === 'system' ? 'система' : by.startsWith('agent:') ? (M.agents.find((a) => a.id === by.slice(6))?.alias ?? 'агент') : by);
+const PAUSE_SOURCE = { owner: 'дату назвал ты', default: 'через 7 дней', sprint: 'к концу спринта тикета', migration: 'перенесена со старой паузы' };
+
+/**
+ * The owner's pauses of the project: those due for review first, each with "lift" and "extend to a date"; a ticket of
+ * the tracker can be paused here too. On the review day the same list comes to the chat, without any agent.
+ */
+function Pauses({ titleOf }) {
+  const q = useQuery(pq('/pauses'), { kinds: ['meta', 'task'], match: (it) => inProject(P)(it) && (it.kind === 'task' || it.id === 'pauses' || it.id === 'pause.review_at'), throttle: 500 });
+  const f = { key: useDraft(''), reason: useDraft(''), on: useDraft('') }; const [open, setOpen] = useState(false);
+  if (!q.data) return null;
+  const list = q.data.pauses; const due = list.filter((x) => x.due).length;
+  return html`<${Section} title=${due ? `Паузы · на пересмотр ${due}` : 'Паузы'} count=${list.length}>
+    ${list.length ? html`<${Cards} items=${list} render=${(x) => html`<${PauseCard} x=${x} today=${q.data.today} titleOf=${titleOf} />`} />` : html`<${Empty}>Пауз нет.<//>`}
+    <details onToggle=${(e) => setOpen(e.currentTarget.open)} data-form=${open ? 'open' : null}><summary>Тикет трекера на паузу</summary><div class="card">
+      <div class="small muted">Все задачи проекта с этим ключом встают на паузу: их не запускают и о них не напоминают. Без даты пересмотр через 7 дней или к концу активного спринта тикета, что раньше.</div>
+      <div class="row" style="margin-top:6px"><${TextInput} draft=${f.key} placeholder="Ключ, например DEMO-1" /><input type="date" min=${q.data.today} value=${f.on.value} onInput=${(e) => f.on.set(e.currentTarget.value)} title="Дата пересмотра (необязательно)" /></div>
+      <${Field} label="Причина"><${TextInput} wide draft=${f.reason} placeholder="Почему ждём" /><//>
+      <div class="row" style="margin-top:10px"><${Act} cls="primary" path="/pauses" body=${() => (f.key.value.trim() && f.reason.value.trim() ? { projectId: P, trackerKey: f.key.value.trim(), reason: f.reason.value.trim(), reviewOn: f.on.value || null } : false)} ok="Тикет на паузе" then=${() => { f.key.reset(''); f.reason.reset(''); f.on.reset(''); }}>Поставить на паузу<//></div></div></details>
+    <${PauseReviewAt} at=${q.data.reviewAt} />
+  <//>`;
+}
+function PauseCard({ x, today, titleOf }) {
+  const [on, setOn] = useState('');
+  const target = x.target.kind === 'task' ? html`<a href=${`#task/${x.target.taskId}`}>«${x.target.title}»</a>${x.target.externalKey ? html` <${Chip} cls="acc">${x.target.externalKey}<//>` : null}`
+    : html`<span>Тикет <b>${x.target.key}</b></span>${x.target.taskIds.length ? html` <span class="small muted">задачи: ${x.target.taskIds.map(titleOf).join(', ')}</span>` : null}`;
+  return html`<div class="row top"><div class="grow">${x.due ? html`<${Chip} cls="bad">на пересмотр<//> ` : null}⏸ ${target}
+      <div class="small" style="margin-top:4px">Причина: ${x.reason}</div>
+      <div class="small muted">На паузе с ${dayText(x.pausedAt)} (${PAUSE_BY(x.pausedBy)}) · пересмотр ${dueText(x.reviewOn)} (${PAUSE_SOURCE[x.reviewSource] ?? x.reviewSource})${x.extensions.length ? ` · продлевалась: ${x.extensions.length}` : ''}</div></div>
+    <${Act} path=${`/pauses/${x.id}/lift`} body=${{}} ok="Пауза снята" confirm=${x.target.kind === 'ticket' ? `Снять паузу с тикета ${x.target.key}? Его задачи снова можно запускать.` : undefined}>Снять<//>
+    <input type="date" min=${today} value=${on} onInput=${(e) => setOn(e.currentTarget.value)} title="Новая дата пересмотра" />
+    <${Act} path=${`/pauses/${x.id}/extend`} body=${() => (on ? { reviewOn: on } : false)} ok="Пауза продлена" then=${() => setOn('')} disabled=${!on}>Продлить до<//></div>`;
+}
+/** When the owner gets the list of pauses due for review. */
+function PauseReviewAt({ at }) {
+  const t = useDraft(at ?? '10:00');
+  return html`<div class="row small" style="margin-top:6px">Список пауз на пересмотр приходит в твой чат каждый день в <input type="time" value=${t.value} onInput=${(e) => t.set(e.currentTarget.value)} data-dirty=${t.dirty ? '1' : null} />
+    <${Act} path="/pauses/review-at" body=${() => (/^\d\d:\d\d$/.test(t.value) ? { at: t.value } : false)} ok="Время сохранено">Сохранить<//><span class="muted">по времени сервера</span></div>`;
 }
 
 function TaskNode({ t, all, cps, goals }) {
@@ -641,12 +685,12 @@ function TaskCard({ t, all, cps, goals }) {
   const setStatus = (v) => { const note = v === 'obsolete' ? window.prompt('Почему задача неактуальна?') : undefined; if (v === 'obsolete' && !note) return; act('PATCH', `/tasks/${t.id}`, { status: v, note: note || undefined }).catch(() => {}); };
   return html`<div class="row top"><div class="grow"><b>${t.title}</b> <${Chip} cls=${STATUS_CHIP[t.status] || ''}>${STATUS_RU[t.status]}<//>
       ${t.status === 'open' && !t.ready ? html` <${Chip}>ждёт зависимости<//>` : null}${t.externalKey ? html` <${Chip} cls="acc">${t.externalKey}<//>` : null}${t.takenOver ? html` <${Chip} cls="warn">забрал владелец<//>` : null}${t.staleBase ? html` <${Chip} cls="bad">базовая ветка изменилась<//>` : null}${t.merged ? html` <${Chip} cls="ok">слита<//>` : null}
-      ${t.pausedReason ? html` <${Chip} cls="warn">⏸ пауза: ${t.pausedReason}<//>` : null}${t.goal && goalOf(t.goal) ? html` <a class="chip acc" style="text-decoration:none" href=${`#goal/${t.goal}`}>🎯 ${goalOf(t.goal).title}</a>` : null}</div>
+      ${t.pausedReason ? html` <${Chip} cls="warn" title=${t.pause ? `${t.pause.target === 'ticket' ? `Пауза тикета ${t.pause.key ?? ''}. ` : ''}На паузе с ${dayText(t.pause.since)}, пересмотр ${dueText(t.pause.reviewOn)}` : null}>⏸ пауза${t.pause?.target === 'ticket' ? ` тикета ${t.pause.key ?? ''}` : ''}: ${t.pausedReason}${t.pause ? ` · с ${dayText(t.pause.since)} · пересмотр ${dueText(t.pause.reviewOn)}` : ''}<//>` : null}${t.goal && goalOf(t.goal) ? html` <a class="chip acc" style="text-decoration:none" href=${`#goal/${t.goal}`}>🎯 ${goalOf(t.goal).title}</a>` : null}</div>
     <select value=${t.status} onChange=${(e) => setStatus(e.currentTarget.value)}>${Object.entries(STATUS_RU).map(([k, v]) => html`<option key=${k} value=${k}>${v}</option>`)}</select>
     <select value=${t.assigneeId ?? ''} onChange=${(e) => e.currentTarget.value && act('PATCH', `/tasks/${t.id}`, { assigneeId: e.currentTarget.value }).catch(() => {})}><option value="">${t.takenOver ? 'у владельца' : 'не назначена'}</option>${M.agents.map((a) => html`<option key=${a.id} value=${a.id}>${a.alias}</option>`)}</select>
     ${usable.length ? html`<select title="Цель, к которой ведёт задача" value=${t.goalId ?? ''} onChange=${(e) => act('PATCH', `/tasks/${t.id}`, { goalId: e.currentTarget.value || null }).then(() => toast('Изменено'), () => {})}><option value="">${inherited ? `цель родителя: ${inherited.title}` : 'без цели'}</option>${usable.map((g) => html`<option key=${g.id} value=${g.id}>🎯 ${g.title}</option>`)}</select>` : null}
     ${t.pausedReason ? html`<${Act} method="PATCH" path=${`/tasks/${t.id}`} body=${{ pausedReason: null }} ok="Пауза снята">Снять паузу<//>`
-      : html`<${Act} method="PATCH" path=${`/tasks/${t.id}`} title="Твоя пауза: задачу не запускают и о ней не напоминают, пока ты её не снимешь" body=${() => { const r = window.prompt('Причина паузы (агенты её увидят)'); return r && r.trim() ? { pausedReason: r.trim() } : false; }} ok="Задача на паузе">Пауза<//>`}
+      : html`<${Act} method="PATCH" path=${`/tasks/${t.id}`} title="Твоя пауза: задачу не запускают и о ней не напоминают, пока ты её не снимешь" body=${() => { const r = window.prompt('Причина паузы (агенты её увидят)'); if (!r || !r.trim()) return false; const d = window.prompt('Дата пересмотра, ГГГГ-ММ-ДД (пусто: через 7 дней или к концу спринта тикета)', ''); if (d === null) return false; return { pausedReason: r.trim(), ...(d.trim() ? { pauseReviewOn: d.trim() } : {}) }; }} ok="Задача на паузе">Пауза<//>`}
     ${(t.executorRef || t.prUrl) && !t.merged && (t.status === 'verify' || t.status === 'done') ? html`<${Act} path=${`/tasks/${t.id}/land`} body=${{}} ok="Слито">Слить<//>` : null}
     ${!t.takenOver ? html`<${Act} method="PATCH" path=${`/tasks/${t.id}`} body=${{ takeOver: true }} ok="Задача у тебя">Забрать себе<//>` : null}</div>
     ${t.hasDescription ? html`<${TaskDescription} id=${t.id} />` : null}

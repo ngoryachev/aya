@@ -19,7 +19,7 @@ const MEMORY_TABLES = new Set(['memory_sections', 'memory_topics', 'memory_rules
 /** The settings of memory compression. */
 const MEMORY_SETTINGS = Object.values(MEMORY_KEYS);
 /** Settings the owner sees, and what they are to the console. Bot offsets, cursors and the token are nobody's business. */
-const SETTINGS: Record<string, ChangeItem['kind'] | undefined> = { memory: 'meta', 'assignments.pinned': 'assignment', 'learn.last_run': 'meta', 'learn.last_result': 'meta',
+const SETTINGS: Record<string, ChangeItem['kind'] | undefined> = { memory: 'meta', 'pause.review_at': 'meta', 'assignments.pinned': 'assignment', 'learn.last_run': 'meta', 'learn.last_result': 'meta',
   ...Object.fromEntries(MEMORY_SETTINGS.map((k) => [k, 'meta' as const])) };
 
 /**
@@ -67,6 +67,16 @@ export function changeItems(team: Team, w: WriteInfo): ChangeItem[] {
     // the cards of stopped commands and the grants on them: one read of the console, `guard-cards` (not META_TABLES:
     // their id is fixed and their project is read from the row)
     case 'guard_cards': case 'guard_grants': return [{ kind: 'meta', id: 'guard-cards', projectId: own(w.table) }];
+    // the owner's pauses: the list of the project (`pauses`), and the tasks a pause covers (its own, or its ticket's)
+    case 'pauses': case 'pause_extensions': {
+      const pauseId = w.table === 'pauses' ? w.id : col('pause_id');
+      const row = pauseId ? db.query<{ project_id: string; task_id: string | null; tracker_key: string | null }>('SELECT project_id, task_id, tracker_key FROM pauses WHERE id = ?', pauseId)[0] : undefined;
+      const projectId = row?.project_id ?? col('project_id');
+      const out: ChangeItem[] = [{ kind: 'meta', id: 'pauses', projectId }];
+      if (row?.task_id) out.push({ kind: 'task', id: row.task_id, projectId });
+      if (row?.tracker_key && projectId) for (const t of db.query<{ id: string }>('SELECT id FROM tasks WHERE project_id = ? AND upper(trim(external_key)) = ?', projectId, row.tracker_key)) out.push({ kind: 'task', id: t.id, projectId });
+      return out;
+    }
     default: {
       if (!META_TABLES.has(w.table)) return [];
       if (MEMORY_TABLES.has(w.table)) {
@@ -125,8 +135,9 @@ export class Changes {
  */
 export const DEPS = {
   meta: ['projects', 'roles', 'personas', 'agents', 'nodes'],
-  summary: ['projects', 'tasks', 'task_deps', 'decisions', 'messages', 'contacts', 'agents', 'agent_runs', 'wakeups', 'checkpoints', 'goals', 'gaps', 'report_settled', 'events:owner', 'events:report', 'person_proposals', 'packages', 'autonomy', 'project_autonomy', 'roles'],
-  tasks: ['tasks', 'task_deps', 'goals', 'checkpoints', 'agents', 'decisions', 'messages'],
+  summary: ['projects', 'tasks', 'task_deps', 'pauses', 'decisions', 'messages', 'contacts', 'agents', 'agent_runs', 'wakeups', 'checkpoints', 'goals', 'gaps', 'report_settled', 'events:owner', 'events:report', 'person_proposals', 'packages', 'autonomy', 'project_autonomy', 'roles'],
+  tasks: ['tasks', 'task_deps', 'goals', 'checkpoints', 'agents', 'decisions', 'messages', 'pauses', 'pause_extensions'],
+  pauses: ['pauses', 'pause_extensions', 'tasks', 'settings:pause.review_at'],
   checkpoints: ['checkpoints'],
   decisions: ['decisions', 'tasks', 'agents', 'autonomy', 'project_autonomy', 'roles'],
   messages: ['messages', 'contacts', 'approval_rules', 'agents', 'read_bodies'],

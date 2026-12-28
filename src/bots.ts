@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process';
 import type { Team } from './team.js';
 import type { Agent, Project } from './types.js';
 import { OwnerNotifier, TelegramTarget, type NotifyTarget } from './notify.js';
-import { act, rejectOf } from './approvals.js';
+import { act, rejectOf, type Button } from './approvals.js';
 
 /** What a bot needs from Telegram; replaced in tests. */
 export interface BotApi {
@@ -15,8 +15,8 @@ export interface BotApi {
   username(token: string): Promise<string | null>;
   /** Tells the chat a press was taken: a short note over the chat. */
   answer(token: string, callbackId: string, text: string): Promise<void>;
-  /** Replaces a message's text and takes its buttons away. */
-  edit(token: string, chatId: string, messageId: number, text: string): Promise<void>;
+  /** Replaces a message's text; its buttons go away, unless new ones are given. */
+  edit(token: string, chatId: string, messageId: number, text: string, buttons?: Button[][]): Promise<void>;
   /** Saves a file the bot got (a voice message) into the folder given; returns its path. */
   download(token: string, fileId: string, dir: string): Promise<string>;
 }
@@ -95,7 +95,7 @@ export const telegramApi: BotApi = {
     return (body.result ?? []).map((u) => (u.callback_query ? parsePress(u.update_id, u.callback_query) : parseMessage(u.update_id, u.message)));
   },
   answer: (token, callbackId, text) => tg(token, 'answerCallbackQuery', { callback_query_id: callbackId, text: text.slice(0, 190) }),
-  edit: (token, chatId, messageId, text) => tg(token, 'editMessageText', { chat_id: chatId, message_id: messageId, text: text.slice(0, 4000), disable_web_page_preview: true }),
+  edit: (token, chatId, messageId, text, buttons) => tg(token, 'editMessageText', { chat_id: chatId, message_id: messageId, text: text.slice(0, 4000), disable_web_page_preview: true, ...(buttons?.length ? { reply_markup: { inline_keyboard: buttons.map((row) => row.map((b) => ({ text: b.text, callback_data: b.data }))) } } : {}) }),
   async download(token, fileId, dir) {
     const r = await fetch(`https://api.telegram.org/bot${token}/getFile?file_id=${encodeURIComponent(fileId)}`, { signal: AbortSignal.timeout(15_000) });
     const b = await r.json() as { result?: { file_path?: string } };
@@ -257,7 +257,8 @@ export async function ownerAction(team: Team, api: BotApi, token: string, chatId
     const { id, data, messageId, text } = u.press;
     await api.answer(token, id, data.includes('+:') ? 'Выполняю…' : 'Принято').catch(() => {});
     const r = await act(team, data);
-    if (r.line) await api.edit(token, chatId, messageId, `${text}\n\n${r.line}`).catch(() => {});
+    // a card of several items (the review of pauses) keeps the buttons of the items still waiting
+    if (r.line) await api.edit(token, chatId, messageId, `${text}\n\n${r.line}`, r.buttons?.length ? r.buttons : undefined).catch(() => {});
     else if (r.card) await target.send(r.card.text, r.card.buttons.length ? r.card.buttons : undefined).catch(() => {});
     else await target.send(r.note).catch(() => {});
     return true;

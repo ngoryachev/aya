@@ -11,6 +11,9 @@ import { TeamError } from './team.js';
  */
 const KEY = /^[A-Z][A-Z0-9]*-\d+$/;
 const MAX_LIST = 100;
+/** The sprint field of Jira Software, found by its type; each call of the sprint lookup waits this long at most. */
+const SPRINT_FIELD = 'com.pyxis.greenhopper.jira:gh-sprint';
+const SPRINT_TIMEOUT_MS = 5_000;
 
 type Fetch = typeof fetch;
 interface Adf { type?: string; text?: string; content?: Adf[]; attrs?: Record<string, unknown> }
@@ -55,8 +58,8 @@ export class JiraTracker implements Tracker {
     return new JiraTracker({ baseUrl, email, token });
   }
 
-  private async call<T>(method: string, pathname: string, body?: unknown, english = false): Promise<T | null> {
-    const r = await this.fetchFn(`${this.base}${pathname}`, { method, headers: { authorization: this.auth, accept: 'application/json', ...(english ? { 'accept-language': 'en', 'x-force-accept-language': 'true' } : {}), ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(30_000) });
+  private async call<T>(method: string, pathname: string, body?: unknown, english = false, timeoutMs = 30_000): Promise<T | null> {
+    const r = await this.fetchFn(`${this.base}${pathname}`, { method, headers: { authorization: this.auth, accept: 'application/json', ...(english ? { 'accept-language': 'en', 'x-force-accept-language': 'true' } : {}), ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(timeoutMs) });
     if (r.status === 404) return null;
     if (!r.ok) throw new TeamError(`Jira ответила ${r.status}: ${(await r.text()).slice(0, 300)}`);
     return r.status === 204 ? ({} as T) : ((await r.json()) as T);
@@ -76,6 +79,31 @@ export class JiraTracker implements Tracker {
     if (!KEY.test(key)) throw new TeamError(`«${key}» не похоже на ключ задачи`);
     const i = await this.call<JiraIssue>('GET', `/rest/api/3/issue/${key}?fields=summary,description,status,project,created,updated,comment&expand=changelog`);
     return i ? this.issue(i) : null;
+  }
+
+  /** The id of the sprint field of this Jira, or null when it has none: asked once per tracker, an error is not kept. */
+  private sprintField: Promise<string | null> | null = null;
+  private sprintFieldId(): Promise<string | null> {
+    if (!this.sprintField) {
+      this.sprintField = this.call<{ id?: string; schema?: { custom?: string } }[]>('GET', '/rest/api/3/field', undefined, false, SPRINT_TIMEOUT_MS)
+        .then((list) => (Array.isArray(list) ? list : []).find((f) => f.schema?.custom === SPRINT_FIELD && typeof f.id === 'string')?.id ?? null);
+      this.sprintField.catch(() => { this.sprintField = null; });
+    }
+    return this.sprintField;
+  }
+
+  /** When the issue's active sprint ends (the earliest `endDate` if it is in several active ones), or null. */
+  async activeSprintEnd(key: string): Promise<string | null> {
+    if (!KEY.test(key)) return null;
+    const field = await this.sprintFieldId();
+    if (!field) return null;
+    const i = await this.call<{ fields?: Record<string, unknown> }>('GET', `/rest/api/3/issue/${key}?fields=${encodeURIComponent(field)}`, undefined, false, SPRINT_TIMEOUT_MS);
+    const sprints = i?.fields?.[field];
+    if (!Array.isArray(sprints)) return null;
+    const ends = sprints
+      .filter((s): s is { state: string; endDate: string } => !!s && typeof s === 'object' && String((s as { state?: unknown }).state ?? '').toLowerCase() === 'active' && typeof (s as { endDate?: unknown }).endDate === 'string' && !Number.isNaN(Date.parse((s as { endDate: string }).endDate)))
+      .map((s) => s.endDate).sort((a, b) => Date.parse(a) - Date.parse(b));
+    return ends[0] ?? null;
   }
 
   /**
