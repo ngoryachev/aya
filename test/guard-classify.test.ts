@@ -115,6 +115,27 @@ describe('classifier: more cases', () => {
     expect(await cls('echo x 2>&1 >/dev/null')).toBe('local');
   });
 
+  it('a write into a fresh mktemp file or directory of the same sequence stays in the temporary directory', async () => {
+    expect(await cls('set -e; d=$(mktemp -d); gh pr view 21 --json body --jq .body > $d/old.md')).toBe('repo.read');
+    expect(await cls('d=$(mktemp -d) && echo x > "$d/a b" && echo y >> ${d}/c.txt')).toBe('local');
+    expect(await cls('f=$(mktemp) ; echo x > "$f"')).toBe('local');
+    expect(await cls('f=$(mktemp -t pr.XXXX); echo x > $f')).toBe('local');
+    // not a fresh temporary path, so as before
+    for (const cmd of [
+      'echo x > $d/old.md',                                     // never set here
+      'd=$(mktemp -d); d=/opt; echo x > $d/old.md',             // set again
+      'd=$(mktemp pr.XXXX); echo x > $d',                       // a template without -t is made where the command runs
+      'd=$(mktemp -p /opt/demo); echo x > $d',                  // -p puts it anywhere
+      'TMPDIR=/opt/demo; d=$(mktemp -d); echo x > $d/a',         // TMPDIR moved
+      'd=$(mktemp -d); echo x > $d/../../opt/demo/a',           // climbs out
+      'd=$(mktemp -d); echo x > $d/*',                          // a glob
+      'if true; then d=$(mktemp -d); fi; echo x > $d/a',        // made only in a branch
+      'd=$(mktemp -d) | cat; echo x > $d/a',                    // a pipe side runs in a subshell
+      'd=$(mktemp -d); echo x > ${d:-/opt}/a',                  // not a plain expansion
+    ]) expect(await cls(cmd), cmd).not.toBe('local');
+    expect(await cls('d=$(mktemp -d); rm -rf $d/x')).toBe('unknown');   // only writes count, not deletes
+  });
+
   it('temporary directories come from the aya process, not from the command', async () => {
     expect(await cls('TMPDIR=/opt/demo rm -rf /opt/demo/x')).toBe('local.irreversible');
     expect(await cls(`rm -rf ${path.join(os.tmpdir(), 'aya-guard-test')}`)).toBe('local');

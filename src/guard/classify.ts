@@ -84,7 +84,7 @@ export function unknownVerdict(command: string, why: string): Verdict {
 export async function classify(command: string, env: GuardEnv): Promise<Verdict> {
   try {
     const parts: Part[] = [];
-    const c: Ctx = { env, src: Buffer.from(command), depth: 0, remote: null, bulk: false, appended: false, parts, dir: { cur: path.resolve(env.cwd) } };
+    const c: Ctx = { env, src: Buffer.from(command), depth: 0, remote: null, bulk: false, appended: false, parts, dir: { cur: path.resolve(env.cwd) }, temps: { names: new Set(), moved: false } };
     if (!(await parseInto(command, c))) return unknownVerdict(command, parts[0]?.why ?? 'parse error');
     if (!parts.length) return { class: 'local', parts: [], why: null };
     const cls = strictest(parts.map((p) => p.class), env.compare);
@@ -109,9 +109,14 @@ interface Ctx {
   parts: Part[];
   /** The directory the statements run in, as far as it is known; shared along a sequence, copied into a subshell. */
   dir: { cur: string | null };
+  /**
+   * Variables set to a fresh `$(mktemp)` or `$(mktemp -d)` along the sequence: a write into them stays in the temporary
+   * directory. `moved`: TMPDIR was set, so mktemp may create anywhere after it.
+   */
+  temps: { names: Set<string>; moved: boolean };
 }
 
-const fork = (c: Ctx): Ctx => ({ ...c, dir: { cur: c.dir.cur } });
+const fork = (c: Ctx): Ctx => ({ ...c, dir: { cur: c.dir.cur }, temps: { names: new Set(c.temps.names), moved: c.temps.moved } });
 const textOf = (c: Ctx, n: { start: number; end: number }) => c.src.subarray(n.start, n.end).toString('utf8');
 
 /** Parses a text and walks it; false when it does not parse (an unknown part says why). */
@@ -129,18 +134,20 @@ async function walkStmt(s: Stmt | null, c: Ctx) {
   const cmd = s.cmd;
   if (cmd) {
     switch (cmd.type) {
-      case 'CallExpr': await call(cmd, c); await visit(cmd.assigns, c); await visit(cmd.args, c); break;
+      case 'CallExpr': await call(cmd, c); await visit(cmd.assigns, c); await visit(cmd.args, c); if (!cmd.args.length) noteTemps(cmd.assigns, c); break;
       // each side of a pipe runs in a subshell; `;`, `&&` and `||` run in this one
       case 'BinaryCmd': if (cmd.op === 13 || cmd.op === 14) { await walkStmt(cmd.x, fork(c)); await walkStmt(cmd.y, fork(c)); } else { await walkStmt(cmd.x, c); await walkStmt(cmd.y, c); } break;
       case 'Subshell': await walkStmts(cmd.stmts, fork(c)); break;
       case 'Block': await walkStmts(cmd.stmts, c); break;
       case 'FuncDecl': await walkStmt(cmd.body, fork(c)); break;
-      case 'DeclClause': decl(cmd, c); await visit(cmd.args, c); await visit(cmd.assigns, c); break;
+      case 'DeclClause': decl(cmd, c); await visit(cmd.args, c); await visit(cmd.assigns, c); noteTemps([...cmd.args, ...cmd.assigns] as Assign[], c); break;
       default: {
-        // if, while, for, case and the rest: a directory changed in a branch or a loop is not known after it
-        const before = c.dir.cur;
+        // if, while, for, case and the rest: a directory changed in a branch or a loop is not known after it, nor is a
+        // temporary directory made only there
+        const before = c.dir.cur; const temps = new Set(c.temps.names);
         await visit(cmd, c);
         if (c.dir.cur !== before) c.dir.cur = null;
+        for (const n of [...c.temps.names]) if (!temps.has(n)) c.temps.names.delete(n);
       }
     }
   }
@@ -185,9 +192,66 @@ async function redirect(r: Redirect, c: Ctx) {
   const text = textOf(c, r);
   if (a.lit !== null && DEV_OK.test(a.lit)) return;
   if (c.remote) { push(c, text, ax('write', 'local', a.lit === null ? null : 'irreversible'), 'a redirect writes a file on the remote host'); return; }
+  if (inTemp(r.word, c)) return;
   const rev = pathRev(a, c);
   if (rev === 'reversible') return;
   push(c, text, ax('write', 'local', rev), rev === null ? 'the redirect target is computed' : `a redirect writes outside the working copy: ${pathText(a)}`);
+}
+
+// ------------------------------------------------------------------ temporary directories
+const MKTEMP_OPTS = new Set(['-d', '--directory', '-q', '--quiet']);
+const MKTEMP_TMPDIR = new Set(['-t', '--tmpdir']);
+
+/** `name=$(mktemp …)` makes `name` a temporary path; any other value, or a TMPDIR of its own, undoes it. */
+function noteTemps(assigns: Assign[], c: Ctx) {
+  for (const a of assigns) {
+    const name = a?.name?.value; if (!name) continue;
+    if (name === 'TMPDIR') { c.temps.moved = true; c.temps.names.clear(); continue; }
+    if (!a.append && !a.index && !c.temps.moved && a.value && freshTemp(a.value)) c.temps.names.add(name);
+    else c.temps.names.delete(name);
+  }
+}
+
+/**
+ * `$(mktemp)`, `$(mktemp -d)`, `$(mktemp -t name.XXXX)`: a new file or directory in the temporary directory. A template
+ * without -t or --tmpdir is made where the command runs, and `-p DIR` anywhere: those are not counted.
+ */
+function freshTemp(w: Word): boolean {
+  if (w.parts.length !== 1) return false;
+  const sub = w.parts[0]!;
+  if (sub.type !== 'CmdSubst' || sub.stmts.length !== 1) return false;
+  const st = sub.stmts[0]!; const cmd = st.cmd;
+  if (!cmd || cmd.type !== 'CallExpr' || cmd.assigns.length || st.redirs.length || st.negated || st.background) return false;
+  const args = cmd.args.map(argOf);
+  if (args.some((a) => a.lit === null) || progName(args[0]!.lit!) !== 'mktemp') return false;
+  let tmpdir = false; let template: string | null = null;
+  for (const a of args.slice(1)) {
+    const v = a.lit!;
+    if (MKTEMP_OPTS.has(v)) continue;
+    if (MKTEMP_TMPDIR.has(v)) { tmpdir = true; continue; }
+    if (v.startsWith('-') || template !== null) return false;
+    template = v;
+  }
+  return template === null || (tmpdir && !template.includes('/'));
+}
+
+/**
+ * A path in a temporary directory made along this sequence: `$d`, `$d/name` or `"${d}/a b"`, with no `..`, glob or
+ * brace in the rest.
+ */
+function inTemp(w: Word, c: Ctx): boolean {
+  const parts: WordPart[] = [];
+  for (const p of w.parts) { if (p.type === 'DblQuoted') { if (p.dollar) return false; parts.push(...p.parts); } else parts.push(p); }
+  const head = parts[0];
+  if (!head || head.type !== 'ParamExp') return false;
+  const plain = !head.excl && !head.length && !head.width && !head.isSet && !head.index && !head.slice && !head.repl && !head.exp && !head.nestedParam && !head.flags && !(head.modifiers?.length) && !head.names;
+  if (!plain || !head.param || !c.temps.names.has(head.param.value)) return false;
+  let rest = '';
+  for (const p of parts.slice(1)) {
+    if (p.type === 'Lit') rest += p.value; else if (p.type === 'SglQuoted' && !p.dollar) rest += p.value; else return false;
+  }
+  if (rest === '') return true;
+  return rest.startsWith('/') && !/[*?[{\\]/.test(rest) && !rest.split('/').includes('..');
 }
 
 // ------------------------------------------------------------------ words
