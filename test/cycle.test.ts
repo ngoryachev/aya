@@ -1528,6 +1528,13 @@ describe('merging', () => {
     expect((await tool('Тимур', 'task_accept', { task_id: t.id, passed: true, notes: 'Ревью на блокеры: блокеров нет.' })).text).toMatch(/Принято/);
     expect(c.team.task(t.id).status).toBe('done');
     expect(woke(lead.id, 'tasks_to_land')).toBeGreaterThan(0);
+    // a question about this task put to the owner holds the merge: delegated merging does not answer it
+    const asked = c.team.decisions.propose({ projectId: project.id, agentId: lead.id, taskId: t.id, title: 'Сливаю сейчас? Это выкатка', context: '', options: [{ key: 'A', label: 'Да' }, { key: 'B', label: 'Нет' }], recommendation: 'A', rationale: '', klass: 'infra', reversible: false, importance: 'medium', confidence: 0.6, proposedPivotal: false, proposedDecider: { kind: 'owner' } });
+    expect(c.team.ownerAsked(c.team.task(t.id))?.id).toBe(asked.id);
+    expect(c.team.landable(c.team.task(t.id))).toBe(false);
+    await expect(c.team.exec.land(t.id, { kind: 'agent', id: lead.id })).rejects.toThrow(/задан вопрос/);
+    expect(merged).toEqual([]);
+    c.team.decisions.cancel(asked.id, { kind: 'owner' });
     const landed = await c.team.exec.land(t.id, { kind: 'agent', id: lead.id });
     expect(landed.merged).toBe(true);
     expect(merged).toEqual([['https://github.com/acme/app/pull/7', 'squash', null]]);
@@ -2142,7 +2149,7 @@ describe('an integration branch', () => {
       bySubstitute: false, needsReview: false, reviewed: false, reinforcement: {}, source: 'agent', sourceRef: null, createdAt: new Date().toISOString(), classifiedAt: null, resolvedAt: null,
     });
     decision('d_open', t.id, null); decision('d_other', other.id, 'owner'); decision('d_lead', t.id, 'techlead'); decision('d_word', t.id, 'owner');
-    await expect(c.team.exec.land(t.id, by)).rejects.toThrow(/не интеграционная|только принятые/);
+    await expect(c.team.exec.land(t.id, by)).rejects.toThrow(/задан вопрос d_open/);   // the question waits for the owner
     await expect(c.team.exec.land(t.id, by, undefined, 'd_open')).rejects.toThrow(/не принято владельцем/);
     await expect(c.team.exec.land(t.id, by, undefined, 'd_lead')).rejects.toThrow(/не принято владельцем/);
     await expect(c.team.exec.land(t.id, by, undefined, 'd_other')).rejects.toThrow(/не по этой задаче/);

@@ -718,6 +718,9 @@ export class ExecutorSync {
     if (team.prClosed(t)) throw new TeamError('PR закрыт без слияния, сливать нечего');
     if (by.kind === 'agent') {
       if (p.mergeBy !== 'techlead') throw new TeamError('владелец не делегировал слияние: сливает он сам');
+      // delegated merging does not answer a question put to the owner about this very task; his own word to merge it does
+      const asked = word ? undefined : team.ownerAsked(t);
+      if (asked) throw new TeamError(`по этой задаче владельцу задан вопрос ${asked.id} («${asked.title}»): без его ответа её не сливают. Не снимай вопрос, чтобы слить: дождись ответа, тебя разбудят.`);
       if (word) { if (t.status !== 'done' && t.status !== 'verify') throw new TeamError(`задача в статусе ${t.status}: сливать можно задачи на приёмке или принятые`); }
       else if (!team.landable(t)) throw new TeamError(`задача в статусе ${t.status}: сливать можно только принятые тестировщиками задачи (done)${team.integrationBranches(p.id).length ? ` или сданные (verify), если они идут в интеграционную ветку: ${team.integrationBranches(p.id).join(', ')}` : ''}${p.reviewedBranches ? `; в ветки ${p.reviewedBranches} — сданные (verify) после одобрения ревьюера` : ''}`);
       // not accepted yet: what counts is where the pull request really goes, not what the task says

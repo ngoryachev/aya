@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Db, newId, now } from './db.js';
 import { compareNames } from './names.js';
-import type { Agent, Gap, Persona, PersonProposal, Project, Repo, Role, Task, TaskStatus, TeamEvent, Wakeup, IntakeGap } from './types.js';
+import type { Agent, Decision, Gap, Persona, PersonProposal, Project, Repo, Role, Task, TaskStatus, TeamEvent, Wakeup, IntakeGap } from './types.js';
 import { Decisions } from './decisions.js';
 import { Gateway } from './gateway.js';
 import { ExecutorSync, type Executor } from './executor.js';
@@ -278,7 +278,13 @@ export class Team {
   landable(t: Task): boolean {
     // a review of somebody else's pull request has nothing of the team's own to merge
     if (t.executorKind === 'review' || t.merged || !(t.executorRef || t.prUrl) || this.prClosed(t)) return false;
+    // a question about this task waits for the owner: the work waits for his answer too
+    if (this.ownerAsked(t)) return false;
     return t.status === 'done' || (t.status === 'verify' && (this.integrationBranch(t.projectId, t.repo, t.workBase) || this.reviewedBranch(t)));
+  }
+  /** An open question about the task that the owner is to answer: one waiting for his classification or for his choice. */
+  ownerAsked(t: Task): Decision | undefined {
+    return this.db.all<Decision>('decisions', "task_id = ? AND status IN ('candidate','awaiting')", t.id).find((d) => d.status === 'candidate' || d.decider?.kind === 'owner');
   }
   /** The task's pull request was closed without being merged: there is nothing left to merge until it is reopened. */
   prClosed(t: Task): boolean { return t.executorStatus === 'closed' && !t.merged; }
