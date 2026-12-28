@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { makeTeam } from './fakes.js';
 import { Team, OWNER } from '../src/team.js';
 import { createProject } from '../src/seed.js';
@@ -191,18 +191,111 @@ describe('pauses, edges: buttons', () => {
     const t = mk('Задача');
     team.setPause(t.id, 'ждём', OWNER, today());
     await team.pauseReview.tick(at(0, 10));
-    const P = team.task(t.id).projectId;
-    const rows = pauseButtons(team, P, today());
+    const id = team.pauses.forTask(team.task(t.id))!.id;
+    const D = today().replace(/-/g, '');
+    const rows = pauseButtons(team, [id], today());
     expect(rows).toHaveLength(1);
     for (const b of rows.flat()) expect(Buffer.byteLength(b.data, 'utf8')).toBeLessThanOrEqual(64);
-    const id = team.pauses.forTask(team.task(t.id))!.id;
-    expect((await act(team, `px:${id}:0`)).line).toBeNull();
+    expect((await act(team, `px:${id}:0:${D}`)).line).toBeNull();
     expect(team.pauses.get(id).reviewOn).toBe(today());
-    const r = await act(team, `pl:${id}`);
+    // the old format, without the card's day, is not a pause press: nothing is lifted
+    await act(team, `pl:${id}`);
+    expect(team.pauses.get(id).status).toBe('active');
+    const r = await act(team, `pl:${id}:${D}`);
     expect(r.line).toContain('Пауза снята');
     expect(r.buttons ?? []).toHaveLength(0);
     expect(team.task(t.id).pausedReason).toBeNull();
-    expect((await act(team, `px:${id}:7`)).line).toContain('Уже не ждёт');
+    expect((await act(team, `px:${id}:7:${D}`)).line).toContain('Уже не ждёт');
+  });
+
+  it('a press on a card whose review event was moved to the archive keeps that card\'s buttons', async () => {
+    const { team, mk } = setup();
+    const a = mk('Первая'); const b = mk('Вторая');
+    team.setPause(a.id, 'раз', OWNER, today()); team.setPause(b.id, 'два', OWNER, today());
+    await team.pauseReview.tick(at(0, 10));
+    const pa = team.pauses.forTask(team.task(a.id))!; const pb = team.pauses.forTask(team.task(b.id))!;
+    const cols = 'id, ts, project_id, type, actor_kind, actor_id, task_id, decision_id, summary, payload';
+    team.db.run(`INSERT INTO archive.events (${cols}) SELECT ${cols} FROM main.events WHERE type = 'pause.review_due'`);
+    team.db.run("DELETE FROM main.events WHERE type = 'pause.review_due'");
+    const D = today().replace(/-/g, '');
+    const listed = (team.db.query<{ payload: string }>("SELECT payload FROM archive.events WHERE type = 'pause.review_due'")[0]!.payload);
+    const order = (JSON.parse(listed) as { pauseIds: string[] }).pauseIds;
+    expect([...order].sort()).toEqual([pa.id, pb.id].sort());
+    const first = order[0]!; const title = first === pa.id ? 'Первая' : 'Вторая';
+    const r = await act(team, `pl:${first}:${D}`);
+    expect(r.line).toBe(`▶ Пауза снята: «${title}»`);
+    expect(r.buttons?.map((row) => row[0]!.data)).toEqual([`pl:${order[1]}:${D}`]);
+    expect(r.buttons?.map((row) => row[0]!.text)).toEqual(['▶ Снять №2']);
+  });
+
+  it('buttons skip pauses of the card that were extended past today or are unknown, keeping the others\' numbers', () => {
+    const { team, mk } = setup();
+    const a = mk('Первая'); const b = mk('Вторая');
+    team.setPause(a.id, 'раз', OWNER, today()); team.setPause(b.id, 'два', OWNER, today());
+    const pa = team.pauses.forTask(team.task(a.id))!; const pb = team.pauses.forTask(team.task(b.id))!;
+    team.pauses.extend(pa.id, addDays(today(), 3), OWNER);
+    const rows = pauseButtons(team, [pa.id, 'ps_nosuchpause', pb.id], today());
+    expect(rows.map((r) => r[0]!.text)).toEqual(['▶ Снять №3']);
+  });
+});
+
+describe('pauses, edges: repeats and the day in the ETag', () => {
+  it('a task whose ticket is paused for the same reason gets no pause of its own; another reason or a date makes one', () => {
+    const { team, P, mk, events } = setup();
+    const t = mk('С тикетом', { externalKey: 'demo-3' });
+    team.pauses.setTicket(P, 'DEMO-3', 'ждём заказчика', OWNER);
+    const before = events('task.paused').length;
+    expect(team.setPause(t.id, '  ждём заказчика ', OWNER).pausedReason).toBe('ждём заказчика');
+    expect(team.db.all<Pause>('pauses', "task_id = ? AND status = 'active'", t.id)).toHaveLength(0);
+    expect(events('task.paused')).toHaveLength(before);
+    team.setPause(t.id, 'другая причина', OWNER);
+    expect(team.db.all<Pause>('pauses', "task_id = ? AND status = 'active'", t.id)).toHaveLength(1);
+    expect(team.task(t.id).pausedReason).toBe('другая причина');
+    const u = mk('Вторая с тикетом', { externalKey: 'DEMO-3' });
+    team.setPause(u.id, 'ждём заказчика', OWNER, addDays(today(), 2));
+    expect(team.pauses.forTask(team.task(u.id))!.taskId).toBe(u.id);
+  });
+
+  it('POST /api/pauses: a repeat with the same reason and date wakes nobody again; an unknown project is 404 before the tracker', async () => {
+    const { team, P, call } = setup();
+    let fetched = 0;
+    team.gateway.tracker = new JiraTracker({ baseUrl: 'https://jira.example.test', email: 'bot@example.test', token: 'x' }, (async () => { fetched++; return new Response('[]', { status: 200 }); }) as unknown as typeof fetch);
+    const r0 = await call('POST', '/pauses', { projectId: 'p_nosuch', trackerKey: 'DEMO-5', reason: 'x' });
+    expect(r0.status).toBe(404);
+    expect(fetched).toBe(0);
+    const day = addDays(today(), 4);
+    const r1 = await call('POST', '/pauses', { projectId: P, trackerKey: 'DEMO-5', reason: 'ждём', reviewOn: day });
+    expect(r1.status).toBe(201);
+    const told = () => team.db.all('wakeups', "reason = 'owner_change'").length;
+    const n1 = told();
+    expect(n1).toBeGreaterThan(0);
+    team.db.run("UPDATE wakeups SET status = 'done'");   // the PM has read it
+    const r2 = await call('POST', '/pauses', { projectId: P, trackerKey: 'DEMO-5', reason: 'ждём', reviewOn: day });
+    expect(r2.status).toBe(200);
+    expect(told()).toBe(n1);
+    // a new date is a change: the PM hears of it
+    const r3 = await call('POST', '/pauses', { projectId: P, trackerKey: 'DEMO-5', reason: 'ждём', reviewOn: addDays(day, 1) });
+    expect(r3.status).toBe(200);
+    expect(told()).toBe(n1 + 1);
+    expect(team.db.all('pause_extensions', '1=1')).toHaveLength(1);
+  });
+
+  it('GET /api/pauses: the ETag changes with the day, so a due pause is not hidden behind a 304 after midnight', async () => {
+    const { team, P, mk } = setup();
+    const t = mk('Задача'); team.setPause(t.id, 'ждём', OWNER, addDays(today(), 1));
+    const app = createHttpApp(team, setup().runtime);
+    const token = ensureToken(team);
+    const get = (etag?: string) => app.request(`/api/pauses?project=${P}`, { headers: { authorization: `Bearer ${token}`, ...(etag ? { 'if-none-match': etag } : {}) } });
+    const r1 = await get(); const etag = r1.headers.get('etag')!;
+    expect((await r1.json() as any).pauses[0].due).toBe(false);
+    expect((await get(etag)).status).toBe(304);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(at(1, 9));
+      const r2 = await get(etag);
+      expect(r2.status).toBe(200);
+      expect((await r2.json() as any).pauses[0].due).toBe(true);
+    } finally { vi.useRealTimers(); }
   });
 });
 
