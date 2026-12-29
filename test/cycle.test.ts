@@ -1886,6 +1886,31 @@ describe('sessions', () => {
     expect(c.team.db.all<{ status: string }>('agent_runs', 'agent_id = ? ORDER BY started_at', pm.id).map((r) => r.status)).toEqual(['done', 'done']);
   });
 
+  it('give the wake once more to a turn that ended at once with nothing, and fail a second such turn', async () => {
+    defaultScripts(c); c.runner.scripts = {};
+    project = createProject(c.team, { name: 'Демо', goal: 'x', executor: 'fake', start: false });
+    const pm = c.team.pm(project.id)!;
+    const specs: { prompt: string; resume: string | null }[] = [];
+    let empty = 1;
+    const run = c.runner.run.bind(c.runner);
+    c.runner.run = async (spec) => {
+      if (spec.role.name !== 'pm') return run(spec);
+      specs.push({ prompt: spec.prompt, resume: spec.resume });
+      if (empty > 0) { empty--; return { sessionId: 's-left', costUsd: 0, turns: 0, text: '' }; }
+      return run(spec);
+    };
+    c.team.wake(pm.id, 'owner_note', { text: 'выложи' }); await c.runtime.settle();
+    expect(specs).toHaveLength(2);
+    expect(specs[1]!.resume).toBe('s-left');
+    expect(specs[1]!.prompt).toContain('выложи');
+    const runs = () => c.team.db.all<{ status: string; error: string | null }>('agent_runs', 'agent_id = ? ORDER BY started_at', pm.id);
+    expect(runs().map((r) => r.status)).toEqual(['done']);
+    empty = 2; specs.length = 0;
+    c.team.wake(pm.id, 'owner_note', { text: 'ещё раз' }); await c.runtime.settle();
+    expect(specs).toHaveLength(2);
+    expect(runs()[1]).toMatchObject({ status: 'failed', error: expect.stringContaining('пустой ход') });
+  });
+
   it('keep the tokens a turn reports, and leave them empty when it reports none', async () => {
     defaultScripts(c); c.runner.scripts = {};
     project = createProject(c.team, { name: 'Демо', goal: 'x', executor: 'fake', start: false });

@@ -62,6 +62,10 @@ export interface RuntimeOptions {
 }
 
 /** The agents' working loop: takes queued wakeups, runs a turn per agent, keeps the session for the next turn. */
+
+/** A turn that ended without a step and without a word: nothing in it was read. */
+const emptyTurn = (r: RunResult) => !r.error && r.turns === 0 && !r.text.trim();
+
 export class Runtime {
   private running = new Map<string, AbortController>();
   private waiters: (() => void)[] = [];
@@ -184,6 +188,12 @@ export class Runtime {
       result = await this.runner.run(spec);
       // a session that can no longer be resumed: start a fresh one once
       if (result.error && spec.resume && !abort.signal.aborted) result = await this.runner.run({ ...spec, resume: null, prompt: freshPrompt });
+      // a turn that ended at once with nothing (the session answered something left over in it, a notice of a killed
+      // background command, say): the wake was not read, so it is given once more, and a second empty end is a failure
+      if (emptyTurn(result) && !abort.signal.aborted) {
+        result = await this.runner.run({ ...spec, resume: result.sessionId ?? spec.resume, prompt: result.sessionId ?? spec.resume ? wake : freshPrompt });
+        if (emptyTurn(result) && !abort.signal.aborted) result = { ...result, error: 'пустой ход: сессия закончилась, ничего не ответив, поводы хода не прочитаны' };
+      }
     } catch (e) { result = { sessionId: null, costUsd: 0, turns: 0, text: '', error: e instanceof Error ? e.message : String(e) }; }
 
     const aborted = abort.signal.aborted;

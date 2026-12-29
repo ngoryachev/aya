@@ -26,8 +26,15 @@ const EDIT = ['Edit', 'Write', 'MultiEdit', 'NotebookEdit'];
 function cleanEnv(): Record<string, string | undefined> {
   const out: Record<string, string | undefined> = {};
   for (const [k, v] of Object.entries(process.env)) { if (k === 'CLAUDECODE' || k === 'CLAUDE_CODE_ENTRYPOINT' || k.startsWith('AYA_')) continue; out[k] = v; }
-  return out;
+  return { ...out, ...NO_BACKGROUND };
 }
+
+/**
+ * A turn ends with its first result and the session's process with it, so a command sent to the background is killed
+ * then, and the notice that it finished never comes: the agent waits for nothing. Commands run in the foreground only,
+ * and a long one (a deploy) may take up to an hour.
+ */
+export const NO_BACKGROUND = { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1', BASH_MAX_TIMEOUT_MS: '3600000' };
 
 /**
  * The outside tool servers of the agent's role and the tools it may call on them. Only the listed tools are allowed:

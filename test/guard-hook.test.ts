@@ -249,6 +249,8 @@ describe.each(['current', 'table'] as const)('shadow hook with guard=%s', (setti
     expect(rest).toEqual(restNoGuard);
     expect(noGuard.hooks).toBeUndefined();
     expect(sealed.hooks).toBeUndefined();
+    // a turn ends with its first result, so no command may be left running in the background
+    for (const o of [withHook, noGuard, sealed]) expect(o.env).toMatchObject({ CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1', BASH_MAX_TIMEOUT_MS: '3600000' });
   });
 });
 
