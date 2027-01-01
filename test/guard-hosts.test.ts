@@ -106,3 +106,37 @@ describe('the hosts in the database', () => {
     expect(await cls('curl https://api.github.com/user', P)).toBe('ext.read.other');
   });
 });
+
+describe('a host an agent reaches that no project knows: the owner is asked once', () => {
+  it('asks about an unknown ssh host with the folders a remote cd went to, once per project and host', async () => {
+    const { team, h, P } = setup();
+    const agent = team.pm(P)!;
+    const env = { cwd: '/opt/demo/wc', tmpDirs: defaultTmpDirs(), protectedBranches: ['main'], branchOf: async () => 'feat', hosts: h.provider(P) } as GuardEnv;
+    const v = await classify("S='ssh -i /k root@203.0.113.50'; $S 'cd /opt/shop && docker compose ps'; ssh 203.0.113.10 uptime; ssh 198.51.100.20 uptime; ssh status.example.com uptime", env);
+    // a listed host is known to the project: not among them
+    expect(v.unknownRemotes).toEqual([{ host: '203.0.113.50', dirs: ['/opt/shop'] }, { host: '198.51.100.20', dirs: [] }]);
+    const asked = h.askAboutHosts({ projectId: P, agentId: agent.id, taskId: null, hosts: v.unknownRemotes!, command: 'ssh …' });
+    // a prod host of another project is known, only not as this project's: not asked
+    expect(asked).toHaveLength(1);
+    const d = team.decisions.get(asked[0]!);
+    expect(d.title).toContain('203.0.113.50');
+    expect(d.options.map((o) => o.key)).toEqual(['prod', 'no']);
+    expect(d.options[0]!.label).toContain('/opt/shop');
+    expect(h.askAboutHosts({ projectId: P, agentId: agent.id, taskId: null, hosts: v.unknownRemotes!, command: 'ssh …' })).toEqual([]);
+    team.decisions.classify(d.id, { pivotal: false, decider: { kind: 'owner' }, chosen: 'prod' });
+    expect(h.provider(P).place('203.0.113.50')).toBe('prod');
+    expect(h.provider(P).prod!('203.0.113.50')).toEqual({ folders: ['/opt/shop'], services: [] });
+  });
+
+  it('the owner\'s comment gives the folders; "no" adds nothing and is not asked again', () => {
+    const { team, h, P } = setup();
+    const agent = team.pm(P)!;
+    const [a] = h.askAboutHosts({ projectId: P, agentId: agent.id, taskId: null, hosts: [{ host: '203.0.113.60', dirs: ['/opt/x'] }], command: 'x' });
+    team.decisions.classify(a!, { pivotal: false, decider: { kind: 'owner' }, chosen: 'prod', comment: 'да, папки /srv/app и /srv/app-data.' });
+    expect(h.provider(P).prod!('203.0.113.60')!.folders).toEqual(['/srv/app', '/srv/app-data']);
+    const [b] = h.askAboutHosts({ projectId: P, agentId: agent.id, taskId: null, hosts: [{ host: '203.0.113.61', dirs: [] }], command: 'x' });
+    team.decisions.classify(b!, { pivotal: false, decider: { kind: 'owner' }, chosen: 'no' });
+    expect(h.provider(P).place('203.0.113.61')).toBeNull();
+    expect(h.askAboutHosts({ projectId: P, agentId: agent.id, taskId: null, hosts: [{ host: '203.0.113.61', dirs: [] }], command: 'x' })).toEqual([]);
+  });
+});

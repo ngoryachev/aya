@@ -159,6 +159,7 @@ export class Decisions {
   private applyEffects(d: Decision, by: Actor) {
     if (d.source === 'checkpoint') void this.team.exec.answerFromDecision(d).catch((e) => this.team.emit({ type: 'executor.error', projectId: d.projectId, actor: SYSTEM, decisionId: d.id, taskId: d.taskId, summary: `Не удалось ответить исполнителю: ${e instanceof Error ? e.message : String(e)}` }));
     if (d.source === 'obsolete' && d.taskId && d.chosen === 'obsolete') this.team.applyObsolete(d.taskId, d.sourceRef ?? d.rationale, by);
+    if (d.source === 'guard_host' && d.chosen === 'prod') this.team.guardHosts.applyHostDecision(d);
   }
 
   /** An agent the owner made the decider (the tech lead, the architect) chooses. */

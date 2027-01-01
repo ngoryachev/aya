@@ -85,6 +85,8 @@ export interface GuardRunCtx {
   final?: (checkId: string) => GuardCheckRow | null;
   /** The repository (or repositories) the agent works in, for the card. */
   repo?: string | null;
+  /** Hosts the command reached by ssh, scp or rsync that the project does not know, with the masked command: the owner is asked about them. */
+  onUnknownHosts?: (hosts: { host: string; dirs: string[] }[], command: string) => void;
 }
 
 /** The branch checked out in a directory (`HEAD` when detached); null when git cannot tell within a short time. */
@@ -197,6 +199,9 @@ export function guardHook(ctx: GuardRunCtx): HookCallback {
       const hosts: HostProvider = { ...ctx.hosts, place: (h) => { seen.add(normalizeHost(h)); return ctx.hosts.place(h); } };
       const run = { ...ctx, hosts };
       const { row, verdict, levels, compare } = await check(command, run, i.tool_use_id ?? toolUseID ?? null);
+      if (ctx.onUnknownHosts && verdict.unknownRemotes?.length) {
+        try { ctx.onUnknownHosts(verdict.unknownRemotes, mask(command, ctx.secrets)); } catch (e) { console.warn(`[aya] guard unknown host not asked: ${e instanceof Error ? e.message : String(e)}`); }
+      }
       if (gate) row.decision = 'pending';
       ctx.record(row);
       checkId = row.id;

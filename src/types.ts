@@ -227,7 +227,7 @@ export interface Decision {
   chosen: string | null; chosenComment: string | null; resolvedBy: string | null;
   bySubstitute: boolean; needsReview: boolean; reviewed: boolean;
   reinforcement: Reinforcement;
-  source: 'agent' | 'checkpoint' | 'intake' | 'obsolete'; sourceRef: string | null;
+  source: 'agent' | 'checkpoint' | 'intake' | 'obsolete' | 'guard_host'; sourceRef: string | null;
   createdAt: string; classifiedAt: string | null; resolvedAt: string | null;
   /** The owner put it aside for later: it still waits, but not among what waits for him. */
   postponedAt?: string | null;

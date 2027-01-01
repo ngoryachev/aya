@@ -13,7 +13,7 @@ import { classOf, strictest, type Action, type Axes, type ClassId, type CompareC
  */
 
 /** The parser and the rules that read its tree: a logged row says which version classified it. */
-export const PARSER_VERSION = 'sh-syntax@0.8.7/aya.2';
+export const PARSER_VERSION = 'sh-syntax@0.8.7/aya.3';
 /** How deep `bash -c`, `eval`, `su -c` and `ssh host "<cmd>"` are followed; deeper is unknown. */
 export const MAX_DEPTH = 3;
 
@@ -65,7 +65,11 @@ export interface GuardEnv {
 export interface ModelOpinion { class: ClassId | null; source: 'model' | 'cache' | 'timeout' | 'error' | 'off-list' | 'skipped'; modelId: string | null }
 /** `model`: only on a part the parser left `unknown` and the service model was asked about (a model row of the log). */
 export interface Part { text: string; axes: Axes; class: ClassId; why: string; model?: ModelOpinion }
-export interface Verdict { class: ClassId; parts: Part[]; why: string | null }
+/**
+ * `unknownRemotes`: hosts the command reaches by ssh, scp or rsync that the project does not know, with the absolute
+ * directories a remote `cd` went to there (a hint of where the project lives on it).
+ */
+export interface Verdict { class: ClassId; parts: Part[]; why: string | null; unknownRemotes?: { host: string; dirs: string[] }[] }
 
 /** `/tmp` and the process's temporary directory, as given and with symlinks resolved. */
 export function defaultTmpDirs(): string[] {
@@ -84,11 +88,13 @@ export function unknownVerdict(command: string, why: string): Verdict {
 export async function classify(command: string, env: GuardEnv): Promise<Verdict> {
   try {
     const parts: Part[] = [];
-    const c: Ctx = { env, src: Buffer.from(command), depth: 0, remote: null, bulk: false, appended: false, parts, dir: { cur: path.resolve(env.cwd) }, temps: { names: new Set(), moved: false } };
+    const c: Ctx = { env, src: Buffer.from(command), depth: 0, remote: null, bulk: false, appended: false, parts, dir: { cur: path.resolve(env.cwd) }, temps: { names: new Set(), moved: false }, vals: { ok: false, cond: false, known: new Map() }, remotes: new Map() };
     if (!(await parseInto(command, c))) return unknownVerdict(command, parts[0]?.why ?? 'parse error');
-    if (!parts.length) return { class: 'local', parts: [], why: null };
+    const unknownRemotes = [...c.remotes].map(([host, dirs]) => ({ host, dirs: [...dirs] }));
+    const extra = unknownRemotes.length ? { unknownRemotes } : {};
+    if (!parts.length) return { class: 'local', parts: [], why: null, ...extra };
     const cls = strictest(parts.map((p) => p.class), env.compare);
-    return { class: cls, parts, why: parts.find((p) => p.class === cls)?.why ?? null };
+    return { class: cls, parts, why: parts.find((p) => p.class === cls)?.why ?? null, ...extra };
   } catch (e) {
     return unknownVerdict(command, `classifier error: ${msg(e)}`);
   }
@@ -114,16 +120,34 @@ interface Ctx {
    * directory. `moved`: TMPDIR was set, so mktemp may create anywhere after it.
    */
   temps: { names: Set<string>; moved: boolean };
+  /** Variables with a value known along the sequence, see `Vals`. */
+  vals: Vals;
+  /** Hosts reached by ssh, scp or rsync that the project does not know, with the absolute dirs a remote cd went to. */
+  remotes: Map<string, Set<string>>;
 }
 
-const fork = (c: Ctx): Ctx => ({ ...c, dir: { cur: c.dir.cur }, temps: { names: new Set(c.temps.names), moved: c.temps.moved } });
+/**
+ * Variables set to a literal value along the sequence (`S='ssh -i key root@host'`, `W=/tmp/x`): a word that expands
+ * one of them is checked as if its value were written there. `ok`: the text sets no variable in a way the walk does
+ * not follow (read, eval, declare, printf -v, a function, arithmetic, IFS, see `valsAllowed`); when it does, nothing
+ * is known. `cond`: the statement runs only on some paths (the right side of && or ||), so a variable set there is
+ * no longer known, not known to the new value. `known` is shared along a sequence and copied into a subshell.
+ */
+interface Vals { ok: boolean; cond: boolean; known: Map<string, string> }
+
+const copyVals = (v: Vals): Vals => ({ ok: v.ok, cond: v.cond, known: new Map(v.known) });
+const fork = (c: Ctx): Ctx => ({ ...c, dir: { cur: c.dir.cur }, temps: { names: new Set(c.temps.names), moved: c.temps.moved }, vals: copyVals(c.vals) });
 const textOf = (c: Ctx, n: { start: number; end: number }) => c.src.subarray(n.start, n.end).toString('utf8');
 
 /** Parses a text and walks it; false when it does not parse (an unknown part says why). */
 async function parseInto(text: string, c: Ctx): Promise<boolean> {
   let file;
   try { file = await parse(text); } catch (e) { push({ ...c, remote: null }, text, NULL_AXES, `parse error: ${msg(e)}`); return false; }
-  await walkStmts(file.stmts, { ...c, src: Buffer.from(text) });
+  // a text of its own runs in a shell of its own (ssh, bash -c) or sets variables the walk does not follow (eval):
+  // nothing is known in it but this machine's HOME, in a shell of this machine
+  const known = new Map<string, string>();
+  if (!c.remote) known.set('HOME', os.homedir());
+  await walkStmts(file.stmts, { ...c, src: Buffer.from(text), vals: { ok: valsAllowed(file, text), cond: false, known } });
   return true;
 }
 
@@ -131,21 +155,25 @@ async function walkStmts(stmts: Stmt[], c: Ctx) { for (const s of stmts) await w
 
 async function walkStmt(s: Stmt | null, c: Ctx) {
   if (!s) return;
+  // a statement sent to the background runs in a subshell: what it sets is not seen after it
+  if (s.background) c = { ...c, vals: copyVals(c.vals) };
   const cmd = s.cmd;
   if (cmd) {
     switch (cmd.type) {
-      case 'CallExpr': await call(cmd, c); await visit(cmd.assigns, c); await visit(cmd.args, c); if (!cmd.args.length) noteTemps(cmd.assigns, c); break;
+      case 'CallExpr': await call(cmd, c); await visit(cmd.assigns, c); await visit(cmd.args, c); if (!cmd.args.length) { noteTemps(cmd.assigns, c); noteVals(cmd.assigns, c); } break;
       // each side of a pipe runs in a subshell; `;`, `&&` and `||` run in this one
-      case 'BinaryCmd': if (cmd.op === 13 || cmd.op === 14) { await walkStmt(cmd.x, fork(c)); await walkStmt(cmd.y, fork(c)); } else { await walkStmt(cmd.x, c); await walkStmt(cmd.y, c); } break;
+      case 'BinaryCmd': if (cmd.op === 13 || cmd.op === 14) { await walkStmt(cmd.x, fork(c)); await walkStmt(cmd.y, fork(c)); } else { await walkStmt(cmd.x, c); await walkStmt(cmd.y, { ...c, vals: { ...c.vals, cond: true } }); } break;
       case 'Subshell': await walkStmts(cmd.stmts, fork(c)); break;
       case 'Block': await walkStmts(cmd.stmts, c); break;
       case 'FuncDecl': await walkStmt(cmd.body, fork(c)); break;
-      case 'DeclClause': decl(cmd, c); await visit(cmd.args, c); await visit(cmd.assigns, c); noteTemps([...cmd.args, ...cmd.assigns] as Assign[], c); break;
+      case 'DeclClause': decl(cmd, c); await visit(cmd.args, c); await visit(cmd.assigns, c); noteTemps([...cmd.args, ...cmd.assigns] as Assign[], c); noteVals([...cmd.args, ...cmd.assigns] as Assign[], c); break;
       default: {
         // if, while, for, case and the rest: a directory changed in a branch or a loop is not known after it, nor is a
         // temporary directory made only there
         const before = c.dir.cur; const temps = new Set(c.temps.names);
-        await visit(cmd, c);
+        // a loop runs its body again with what the body set: a variable set anywhere in it is not known there, nor after
+        for (const n of assignedIn(cmd)) c.vals.known.delete(n);
+        await visit(cmd, { ...c, vals: { ...c.vals, cond: true } });
         if (c.dir.cur !== before) c.dir.cur = null;
         for (const n of [...c.temps.names]) if (!temps.has(n)) c.temps.names.delete(n);
       }
@@ -180,7 +208,9 @@ const READ_REDIR = 65; const DUP_IN = 67;
 async function redirect(r: Redirect, c: Ctx) {
   await visit(r.word, c); await visit(r.hdoc, c);
   if (!r.word) return;
-  const a = argOf(r.word);
+  // a redirect to a word that expands to other than one word is an error in bash: it stays computed
+  const ex = expandWord(r.word, c);
+  const a = ex.length === 1 ? ex[0]! : argOf(r.word);
   const prod = c.remote?.prod;
   const fromFile = r.op === READ_REDIR || (r.op === DUP_IN && !(a.lit !== null && /^(\d+-?|-)$/.test(a.lit)));
   if (prod && fromFile && !prodPathOk(pathText(a), a.pattern !== null, c, prod.folders)) {
@@ -212,6 +242,107 @@ function noteTemps(assigns: Assign[], c: Ctx) {
   }
 }
 
+// ------------------------------------------------------------------ variables with a known value
+const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/**
+ * Programs that set a variable by a name they are given, or run text that may set one, or change how words are read:
+ * where any of them is a word of a call, no value is trusted in the text. `.` counts only where it runs a file.
+ */
+const SETTERS = new Set(['eval', 'source', 'declare', 'typeset', 'local', 'readonly', 'export', 'let', 'read', 'mapfile', 'readarray', 'getopts', 'unset', 'alias', 'trap', 'shopt', 'enable', 'hash', 'wait', 'coproc', 'select']);
+/** Nodes that set variables in ways the walk does not follow: a function (run from anywhere), arithmetic, coproc. */
+const SETTER_NODES = new Set(['FuncDecl', 'ArithmCmd', 'ArithmExp', 'LetClause', 'CoprocClause']);
+/** `${x=…}`, `${x:=…}`: an expansion that sets the variable. */
+const ASSIGNING_EXP = /\$\{[!#]?[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?:?=/;
+
+/** Whether values of variables set along the text may be trusted: it sets no variable in a way the walk does not follow. */
+function valsAllowed(file: unknown, text: string): boolean {
+  if (/\bIFS\b/.test(text) || ASSIGNING_EXP.test(text)) return false;
+  let ok = true;
+  const walk = (v: unknown): void => {
+    if (!ok) return;
+    if (Array.isArray(v)) { for (const x of v) walk(x); return; }
+    if (!v || typeof v !== 'object') return;
+    const n = v as { type?: string };
+    if (n.type && SETTER_NODES.has(n.type)) { ok = false; return; }
+    if (n.type === 'DeclClause') {
+      // `export NAME=…` and `export NAME` only; declare, local, readonly, typeset and any flag set in ways not followed
+      const d = n as DeclClause;
+      if (d.variant?.value !== 'export' || [...d.args, ...d.assigns].some((a) => !a.name)) { ok = false; return; }
+    }
+    if (n.type === 'CallExpr') {
+      const words = (n as CallExpr).args.map((w) => argOf(w));
+      const first = words[0];
+      if (first && first.lit === null && !(plainParamOf(first.word) !== null)) { ok = false; return; }
+      const lits = words.map((w) => (w.lit === null ? null : progName(w.lit)));
+      if (lits.some((l) => l !== null && SETTERS.has(l))) { ok = false; return; }
+      if (lits[0] === '.' || lits.some((l, i) => l === '.' && (lits[i - 1] === 'command' || lits[i - 1] === 'builtin'))) { ok = false; return; }
+      if (lits.includes('printf') && words.some((w) => w.lit === null || w.lit.startsWith('-v'))) { ok = false; return; }
+    }
+    for (const x of Object.values(n)) if (x && typeof x === 'object') walk(x);
+  };
+  walk(file);
+  return ok;
+}
+
+/** The names a compound command sets anywhere inside it: assignments and loop variables. */
+function assignedIn(node: unknown): Set<string> {
+  const out = new Set<string>();
+  const walk = (v: unknown): void => {
+    if (Array.isArray(v)) { for (const x of v) walk(x); return; }
+    if (!v || typeof v !== 'object') return;
+    const n = v as { type?: string; name?: { value?: string } | null };
+    if ((n.type === 'Assign' || n.type === 'WordIter') && n.name?.value) out.add(n.name.value);
+    for (const x of Object.values(n)) if (x && typeof x === 'object') walk(x);
+  };
+  walk(node);
+  return out;
+}
+
+/**
+ * Notes plain assignments along the sequence: `NAME=value` with a literal value (known variables may be in it) makes
+ * NAME known; any other assignment to it, or one on a path that may not run, makes it unknown.
+ */
+function noteVals(assigns: Assign[], c: Ctx) {
+  for (const a of assigns) {
+    const name = a?.name?.value; if (!name || a.naked) continue;
+    const v = c.vals;
+    if (!v.ok || v.cond || a.append || a.index || a.array) { v.known.delete(name); continue; }
+    const value = a.value ? argOf(a.value, v) : null;
+    if (a.value && (value?.lit == null)) { v.known.delete(name); continue; }
+    v.known.set(name, value?.lit ?? '');
+  }
+}
+
+/** `$name` or `${name}` with nothing else: the name; null for any other word part. */
+function plainParam(p: WordPart | undefined): string | null {
+  if (!p || p.type !== 'ParamExp') return null;
+  const plain = !p.excl && !p.length && !p.width && !p.isSet && !p.index && !p.slice && !p.repl && !p.exp && !p.nestedParam && !p.flags && !(p.modifiers?.length) && !p.names && !(p.subscripts?.length);
+  return plain && p.param && NAME.test(p.param.value) ? p.param.value : null;
+}
+/** A word that is nothing but an unquoted `$name` or `${name}`: the name. */
+const plainParamOf = (w: Word) => (w.parts.length === 1 ? plainParam(w.parts[0]) : null);
+const GLOB_CHARS = /[*?[]/;
+
+/**
+ * The words a word becomes with the variables known along the sequence: an unquoted `$S` alone is split on blanks
+ * into as many words (none when empty), as bash does; in any other place a known value is put in as it is, quoted or
+ * not, when it has no blank or glob to split or expand. What cannot be followed stays computed, as without values.
+ */
+function expandWord(w: Word, c: Ctx): Arg[] {
+  const v = c.vals;
+  if (!v.ok || !v.known.size) return [argOf(w)];
+  const name = plainParamOf(w);
+  if (name !== null) {
+    const value = v.known.get(name);
+    if (value === undefined) return [argOf(w)];
+    const fields = value.split(/[ \t\n]+/).filter(Boolean);
+    if (fields.some((f) => GLOB_CHARS.test(f))) return [argOf(w)];
+    return fields.map((f) => ({ lit: f, prefix: f, pattern: null, word: w }));
+  }
+  return [argOf(w, v)];
+}
+const expandArgs = (words: Word[], c: Ctx) => words.flatMap((w) => expandWord(w, c));
+
 /**
  * `$(mktemp)`, `$(mktemp -d)`, `$(mktemp -t name.XXXX)`: a new file or directory in the temporary directory. A template
  * without -t or --tmpdir is made where the command runs, and `-p DIR` anywhere: those are not counted.
@@ -222,7 +353,7 @@ function freshTemp(w: Word): boolean {
   if (sub.type !== 'CmdSubst' || sub.stmts.length !== 1) return false;
   const st = sub.stmts[0]!; const cmd = st.cmd;
   if (!cmd || cmd.type !== 'CallExpr' || cmd.assigns.length || st.redirs.length || st.negated || st.background) return false;
-  const args = cmd.args.map(argOf);
+  const args = cmd.args.map((w) => argOf(w));
   if (args.some((a) => a.lit === null) || progName(args[0]!.lit!) !== 'mktemp') return false;
   let tmpdir = false; let template: string | null = null;
   for (const a of args.slice(1)) {
@@ -271,13 +402,19 @@ interface Arg {
 
 const unescape = (v: string, dq: boolean) => (dq ? v.replace(/\\([$`"\\\n])/g, (_, x: string) => (x === '\n' ? '' : x)) : v.replace(/\\(\n|.)/g, (_, x: string) => (x === '\n' ? '' : x)));
 
-function literal(parts: WordPart[], dq: boolean): { text: string; computed: boolean } {
+function literal(parts: WordPart[], dq: boolean, vals?: Vals): { text: string; computed: boolean } {
   let text = '';
   for (const p of parts) {
     if (p.type === 'Lit') text += unescape(p.value, dq);
     else if (p.type === 'SglQuoted') { if (p.dollar && p.value.includes('\\')) return { text, computed: true }; text += p.value; }
-    else if (p.type === 'DblQuoted') { if (p.dollar) return { text, computed: true }; const x = literal(p.parts, true); text += x.text; if (x.computed) return { text, computed: true }; }
-    else return { text, computed: true };
+    else if (p.type === 'DblQuoted') { if (p.dollar) return { text, computed: true }; const x = literal(p.parts, true, vals); text += x.text; if (x.computed) return { text, computed: true }; }
+    else {
+      // a known variable: quoted, its value as it is; unquoted, only a value that neither splits nor expands
+      const name = vals?.ok ? plainParam(p) : null;
+      const value = name === null ? undefined : vals!.known.get(name);
+      if (value === undefined || (!dq && /[ \t\n*?[]/.test(value))) return { text, computed: true };
+      text += value;
+    }
   }
   return { text, computed: false };
 }
@@ -285,8 +422,8 @@ function literal(parts: WordPart[], dq: boolean): { text: string; computed: bool
 /** An unquoted `{a,b}` or `{a..b}`: bash expands it before the command runs (`{git,push}` is `git push`). Quoted text inside counts. */
 const BRACES = /(^|[^\\$])\{[^{}]*?(,|\.\.)[^{}]*\}/;
 
-function argOf(w: Word): Arg {
-  const l = literal(w.parts, false);
+function argOf(w: Word, vals?: Vals): Arg {
+  const l = literal(w.parts, false, vals);
   const glob = w.parts.some((p) => p.type === 'Lit' && /(^|[^\\])([*?]|\[[^\]]*\])/.test(p.value)) || w.parts.some((p) => p.type === 'ExtGlob');
   // the word as the shell sees it before quotes are removed: unquoted text as written, anything else a placeholder
   const raw = w.parts.map((p) => (p.type === 'Lit' ? p.value : 'Q')).join('');
@@ -317,7 +454,7 @@ async function call(e: CallExpr, c: Ctx) {
   const bad = e.assigns.find((a) => a.name && ENV_DANGER.test(a.name.value));
   if (!e.args.length) { if (bad?.name) unknown(c, text, `${bad.name.value} is set for the next commands`); return; }
   if (bad?.name) { unknown(c, text, `${bad.name.value}= before a command changes how it runs`); return; }
-  await run(e.args.map(argOf), c, text);
+  await run(expandArgs(e.args, c), c, text);
 }
 
 const progName = (lit: string) => lit.slice(lit.lastIndexOf('/') + 1);
@@ -395,6 +532,7 @@ async function run(args: Arg[], c: Ctx, text: string): Promise<void> {
     // on a remote host its home is not this machine's: a cd there is to an unknown directory
     const home = !d || (d.lit?.startsWith('~') ?? false);
     c.dir.cur = name === 'popd' || d?.lit === '-' || (c.remote && home) ? null : !d ? os.homedir() : d.lit === null ? null : resolveFrom(c.dir.cur, d.lit);
+    if (c.remote && c.remote.place === null && c.dir.cur?.startsWith('/')) c.remotes.get(c.remote.host)?.add(c.dir.cur);
     push(c, text, ax('read', 'local', 'reversible'), 'changes the directory');
     return;
   }
@@ -1005,6 +1143,7 @@ async function ssh(rest: Arg[], c: Ctx, text: string) {
   const host = hostOf(target.lit);
   const words = rest.slice(i + 1);
   if (noCommand || !words.length) { unknown(c, text, 'ssh without a remote command opens a shell'); return; }
+  if (c.env.hosts.place(host) === null && !c.remotes.has(host)) c.remotes.set(host, new Set());
   if (words.some((w) => w.lit === null)) { unknown(c, text, 'the remote command is computed'); return; }
   if (c.depth + 1 > MAX_DEPTH) { unknown(c, text, `nested deeper than ${MAX_DEPTH} levels`); return; }
   const place = c.env.hosts.place(host);
@@ -1250,7 +1389,7 @@ function copy(name: string, rest: Arg[], c: Ctx, text: string) {
     return;
   }
   const p = c.env.hosts.place(host);
-  if (p === null) { unknown(c, text, `${name} host ${host} not known to the project`); return; }
+  if (p === null) { if (!c.remotes.has(host)) c.remotes.set(host, new Set()); unknown(c, text, `${name} host ${host} not known to the project`); return; }
   if (up) push(c, text, ax(del ? 'delete' : 'send', p, del ? 'irreversible' : 'reversible'), `${name} uploads to ${host}`);
   else {
     push(c, text, ax('read', p, 'reversible'), `${name} downloads from ${host}`);

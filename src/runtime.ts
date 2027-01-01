@@ -258,6 +258,7 @@ export class Runtime {
         tx: (fn) => team.db.tx(fn), setDecision: (id, value) => { team.guardTable.setDecision(id, value); },
         final: (id) => finalVerdict(team.db, id),
         repo: team.repos(project).map((r) => r.name).join(', ') || null,
+        onUnknownHosts: (hosts, command) => { team.guardHosts.askAboutHosts({ projectId: project.id, agentId: agent.id, taskId, hosts, command }); },
       };
     } catch (e) {
       console.warn(`[aya] guard shadow off for this turn: ${e instanceof Error ? e.message : String(e)}`);

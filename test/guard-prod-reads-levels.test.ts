@@ -71,7 +71,7 @@ describe('levels on the model row', () => {
   const base = { agentId: 'a1', role: 'developer', projectId: 'p1', taskId: null, protectedBranches: ['main'], cwd: '/opt/demo/wc', secrets: ['s3cr3t'], mode: 'table' as const, hosts: HOSTS, branchOf: async () => 'feat' };
 
   it('modelRow takes the level of its own class, not the parser row\'s, and never copies the parser row\'s sample or review marks', async () => {
-    const parser = await checkRow('x=git; $x push', { ...base, record: () => {} });
+    const parser = await checkRow('x=$1; $x push', { ...base, record: () => {} });
     expect(parser).toMatchObject({ class: 'unknown', level: 1 });
     const levels = { ...DEFAULT_LEVELS, 'repo.read': 3 as const };
     const m = modelRow({ ...parser, sample: true, reviewedBy: 'owner', reviewedAt: '2026-12-23T00:00:00.000Z' },
@@ -88,9 +88,9 @@ describe('levels on the model row', () => {
     const hook2 = shadowHook({ ...base, projectId: p.id, hosts: c.team.guardHosts.provider(p.id),
       table: { levels: () => c.team.guardTable.levels('developer', p.id) }, record: (row) => { c.team.guardTable.record(row); },
       model: { model: 'stub-model', classify: async () => 'repo.delete' }, modelCache: null });
-    const out = await hook({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'x=git; $x log' }, tool_use_id: 'tu1' } as never, 'tu1', { signal: new AbortController().signal });
+    const out = await hook({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'x=$1; $x log' }, tool_use_id: 'tu1' } as never, 'tu1', { signal: new AbortController().signal });
     expect(out).toEqual({ continue: true });
-    expect(await hook2({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'y=git; $y log' }, tool_use_id: 'tu2' } as never, 'tu2', { signal: new AbortController().signal })).toEqual({ continue: true });
+    expect(await hook2({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'y=$1; $y log' }, tool_use_id: 'tu2' } as never, 'tu2', { signal: new AbortController().signal })).toEqual({ continue: true });
     const rows = c.db.query<{ source: string; class: string; level: number; sample: number; command: string }>('SELECT source, class, level, sample, command FROM guard_checks ORDER BY command, source DESC');
     expect(rows.map((r) => [r.source, r.class, r.level, r.sample])).toEqual([['parser', 'unknown', 1, 0], ['model', 'unknown', 1, 0], ['parser', 'unknown', 1, 0], ['model', 'repo.delete', 1, 0]]);
   });

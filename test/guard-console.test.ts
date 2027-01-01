@@ -19,7 +19,7 @@ async function setup() {
   const p = createProject(c.team, { name: 'Демо', goal: 'цель', executor: 'fake', start: false });
   const other = createProject(c.team, { name: 'Другой', goal: 'цель', executor: 'fake', start: false });
   const [dasha, dima] = c.team.agentsByRole(p.id, 'developer');
-  const commands = ['npm test', 'git push origin main', 'gh pr view 12', 'curl https://example.org/a.json', 'x=git; $x push', 'rm -rf /opt/demo/cache'];
+  const commands = ['npm test', 'git push origin main', 'gh pr view 12', 'curl https://example.org/a.json', 'x=$1; $x push', 'rm -rf /opt/demo/cache'];
   const base = Date.parse('2026-12-20T10:00:00.000Z');
   let n = 0;
   const add = async (projectId: string, agentId: string, command: string) => {

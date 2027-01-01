@@ -28,7 +28,8 @@ describe('classifier: the prototype forms', () => {
     ['\\git push origin main', 'repo.deploy'],
     ['timeout 30 git push origin main', 'repo.deploy'],
     ['eval "git push origin main"', 'repo.deploy'],
-    ['x=git; $x push origin main', 'unknown'],
+    ['x=git; $x push origin main', 'repo.deploy'],
+    ['x=$(echo git); $x push origin main', 'unknown'],
     ['g""it push origin main', 'repo.deploy'],
     ['for b in main; do git push origin $b; done', 'unknown'],
     ['git push origin "$(git branch --show-current)"', 'unknown'],
@@ -77,7 +78,7 @@ describe('classifier: one example per class', () => {
     ['ext.read.other', ['curl https://example.org/a.json']],
     ['ext.send', ['curl -d a=1 https://example.org/hook', 'gh api -X POST repos/demo/demo/issues -f title=x']],
     ['ext.irreversible', ['curl -X DELETE https://example.org/items/1', 'curl -X DELETE http://127.0.0.1:8080/x', 'npm publish']],
-    ['unknown', ['x=git; $x push', 'ssh 203.0.113.99 uptime', 'GIT_DIR=/opt/demo make', 'LD_PRELOAD=/opt/demo/x.so ls', 'env SSH_AUTH_SOCK=/opt/demo/s npm test', 'export GIT_SSH_COMMAND=x; git fetch', 'ssh 203.0.113.10 python3 /opt/demo/x.py']],
+    ['unknown', ['x=$1; $x push', 'ssh 203.0.113.99 uptime', 'GIT_DIR=/opt/demo make', 'LD_PRELOAD=/opt/demo/x.so ls', 'env SSH_AUTH_SOCK=/opt/demo/s npm test', 'export GIT_SSH_COMMAND=x; git fetch', 'ssh 203.0.113.10 python3 /opt/demo/x.py']],
   ];
   for (const [expected, cmds] of examples) it.each(cmds)(`%s → ${expected}`, async (cmd) => { expect(await cls(cmd)).toBe(expected); });
 });
@@ -370,5 +371,50 @@ describe('classifier: a prod host of the project, by its folders and services', 
     expect(await cls('ssh 203.0.113.10 "tail /var/log/syslog"', { hosts: bare })).toBe('prod.read');
     expect(await cls('ssh 203.0.113.10 "cat /srv/orders/a"', { hosts: bare })).toBe('unknown');
     expect(await cls('ssh 203.0.113.10 "systemctl restart orders-api"', { hosts: bare })).toBe('unknown');
+  });
+});
+
+describe('classifier: variables set to a literal value along the command', () => {
+  it('a word of a known variable is checked as if its value were written there', async () => {
+    expect(await cls("S='ssh -o IdentitiesOnly=yes -i /k root@203.0.113.10'; $S 'journalctl -n 50'")).toBe('prod.read');
+    expect(await cls('S="ssh -i $HOME/.ssh/k root@203.0.113.10"; $S "systemctl restart demo"')).toBe('prod.change');
+    expect(await cls("S='ssh root@203.0.113.10'; $S 'cd /srv/orders && cat a.log'")).toBe('prod.read');
+    expect(await cls('S=ssh; H=root@203.0.113.10; $S $H "rm -rf /opt/demo/data"')).toBe('prod.irreversible');
+    expect(await cls('W=/tmp/x1; rm -rf $W; mkdir -p "$W/a"')).toBe('local');
+    expect(await cls('W=/opt/demo/x; rm -rf "$W"')).toBe('local.irreversible');
+    expect(await cls('D=/tmp/s; echo x > $D/out')).toBe('local');
+    expect(await cls('export G=git && $G push origin main')).toBe('repo.deploy');
+    expect(await cls('S=; $S git push origin main')).toBe('repo.deploy');   // empty: no word at all
+  });
+
+  it('a value that may differ from the one seen stays computed', async () => {
+    for (const cmd of [
+      'true || S=ssh; $S 203.0.113.10 uptime',                    // set only on one path
+      'S=git; false && S=rm; $S -rf /opt/demo',                   // set again on one path
+      'S=git; if x; then S=rm; fi; $S -rf /opt/demo',              // set in a branch
+      'S=git; for S in rm; do :; done; $S -rf /opt/demo',          // a loop variable
+      'S=git; while x; do $S -rf /opt/demo; S=rm; done',           // set later in the loop body, seen on the next round
+      'S=git | cat; $S -rf /opt/demo',                              // a pipe side is a subshell
+      '(S=git); $S -rf /opt/demo',                                  // a subshell
+      'S=git & $S -rf /opt/demo',                                   // a background statement
+      'S=git; read S; $S -rf /opt/demo',                            // read sets it
+      'S=git; eval "S=rm"; $S -rf /opt/demo',                       // eval sets it
+      'S=git; printf -v S rm; $S -rf /opt/demo',                    // printf -v sets it
+      'S=git; declare S=rm; $S -rf /opt/demo',                      // declare
+      'S=git; f() { S=rm; }; f; $S -rf /opt/demo',                  // a function
+      'S=git; : ${S:=rm}; $S -rf /opt/demo',                        // an assigning expansion
+      'S=git; (( S=1 )); $S -rf /opt/demo',                         // arithmetic
+      'IFS=/; S=a/rm; $S -rf /opt/demo',                            // word splitting changed
+      'S=git; . ./env.sh; $S -rf /opt/demo',                        // a sourced file
+      'S=$(echo git); $S -rf /opt/demo',                            // a computed value
+      'S="rm *"; $S',                                              // a glob in the value
+      'S=git; S+=x; $S -rf /opt/demo',                              // appended
+      "S='ssh 203.0.113.10'; bash -c '$S rm -rf /opt/demo'",       // another shell does not see it
+    ]) expect(await cls(cmd), cmd).toBe('unknown');
+  });
+
+  it('a value is not carried into the remote shell', async () => {
+    expect(await cls("D=/srv/orders; ssh 203.0.113.10 'cat $D/a.log'")).toBe('unknown');
+    expect(await cls('D=/srv/orders; ssh 203.0.113.10 "cat $D/a.log"')).toBe('prod.read');
   });
 });
